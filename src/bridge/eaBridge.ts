@@ -1,0 +1,2633 @@
+/* eslint-disable @typescript-eslint/no-explicit-any */
+import { normalizePositionCode } from '../core/eaMath';
+import type {
+  CardQuality,
+  CardSourceTag,
+  CompanionBridge,
+  HolographicTier,
+  InventoryProgress,
+  NormalizedPlayerItem,
+  PoolMutationEvent,
+  RequirementScope,
+  SBCChallenge,
+  SBCRequirement,
+  SBCRequirementTerm,
+  SBCRewardMeta,
+  SBCSetSummary,
+  StreamlinedSBCChallenge,
+  TraditionalSBCChallenge,
+} from '../types';
+import { getPageWindow } from '../utils/env';
+
+const BATCH_SIZE = 91;
+const INVENTORY_CACHE_TTL_MS = 120_000; // 2-minute anti-softban cache
+const STOP_STATUS_CODES = new Set([401, 426, 429, 458, 512, 521]);
+
+const sleep = (ms: number) =>
+  ms <= 0 ? Promise.resolve() : new Promise<void>((r) => setTimeout(r, ms));
+
+const randomPagePause = () => 250 + Math.floor(Math.random() * 200);
+
+/** Official EA FC 27 SBCEligibilityKey fallback map (merged with live page SBCEligibilityKey). */
+export const EA_ELIGIBILITY_KEYS: Record<string, number> = {
+  TEAM_STAR_RATING: 0,
+  PLAYER_COUNT: 2,
+  PLAYER_QUALITY: 3,
+  SAME_NATION_COUNT: 4,
+  SAME_LEAGUE_COUNT: 5,
+  SAME_CLUB_COUNT: 6,
+  NATION_COUNT: 7,
+  LEAGUE_COUNT: 8,
+  CLUB_COUNT: 9,
+  NATION_ID: 10,
+  LEAGUE_ID: 11,
+  CLUB_ID: 12,
+  LEGEND_COUNT: 15,
+  PLAYER_LEVEL: 17,
+  PLAYER_RARITY: 18,
+  TEAM_RATING: 19,
+  PLAYER_RARITY_GROUP: 25,
+  PLAYER_MIN_OVR: 26,
+  PLAYER_EXACT_OVR: 27,
+  PLAYER_MAX_OVR: 28,
+  FIRST_OWNER_PLAYERS_COUNT: 30,
+  PLAYER_TRADABILITY: 33,
+  CHEMISTRY_POINTS: 35,
+  ALL_PLAYERS_CHEMISTRY_POINTS: 36,
+};
+
+function safeCall(target: any, method: string, ...args: any[]): any {
+  try {
+    return target && typeof target[method] === 'function' ? target[method](...args) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function buildKeyIdToNameMap(liveKeys?: Record<string, any>): Map<number, string> {
+  const nameToId: Record<string, number> = { ...EA_ELIGIBILITY_KEYS };
+  if (liveKeys && typeof liveKeys === 'object') {
+    for (const [k, v] of Object.entries(liveKeys)) {
+      if (typeof v === 'number' && Number.isFinite(v) && Number.isNaN(Number(k))) {
+        nameToId[k] = v;
+      }
+    }
+  }
+  const map = new Map<number, string>();
+  for (const [name, id] of Object.entries(nameToId)) {
+    map.set(id, name);
+  }
+  if (liveKeys && typeof liveKeys === 'object') {
+    for (const [k, v] of Object.entries(liveKeys)) {
+      const numKey = Number(k);
+      if (Number.isFinite(numKey) && typeof v === 'string') {
+        map.set(numKey, v);
+      }
+    }
+  }
+  return map;
+}
+
+export function resolveScopeValue(
+  rawScope: unknown,
+  liveScopeEnum?: Record<string, any>
+): RequirementScope {
+  if (typeof rawScope === 'string') {
+    const upper = rawScope.toUpperCase();
+    if (upper === 'GREATER' || upper === 'LOWER' || upper === 'EXACT') return upper;
+  }
+  const num = Number(rawScope);
+  if (liveScopeEnum && typeof liveScopeEnum === 'object' && Number.isFinite(num)) {
+    const rev = liveScopeEnum[num];
+    if (typeof rev === 'string') {
+      const u = rev.toUpperCase();
+      if (u === 'GREATER' || u === 'LOWER' || u === 'EXACT') return u;
+    }
+    if (liveScopeEnum.GREATER === num) return 'GREATER';
+    if (liveScopeEnum.LOWER === num) return 'LOWER';
+    if (liveScopeEnum.EXACT === num) return 'EXACT';
+  }
+  // EA default enum: 0 = GREATER, 1 = LOWER, 2 = EXACT
+  if (num === 0) return 'GREATER';
+  if (num === 1) return 'LOWER';
+  if (num === 2) return 'EXACT';
+  return 'GREATER';
+}
+
+function toNumericValues(val: unknown): number[] {
+  const list =
+    val == null
+      ? []
+      : Array.isArray(val)
+      ? val
+      : typeof val === 'object' && typeof (val as any).length === 'number'
+      ? Array.from(val as ArrayLike<unknown>)
+      : [val];
+  return list
+    .map((entry) => (typeof entry === 'boolean' ? (entry ? 1 : 0) : Number(entry)))
+    .filter((n) => Number.isFinite(n) && n !== -1);
+}
+
+/**
+ * Robust parser for EA FC 27 `UTSBCEligibilityDTO` objects.
+ * Supports single & combined requirements, `count === -1` ("all players"),
+ * numeric/reverse enum lookup, club normalization, and EA localized labels via `buildString()`.
+ */
+export function parseEAEligibilityRequirement(
+  el: any,
+  liveKeys?: Record<string, any>,
+  liveScopes?: Record<string, any>,
+  normalizeClub?: (clubId: number) => number
+): SBCRequirement | null {
+  if (!el) return null;
+  const idToName = buildKeyIdToNameMap(liveKeys);
+
+  // Read keys via DTO.keys(), kvPairs.keys(), or kvPairs._collection
+  let rawKeys: unknown[] = [];
+  const dtoKeys = safeCall(el, 'keys');
+  if (dtoKeys && typeof dtoKeys.length === 'number') {
+    rawKeys = Array.from(dtoKeys);
+  } else {
+    const kvKeys = safeCall(el?.kvPairs, 'keys');
+    if (kvKeys && typeof kvKeys.length === 'number') {
+      rawKeys = Array.from(kvKeys);
+    } else if (el?.kvPairs?._collection && typeof el.kvPairs._collection === 'object') {
+      rawKeys = Object.keys(el.kvPairs._collection);
+    }
+  }
+
+  const terms: SBCRequirementTerm[] = [];
+  for (const rk of rawKeys) {
+    const numId = Number(rk);
+    const keyName = Number.isFinite(numId)
+      ? idToName.get(numId) ?? String(rk)
+      : String(rk);
+
+    let rawVal = safeCall(el, 'getValue', Number.isFinite(numId) ? numId : rk);
+    if (rawVal == null) rawVal = safeCall(el?.kvPairs, 'getValue', Number.isFinite(numId) ? numId : rk);
+    if (rawVal == null) rawVal = safeCall(el?.kvPairs, 'get', Number.isFinite(numId) ? numId : rk);
+    if (rawVal == null && el?.kvPairs?._collection) {
+      rawVal = el.kvPairs._collection[String(rk)];
+    }
+
+    let vals = toNumericValues(rawVal);
+    if (keyName === 'CLUB_ID' && normalizeClub && vals.length > 0) {
+      const expanded = new Set<number>(vals);
+      for (const v of vals) {
+        const linked = normalizeClub(v);
+        if (linked && linked !== v) expanded.add(linked);
+      }
+      vals = Array.from(expanded);
+    }
+
+    terms.push({
+      requirementKey: keyName,
+      eligibilityValues: vals,
+    });
+  }
+
+  if (terms.length === 0) return null;
+
+  const first = terms[0];
+  const scope = resolveScopeValue(el.scope, liveScopes);
+  const rawCount = Number(el.count);
+  const count = Number.isFinite(rawCount) ? rawCount : -1;
+
+  const rawLabel = safeCall(el, 'buildString');
+  const label =
+    typeof rawLabel === 'string' && rawLabel.trim() && rawLabel.trim()[0] !== '*'
+      ? rawLabel.trim()
+      : undefined;
+
+  return {
+    requirementKey: first.requirementKey,
+    scope,
+    count,
+    eligibilityValues: first.eligibilityValues,
+    terms: terms.length > 1 ? terms : undefined,
+    label,
+  };
+}
+
+function detectQuality(raw: any): CardQuality {
+  try {
+    if (typeof raw?.isSpecial === 'function' && raw.isSpecial()) return 'special';
+  } catch {
+    // ignore
+  }
+  const rating = Number(raw?.rating ?? raw?._rating ?? 0);
+  if (raw?.isSpecialCard || (typeof raw?.rareflag === 'number' && raw.rareflag > 1)) return 'special';
+  if (rating >= 75) return 'gold';
+  if (rating >= 65) return 'silver';
+  return 'bronze';
+}
+
+function detectHolographic(raw: any): HolographicTier {
+  try {
+    const holo =
+      raw?.holographicTier ??
+      raw?._metaData?.holographicTier ??
+      raw?.foilType ??
+      raw?.getHolographicTier?.();
+    if (typeof holo === 'string') {
+      const low = holo.toLowerCase();
+      if (low.includes('pristine')) return 'pristine';
+      if (low.includes('holo') || low.includes('regular') || low.includes('foil')) return 'regular';
+    }
+    if (raw?.isPristineHolographic === true || raw?.isPristine === true) return 'pristine';
+    if (raw?.isHolographic === true || raw?.isHolo === true) return 'regular';
+  } catch {
+    // ignore
+  }
+  return 'none';
+}
+
+function detectSourceTag(
+  raw: any,
+  opts: {
+    isTradeable: boolean;
+    isDuplicate: boolean;
+    isStorage: boolean;
+    holographic: HolographicTier;
+  }
+): CardSourceTag {
+  if (opts.isStorage) return 'STO';
+  if (opts.isDuplicate) return 'DUP';
+  if (opts.holographic !== 'none') return 'HOLO';
+  if (
+    safeCall(raw, 'isEvolutionPlayer') === true ||
+    Boolean(raw?.upgrades) ||
+    raw?.isEvolution === true ||
+    raw?.isEvo === true ||
+    raw?._metaData?.isEvolution === true ||
+    (typeof raw?.evolutionId === 'number' && raw.evolutionId > 0)
+  ) {
+    return 'EVO';
+  }
+  const sourceStr = String(raw?.source ?? raw?._source ?? '').toUpperCase();
+  if (sourceStr.includes('SBC')) return 'SBC';
+  if (sourceStr.includes('OBJ')) return 'OBJ';
+  if (sourceStr.includes('SEASON') || sourceStr === 'SP') return 'SP';
+  return opts.isTradeable ? 'TRD' : 'UT';
+}
+
+export function normalizeEAItem(
+  raw: any,
+  scopeFlags: { isStorage?: boolean; isUnassigned?: boolean } = {}
+): NormalizedPlayerItem {
+  const pw = getPageWindow();
+  let chemUtil: any = null;
+  try {
+    if (pw.UTSquadChemCalculatorUtils && pw.services?.Chemistry) {
+      chemUtil = new pw.UTSquadChemCalculatorUtils();
+      chemUtil.chemService = pw.services.Chemistry;
+      chemUtil.teamConfigRepo = pw.repositories?.TeamConfig;
+    }
+  } catch {
+    chemUtil = null;
+  }
+
+  const meta = raw?._metaData ?? {};
+  const id = Number(raw?.id ?? meta?.id ?? 0);
+  const definitionId = Number(raw?.definitionId ?? raw?.resourceId ?? id);
+  const baseId =
+    Number(raw?.databaseId ?? meta?.databaseId ?? raw?.baseId ?? meta?.baseId) ||
+    (definitionId & 0xffffff) ||
+    definitionId;
+  const rating = Number(raw?.rating ?? raw?._rating ?? 75);
+
+  let ratingTier = rating <= 64 ? 1 : rating <= 74 ? 2 : 3;
+  const eaTier = safeCall(raw, 'getTier');
+  if (typeof eaTier === 'number' && eaTier >= 1 && eaTier <= 3) {
+    ratingTier = eaTier;
+  }
+
+  const name =
+    raw?._staticData?.name ||
+    raw?._staticData?.knownAs ||
+    meta?.name ||
+    raw?.name ||
+    `Player #${definitionId}`;
+
+  const rawPos =
+    raw?.preferredPosition ??
+    meta?.preferredPosition ??
+    raw?.position ??
+    raw?.possiblePositions?.[0] ??
+    'CM';
+  const preferredPosition = normalizePositionCode(rawPos);
+  const possiblePositionsRaw: unknown[] = Array.isArray(raw?.possiblePositions)
+    ? raw.possiblePositions
+    : Array.isArray(meta?.possiblePositions)
+    ? meta.possiblePositions
+    : [preferredPosition];
+  const possiblePositions = Array.from(
+    new Set([preferredPosition, ...possiblePositionsRaw.map(normalizePositionCode)])
+  );
+
+  const teamId = Number(raw?.teamId ?? meta?.teamId ?? 0);
+  let normalizedClubId = teamId;
+  try {
+    const linked =
+      safeCall(pw.repositories?.TeamConfig, 'getLinkedTeam', teamId) ??
+      safeCall(chemUtil, 'normalizeClubId', teamId);
+    if (typeof linked === 'number' && Number.isFinite(linked) && linked > 0) {
+      normalizedClubId = linked;
+    }
+  } catch {
+    normalizedClubId = teamId;
+  }
+
+  const leagueId = Number(raw?.leagueId ?? meta?.leagueId ?? 0);
+  const nationId = Number(raw?.nationId ?? meta?.nationId ?? 0);
+  const rarityId = Number(raw?.rareflag ?? meta?.rareflag ?? 0);
+  let rarityName: string | undefined;
+  try {
+    const locKey = `item.raretype${rarityId}`;
+    const localized = safeCall(pw.services?.Localization, 'localize', locKey);
+    if (
+      typeof localized === 'string' &&
+      localized.trim() &&
+      !localized.startsWith('*') &&
+      localized !== locKey
+    ) {
+      rarityName = localized.trim();
+    }
+  } catch {
+    rarityName = undefined;
+  }
+  const groups: number[] = Array.isArray(raw?.groups) && raw.groups.length > 0 ? raw.groups.map(Number) : [0];
+  const maxChem = Number(raw?.maxChem ?? (leagueId === 2118 ? 3 : 0));
+  const isIcon =
+    safeCall(raw, 'isLegend') === true ||
+    leagueId === 2118 ||
+    (normalizedClubId === 0 && maxChem === 3);
+  const isHero =
+    !isIcon &&
+    (safeCall(raw, 'isLeagueHeroItem') === true ||
+      (maxChem === 3 && (groups.includes(72) || rarityId === 72)));
+
+  let isTradeable = true;
+  if (
+    raw?.untradeable === true ||
+    safeCall(raw, 'isUntradeable') === true ||
+    raw?.tradable === false ||
+    safeCall(raw, 'isTradeable') === false
+  ) {
+    isTradeable = false;
+  } else if (typeof raw?.tradable === 'boolean') {
+    isTradeable = raw.tradable;
+  } else if (typeof raw?.isTradeable === 'function') {
+    isTradeable = Boolean(safeCall(raw, 'isTradeable'));
+  } else if (typeof raw?.untradeable === 'boolean') {
+    isTradeable = !raw.untradeable;
+  }
+
+  // IMPORTANT: On EA's UTItemEntity, `item.isDuplicate` is a METHOD, not a boolean!
+  // Always invoke it if it's a function so we don't falsely mark every card as DUP.
+  const isDuplicate =
+    typeof raw?.isDuplicate === 'function'
+      ? Boolean(safeCall(raw, 'isDuplicate'))
+      : Boolean((Number(raw?.duplicateId) || 0) > 0 || raw?.isDuplicate === true);
+
+  const isStorage = Boolean(scopeFlags.isStorage || raw?.isStorage === true || raw?.pile === 11);
+  if (isStorage) isTradeable = false;
+  const isUnassigned = Boolean(scopeFlags.isUnassigned || raw?.isUnassigned === true || raw?.pile === 6);
+  const isLimitedUse = safeCall(raw, 'isLimitedUse') === true;
+  const isTimeLimited = safeCall(raw, 'isTimeLimited') === true;
+  const isLoanedFlag =
+    safeCall(raw, 'isLoaned') === true ||
+    raw?.isLoan === true ||
+    (typeof raw?.loan === 'number' && raw.loan >= 0);
+  const rawLoans = typeof raw?.loans === 'number' ? raw.loans : -1;
+  const loans = rawLoans >= 0 ? rawLoans : isLimitedUse || isLoanedFlag ? 1 : -1;
+  const isAcademy = safeCall(raw, 'isEnrolledInAcademy') === true;
+  const isFirstOwner = Number(raw?.owners) === 1;
+  const concept = Boolean(raw?.concept);
+
+  const holographic = detectHolographic(raw);
+  const quality = detectQuality(raw);
+  const isSpecial = quality === 'special';
+  const sourceTag = detectSourceTag(raw, { isTradeable, isDuplicate, isStorage, holographic });
+
+  const attrs = Array.isArray(raw?.attributes)
+    ? raw.attributes.map((a: any) => Number(a?.value ?? a ?? 70))
+    : Array.isArray(meta?.attributes)
+    ? meta.attributes.map((a: any) => Number(a ?? 70))
+    : [rating, rating, rating, rating, rating, rating];
+
+  const playStylesPlusCount = Array.isArray(raw?.playStylePlus)
+    ? raw.playStylePlus.length
+    : Number(meta?.playStylesPlusCount ?? 0);
+
+  const sbsScore =
+    typeof raw?.sbsScore === 'number'
+      ? raw.sbsScore
+      : typeof raw?.sbcScore === 'number'
+      ? raw.sbcScore
+      : typeof raw?.streamlinedScore === 'number'
+      ? raw.streamlinedScore
+      : undefined;
+
+  return {
+    id,
+    definitionId,
+    baseId,
+    name,
+    rating,
+    ratingTier,
+    quality,
+    rarityId,
+    rarityName,
+    groups,
+    isSpecial,
+    holographic,
+    preferredPosition,
+    possiblePositions,
+    teamId,
+    normalizedClubId,
+    leagueId,
+    nationId,
+    isIcon,
+    isHero,
+    isTradeable,
+    isFirstOwner,
+    isDuplicate,
+    isStorage,
+    isUnassigned,
+    isAcademy,
+    concept,
+    loans,
+    isTimeLimited,
+    sourceTag,
+    marketPrice: typeof raw?.marketPrice === 'number' ? raw.marketPrice : null,
+    eaStreamlinedScore: sbsScore,
+    stats: {
+      pace: attrs[0] ?? rating,
+      shooting: attrs[1] ?? rating,
+      passing: attrs[2] ?? rating,
+      dribbling: attrs[3] ?? rating,
+      defending: attrs[4] ?? rating,
+      physicality: attrs[5] ?? rating,
+      skillMoves: Number(raw?.skillMoves ?? meta?.skillMoves ?? 3),
+      weakFoot: Number(raw?.weakFoot ?? meta?.weakFoot ?? 3),
+      playStylesPlusCount,
+    },
+    rawRef: raw,
+  };
+}
+
+function tryLocalizeKey(pw: any, key: string): string | undefined {
+  if (!key) return undefined;
+  try {
+    const val = safeCall(pw?.services?.Localization, 'localize', key);
+    if (typeof val === 'string') {
+      const trimmed = val.trim();
+      if (trimmed && !trimmed.startsWith('*') && trimmed !== key) {
+        return trimmed;
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return undefined;
+}
+
+/**
+ * Extracts normalized SBC reward metadata (player items, packs, picks, coins) from EA's
+ * `UTSBCSet.awards` or `UTSBCChallenge.awards` array.
+ */
+export function extractEAAwards(
+  rawAwards: any,
+  pw: any = getPageWindow(),
+  defaultGroupReward = false
+): SBCRewardMeta[] {
+  const list: any[] = Array.isArray(rawAwards)
+    ? rawAwards
+    : Array.isArray(rawAwards?.awards)
+    ? rawAwards.awards
+    : [];
+  if (list.length === 0) return [];
+
+  const out: SBCRewardMeta[] = [];
+  for (const aw of list) {
+    if (!aw || typeof aw !== 'object') continue;
+    const isGroupReward = Boolean(aw.isGroupReward ?? defaultGroupReward);
+    const rawItem = safeCall(aw, 'getItem') ?? aw.item ?? aw._item;
+    const isUntradeable = Boolean(
+      aw.isUntradable === true ||
+        aw.isUntradeable === true ||
+        aw.untradable === true ||
+        aw.untradeable === true ||
+        rawItem?.untradeable === true ||
+        safeCall(rawItem, 'isUntradeable') === true
+    );
+    const isTradeable =
+      aw.isTradeable === true || aw.tradable === true ? true : !isUntradeable;
+
+    if (
+      rawItem &&
+      Number(rawItem.definitionId ?? rawItem.resourceId ?? rawItem.id ?? 0) > 0 &&
+      (typeof rawItem.isPlayer !== 'function' || safeCall(rawItem, 'isPlayer') !== false)
+    ) {
+      const rewardPlayer = normalizeEAItem(rawItem);
+      out.push({
+        kind: 'player',
+        label: `${rewardPlayer.name} (${rewardPlayer.rating})`,
+        isTradeable,
+        isGroupReward,
+        rewardPlayer,
+        minRating: rewardPlayer.rating,
+        playerCount: 1,
+      });
+      continue;
+    }
+
+    const typeStr = String(aw.type ?? aw.awardType ?? '').toLowerCase();
+    const numericVal = Number(aw.value ?? aw.packId ?? aw.count ?? 0);
+    if (typeStr.includes('coin') && Number.isFinite(numericVal) && numericVal > 0) {
+      out.push({
+        kind: 'coins',
+        label: `${numericVal} Coins`,
+        isTradeable: true,
+        isGroupReward,
+        estimatedValue: numericVal,
+      });
+      continue;
+    }
+
+    let label =
+      (typeof aw.packName === 'string' && aw.packName.trim()) ||
+      (typeof aw.name === 'string' && aw.name.trim()) ||
+      (typeof aw.title === 'string' && aw.title.trim()) ||
+      (typeof aw.description === 'string' && aw.description.trim()) ||
+      (typeof aw._packName === 'string' && aw._packName.trim()) ||
+      (typeof aw.pack?.packName === 'string' && aw.pack.packName.trim()) ||
+      (typeof aw.pack?.name === 'string' && aw.pack.name.trim()) ||
+      '';
+
+    if (!label && Number.isFinite(numericVal) && numericVal > 0) {
+      label =
+        tryLocalizeKey(pw, `pack.name.${numericVal}`) ||
+        tryLocalizeKey(pw, `store.pack.${numericVal}.name`) ||
+        tryLocalizeKey(pw, `pack.${numericVal}`) ||
+        '';
+    }
+
+    const kind: SBCRewardMeta['kind'] =
+      /pick|選/i.test(label) || typeStr.includes('pick')
+        ? 'pick'
+        : typeStr.includes('pack') || aw.pack || aw.packName || label
+        ? 'pack'
+        : 'unknown';
+
+    out.push({
+      kind,
+      label: label || '獎勵包',
+      isTradeable,
+      isGroupReward,
+    });
+  }
+  return out;
+}
+
+/**
+ * Normalizes an EA `UTSBCSet` object (from SBC Hub tile views or `initWithSBCSet`) into a
+ * lightweight `SBCSetSummary` for Hub badges and challenge enrichment.
+ */
+export function normalizeEASBCSet(rawSet: any, pw: any = getPageWindow()): SBCSetSummary {
+  const rawChallenges = safeCall(rawSet, 'getChallenges') ?? rawSet?.challenges;
+  const challengeList = Array.isArray(rawChallenges) ? rawChallenges : [];
+  const challengesCount = Math.max(
+    1,
+    Number(rawSet?.challengesCount ?? (challengeList.length || 1))
+  );
+  const challengesCompletedCount = Math.max(
+    0,
+    Number(rawSet?.challengesCompletedCount ?? 0)
+  );
+  const repeatabilityMode = rawSet?.repeatabilityMode;
+  const repeatable = Boolean(
+    rawSet?.repeatable ||
+      (typeof repeatabilityMode === 'string' &&
+        repeatabilityMode.toUpperCase() !== 'NON_REPEATABLE' &&
+        repeatabilityMode.toUpperCase() !== 'NONE') ||
+      (typeof repeatabilityMode === 'number' && repeatabilityMode > 0)
+  );
+  const timesCompleted = Math.max(0, Number(rawSet?.timesCompleted ?? 0));
+  const endTimeNum = Number(rawSet?.endTime ?? 0);
+  const endTime = Number.isFinite(endTimeNum) && endTimeNum > 0 ? endTimeNum : undefined;
+  const isCompleted = Boolean(
+    safeCall(rawSet, 'isCompleted') ??
+      rawSet?.completed ??
+      (challengesCompletedCount >= challengesCount && !repeatable)
+  );
+
+  let requiresTotw = false;
+  for (const ch of challengeList) {
+    const reqs = ch?.eligibilityRequirements;
+    if (!Array.isArray(reqs)) continue;
+    for (const el of reqs) {
+      const parsed = parseEAEligibilityRequirement(el, pw?.SBCEligibilityKey, pw?.SBCEligibilityScope);
+      if (!parsed) continue;
+      if (
+        (parsed.requirementKey === 'PLAYER_RARITY' &&
+          parsed.eligibilityValues.some((v) => Number(v) === 3)) ||
+        parsed.terms?.some(
+          (t) =>
+            t.requirementKey === 'PLAYER_RARITY' &&
+            t.eligibilityValues.some((v) => Number(v) === 3)
+        ) ||
+        (parsed.label && /\b(totw|team of the week|in-?form)\b|週黑|每週最佳/i.test(parsed.label))
+      ) {
+        requiresTotw = true;
+        break;
+      }
+    }
+    if (requiresTotw) break;
+  }
+
+  const awards = extractEAAwards(safeCall(rawSet, 'getAwards') ?? rawSet?.awards, pw, true);
+  const estCostNum = Number(rawSet?.estimatedTotalCost);
+
+  return {
+    id: String(rawSet?.id ?? rawSet?.setId ?? ''),
+    name: String(rawSet?.name ?? rawSet?.title ?? '').trim() || 'SBC',
+    description:
+      typeof rawSet?.description === 'string' && rawSet.description.trim()
+        ? rawSet.description.trim()
+        : undefined,
+    challengesCount,
+    challengesCompletedCount,
+    repeatable,
+    timesCompleted,
+    endTime,
+    isCompleted,
+    requiresTotw: requiresTotw || undefined,
+    awards,
+    estimatedTotalCost: Number.isFinite(estCostNum) && estCostNum > 0 ? estCostNum : undefined,
+  };
+}
+
+function observeAsPromise<T = any>(observable: any): Promise<T> {
+  return new Promise((resolve) => {
+    try {
+      const token = {};
+      observable.observe(token, (_sender: any, response: any) => {
+        try {
+          observable.unobserve?.(token);
+        } catch {
+          // ignore
+        }
+        resolve(response as T);
+      });
+    } catch {
+      resolve({ success: false } as unknown as T);
+    }
+  });
+}
+
+export class RealEABridge implements CompanionBridge {
+  public readonly isMock = false;
+  private clubCache: { items: NormalizedPlayerItem[]; fetchedAt: number } | null = null;
+  private storageCache: { items: NormalizedPlayerItem[]; fetchedAt: number } | null = null;
+  private consumedItemIds = new Set<number>();
+  private cacheGeneration = 0;
+  private inFlightInventory: {
+    generation: number;
+    promise: Promise<NormalizedPlayerItem[]>;
+    listeners: Set<(progress: InventoryProgress) => void>;
+  } | null = null;
+
+  public invalidateCache(): void {
+    this.cacheGeneration += 1;
+    this.clubCache = null;
+    this.storageCache = null;
+    this.inFlightInventory = null;
+  }
+
+  public removeItemsFromCache(ids: number[]): void {
+    if (!ids || ids.length === 0) return;
+    const idSet = new Set(ids.filter((n) => Number.isFinite(n) && n > 0));
+    if (idSet.size === 0) return;
+    // EA item IDs are unique per card instance; once submitted to an SBC or discarded,
+    // that exact ID can never return (even a newly packed duplicate gets a new ID).
+    // Tombstoning prevents eventually-consistent EA search responses from resurrecting old cards.
+    for (const id of idSet) {
+      this.consumedItemIds.add(id);
+    }
+    if (this.clubCache) {
+      this.clubCache = {
+        ...this.clubCache,
+        items: this.clubCache.items.filter((p) => !idSet.has(p.id)),
+      };
+    }
+    if (this.storageCache) {
+      this.storageCache = {
+        ...this.storageCache,
+        items: this.storageCache.items.filter((p) => !idSet.has(p.id)),
+      };
+    }
+  }
+
+  public async getClubPlayers(
+    forceRefresh = false,
+    onProgress?: (progress: InventoryProgress) => void
+  ): Promise<NormalizedPlayerItem[]> {
+    if (
+      !forceRefresh &&
+      this.clubCache &&
+      Date.now() - this.clubCache.fetchedAt < INVENTORY_CACHE_TTL_MS
+    ) {
+      const liveCached = this.clubCache.items.filter((p) => !this.consumedItemIds.has(p.id));
+      onProgress?.({
+        phase: 'club',
+        fetchedCount: liveCached.length,
+        fromCache: true,
+        message: `使用球會快取（${liveCached.length} 張）`,
+      });
+      return liveCached;
+    }
+
+    const pw = getPageWindow();
+    if (!pw.services?.Club?.search) return [];
+    const testCriteria = createPlayerSearchCriteria(pw, 0, false);
+    if (!testCriteria) return [];
+
+    markEAItemPilesDirty(pw, ['CLUB']);
+    const startGen = this.cacheGeneration;
+    try {
+      pw.services.Club.clubDao?.resetStatsCache?.();
+      pw.services.Club.getStats?.();
+    } catch {
+      // ignore
+    }
+
+    const gathered: NormalizedPlayerItem[] = [];
+    const seenIds = new Set<number>();
+    let offset = 0;
+    const maxPages = 45;
+    for (let page = 0; page < maxPages; page++) {
+      onProgress?.({
+        phase: 'club',
+        page: page + 1,
+        fetchedCount: gathered.length,
+        message: `正在讀取球會卡池（第 ${page + 1} 頁，已讀取 ${gathered.length} 張）...`,
+      });
+      if (page > 0) await sleep(randomPagePause());
+      const criteria = page === 0 ? testCriteria : createPlayerSearchCriteria(pw, offset, false);
+      if (!criteria) break;
+      const res = await observeAsPromise(pw.services.Club.search(criteria));
+      if (STOP_STATUS_CODES.has(Number(res?.status))) {
+        onProgress?.({
+          phase: 'stopped',
+          page: page + 1,
+          fetchedCount: gathered.length,
+          message: `⚠️ EA 返回狀態碼 ${res?.status}，已安全暫停讀取（已取得 ${gathered.length} 張）`,
+        });
+        break;
+      }
+      const items = res?.response?.items ?? [];
+      let newRawCount = 0;
+      for (const raw of items) {
+        const rawId = Number(raw?.id ?? raw?._metaData?.id ?? 0);
+        if (rawId > 0) {
+          if (seenIds.has(rawId)) continue;
+          seenIds.add(rawId);
+        }
+        newRawCount += 1;
+        if (rawId > 0 && this.consumedItemIds.has(rawId)) continue;
+        if (typeof raw?.isPlayer === 'function' && !raw.isPlayer()) continue;
+        gathered.push(normalizeEAItem(raw));
+      }
+      if (
+        !res?.success ||
+        res?.status === 400 ||
+        res?.response?.retrievedAll ||
+        res?.response?.endOfList ||
+        items.length === 0 ||
+        newRawCount === 0
+      ) {
+        break;
+      }
+      offset += items.length;
+    }
+
+    if (this.cacheGeneration === startGen) {
+      this.clubCache = { items: gathered, fetchedAt: Date.now() };
+    }
+    onProgress?.({
+      phase: 'club',
+      fetchedCount: gathered.length,
+      message: `球會卡池讀取完成（${gathered.length} 張）`,
+    });
+    return gathered.slice();
+  }
+
+  public async getStoragePlayers(
+    forceRefresh = false,
+    onProgress?: (progress: InventoryProgress) => void
+  ): Promise<NormalizedPlayerItem[]> {
+    if (
+      !forceRefresh &&
+      this.storageCache &&
+      Date.now() - this.storageCache.fetchedAt < INVENTORY_CACHE_TTL_MS
+    ) {
+      const liveCached = this.storageCache.items.filter((p) => !this.consumedItemIds.has(p.id));
+      onProgress?.({
+        phase: 'storage',
+        fetchedCount: liveCached.length,
+        fromCache: true,
+        message: `使用 SBC 倉庫快取（${liveCached.length} 張）`,
+      });
+      return liveCached;
+    }
+
+    const pw = getPageWindow();
+    if (!pw.services?.Item?.searchStorageItems) return [];
+    const testCriteria = createPlayerSearchCriteria(pw, 0, true);
+    if (!testCriteria) return [];
+
+    markEAItemPilesDirty(pw, ['STORAGE']);
+    const startGen = this.cacheGeneration;
+    const gathered: NormalizedPlayerItem[] = [];
+    const seenIds = new Set<number>();
+    let offset = 0;
+    for (let page = 0; page < 10; page++) {
+      onProgress?.({
+        phase: 'storage',
+        page: page + 1,
+        fetchedCount: gathered.length,
+        message: `正在讀取 SBC 倉庫（第 ${page + 1} 頁，已讀取 ${gathered.length} 張）...`,
+      });
+      if (page > 0) await sleep(randomPagePause());
+      const criteria = page === 0 ? testCriteria : createPlayerSearchCriteria(pw, offset, true);
+      if (!criteria) break;
+      const res = await observeAsPromise(pw.services.Item.searchStorageItems(criteria));
+      if (STOP_STATUS_CODES.has(Number(res?.status))) {
+        onProgress?.({
+          phase: 'stopped',
+          page: page + 1,
+          fetchedCount: gathered.length,
+          message: `⚠️ EA 返回狀態碼 ${res?.status}，已安全暫停讀取倉庫`,
+        });
+        break;
+      }
+      const items = res?.response?.items ?? [];
+      let newRawCount = 0;
+      for (const raw of items) {
+        const rawId = Number(raw?.id ?? raw?._metaData?.id ?? 0);
+        if (rawId > 0) {
+          if (seenIds.has(rawId)) continue;
+          seenIds.add(rawId);
+        }
+        newRawCount += 1;
+        if (rawId > 0 && this.consumedItemIds.has(rawId)) continue;
+        if (typeof raw?.isPlayer === 'function' && !raw.isPlayer()) continue;
+        gathered.push(normalizeEAItem(raw, { isStorage: true }));
+      }
+      if (
+        !res?.success ||
+        res?.status === 400 ||
+        res?.response?.retrievedAll ||
+        res?.response?.endOfList ||
+        items.length === 0 ||
+        newRawCount === 0
+      ) {
+        break;
+      }
+      offset += items.length;
+    }
+
+    if (this.cacheGeneration === startGen) {
+      this.storageCache = { items: gathered, fetchedAt: Date.now() };
+    }
+    onProgress?.({
+      phase: 'storage',
+      fetchedCount: gathered.length,
+      message: `SBC 倉庫讀取完成（${gathered.length} 張）`,
+    });
+    return gathered.slice();
+  }
+
+  public async getUnassignedPlayers(
+    onProgress?: (progress: InventoryProgress) => void
+  ): Promise<NormalizedPlayerItem[]> {
+    const pw = getPageWindow();
+    if (!pw.services?.Item?.requestUnassignedItems) return [];
+    markEAItemPilesDirty(pw, ['PURCHASED', 'INBOX']);
+    onProgress?.({
+      phase: 'unassigned',
+      fetchedCount: 0,
+      message: '正在讀取未分配區...',
+    });
+    const res = await observeAsPromise(pw.services.Item.requestUnassignedItems());
+    const items = res?.response?.items ?? [];
+    const normalized = items
+      .filter((r: any) => (typeof r?.isPlayer === 'function' ? r.isPlayer() : true))
+      .map((r: any) => normalizeEAItem(r, { isUnassigned: true }))
+      .filter((item: NormalizedPlayerItem) => !this.consumedItemIds.has(item.id));
+    onProgress?.({
+      phase: 'unassigned',
+      fetchedCount: normalized.length,
+      message: `未分配區讀取完成（${normalized.length} 張）`,
+    });
+    return normalized;
+  }
+
+  public async getTransferPlayers(): Promise<NormalizedPlayerItem[]> {
+    const pw = getPageWindow();
+    if (!pw.services?.Item?.requestTransferItems) return [];
+    const res = await observeAsPromise(pw.services.Item.requestTransferItems());
+    const items = res?.response?.items ?? [];
+    return items
+      .filter((r: any) => (typeof r?.isPlayer === 'function' ? r.isPlayer() : true))
+      .map((r: any) => normalizeEAItem(r));
+  }
+
+  public async getAllInventory(
+    onProgress?: (progress: InventoryProgress) => void,
+    forceRefresh = false
+  ): Promise<NormalizedPlayerItem[]> {
+    if (forceRefresh) {
+      this.invalidateCache();
+    }
+
+    const existing = this.inFlightInventory;
+    if (existing && existing.generation === this.cacheGeneration) {
+      if (onProgress) existing.listeners.add(onProgress);
+      try {
+        return (await existing.promise).filter((p) => !this.consumedItemIds.has(p.id));
+      } finally {
+        if (onProgress) existing.listeners.delete(onProgress);
+      }
+    }
+
+    const gen = this.cacheGeneration;
+    const listeners = new Set<(progress: InventoryProgress) => void>();
+    if (onProgress) listeners.add(onProgress);
+
+    const emit = (progress: InventoryProgress) => {
+      for (const cb of Array.from(listeners)) {
+        try {
+          cb(progress);
+        } catch {
+          // ignore subscriber error
+        }
+      }
+    };
+
+    const run = (async () => {
+      const storage = await this.getStoragePlayers(forceRefresh, emit);
+      const unassigned = await this.getUnassignedPlayers(emit);
+      const club = await this.getClubPlayers(forceRefresh, emit);
+      const seen = new Set<number>();
+      const all: NormalizedPlayerItem[] = [];
+      for (const item of [...storage, ...unassigned, ...club]) {
+        if (item.id > 0) {
+          if (this.consumedItemIds.has(item.id)) continue;
+          if (seen.has(item.id)) continue;
+          seen.add(item.id);
+        }
+        all.push(item);
+      }
+      emit({
+        phase: 'done',
+        fetchedCount: all.length,
+        message: `卡池讀取完成：共 ${all.length} 張（球會 ${club.length} · 倉庫 ${storage.length} · 未分配 ${unassigned.length}）`,
+      });
+      return all;
+    })();
+
+    const entry = { generation: gen, promise: run, listeners };
+    this.inFlightInventory = entry;
+    try {
+      return (await run).slice();
+    } finally {
+      if (this.inFlightInventory === entry) {
+        this.inFlightInventory = null;
+      }
+    }
+  }
+
+  public async getActiveSquadPlayerIds(): Promise<Set<number>> {
+    const ids = new Set<number>();
+    const pw = getPageWindow();
+    try {
+      const persona = pw.services?.User?.getUser?.()?.getSelectedPersona?.();
+      const activeSquad = pw.repositories?.Squad?.squads
+        ?.get?.(persona)
+        ?.get?.(pw.services?.Squad?.activeSquad);
+      activeSquad?.getPlayers?.()?.forEach((slot: any) => {
+        const id = Number(slot?.item?.id ?? slot?._item?.id ?? 0);
+        if (id > 0) ids.add(id);
+      });
+    } catch {
+      // ignore
+    }
+    return ids;
+  }
+
+  public async getStorageCapacity(): Promise<{ used: number; max: number }> {
+    const storage = await this.getStoragePlayers();
+    return { used: storage.length, max: 100 };
+  }
+
+  private resolveCurrentRawChallenge(): {
+    challenge: any;
+    workAreaCtrl?: any;
+    sbcSet?: any;
+  } | null {
+    const pw = getPageWindow();
+    try {
+      const root =
+        pw._appMain?._rootViewController ?? safeCall(pw.getAppMain?.(), 'getRootViewController');
+      if (!root) return null;
+
+      // DFS walk across controller tree (covers both Traditional SBC & FC 27 UTOneClickSBCWorkAreaViewController)
+      const stack: any[] = [root];
+      const seen = new Set<any>();
+      let foundSet: any = null;
+      for (let steps = 0; stack.length && steps < 400; steps++) {
+        const ctrl = stack.pop();
+        if (!ctrl || seen.has(ctrl)) continue;
+        seen.add(ctrl);
+
+        const ctrlSet = ctrl._sbcSet ?? ctrl.sbcSet ?? ctrl._set ?? ctrl.set;
+        if (ctrlSet && typeof ctrlSet === 'object' && (ctrlSet.awards || ctrlSet.challengesCount || ctrlSet.name)) {
+          foundSet = ctrlSet;
+        }
+
+        const vm = safeCall(ctrl, 'getViewModel') ?? ctrl._viewModel;
+        const isOneClick =
+          vm &&
+          typeof vm.selectItem === 'function' &&
+          typeof vm.getSelectionLimit === 'function';
+        if (isOneClick && safeCall(ctrl, 'isViewDisplayed') !== false) {
+          const ch = ctrl._challenge ?? ctrl.challenge ?? vm.challenge ?? vm._challenge;
+          if (ch) return { challenge: ch, workAreaCtrl: ctrl, sbcSet: ctrlSet ?? foundSet };
+        }
+
+        const ch = ctrl._challenge ?? ctrl.challenge ?? vm?.challenge;
+        if (ch && (ch.eligibilityRequirements || typeof ch.scoreRequirement === 'number')) {
+          return { challenge: ch, sbcSet: ctrlSet ?? foundSet };
+        }
+
+        for (const next of [
+          ctrl.currentController,
+          ctrl.rightController,
+          ctrl.leftController,
+          ctrl.presentedViewController,
+          ...(Array.isArray(ctrl.childViewControllers) ? ctrl.childViewControllers : []),
+        ]) {
+          if (next && !seen.has(next)) stack.push(next);
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return null;
+  }
+
+  public async getCurrentChallenge(): Promise<SBCChallenge | null> {
+    const pw = getPageWindow();
+    const resolved = this.resolveCurrentRawChallenge();
+    if (!resolved?.challenge) return null;
+    const raw = resolved.challenge;
+
+    const matchesSet = (candidateSet: any): boolean => {
+      if (!candidateSet || typeof candidateSet !== 'object') return false;
+      const rawSetId = raw.setId ?? raw.sbcSetId;
+      if (rawSetId !== undefined && candidateSet.id !== undefined) {
+        return String(rawSetId) === String(candidateSet.id);
+      }
+      const chList = safeCall(candidateSet, 'getChallenges') ?? candidateSet.challenges;
+      if (Array.isArray(chList) && chList.length > 0 && raw.id !== undefined) {
+        return chList.some((c: any) => String(c?.id ?? '') === String(raw.id));
+      }
+      return true;
+    };
+
+    const candidateSet =
+      resolved.sbcSet ??
+      raw.sbcSet ??
+      raw.set ??
+      (matchesSet(pw.__FC27E_CURRENT_SBC_SET__) ? pw.__FC27E_CURRENT_SBC_SET__ : null);
+    const parentSet = candidateSet && matchesSet(candidateSet) ? candidateSet : null;
+    const setSummary = parentSet ? normalizeEASBCSet(parentSet, pw) : null;
+    const challengeAwards = extractEAAwards(safeCall(raw, 'getAwards') ?? raw.awards, pw, false);
+    const mergedAwards =
+      setSummary && setSummary.awards.length > 0 ? setSummary.awards : challengeAwards;
+
+    const sharedMeta = {
+      setName:
+        setSummary?.name ??
+        (typeof raw.setName === 'string' && raw.setName.trim() ? raw.setName.trim() : undefined),
+      description:
+        (typeof raw.description === 'string' && raw.description.trim()
+          ? raw.description.trim()
+          : undefined) ?? setSummary?.description,
+      awards: mergedAwards.length > 0 ? mergedAwards : undefined,
+      repeatable:
+        setSummary?.repeatable ??
+        (typeof raw.repeatable === 'boolean' ? raw.repeatable : undefined),
+      timesCompleted:
+        setSummary?.timesCompleted ??
+        (typeof raw.timesCompleted === 'number' ? raw.timesCompleted : undefined),
+      challengesCount: setSummary?.challengesCount,
+      endTime:
+        (typeof raw.endTime === 'number' && raw.endTime > 0 ? raw.endTime : undefined) ??
+        setSummary?.endTime,
+    };
+
+    // Detect FC 27 Streamlined / One-Click Score-Target SBC
+    const targetScoreNum = Number(raw.scoreRequirement ?? raw.targetScore);
+    if (
+      raw.isStreamlined ||
+      raw.challengeType === 'STREAMLINED' ||
+      resolved.workAreaCtrl ||
+      (Number.isFinite(targetScoreNum) && targetScoreNum > 0)
+    ) {
+      const vm = safeCall(resolved.workAreaCtrl, 'getViewModel') ?? resolved.workAreaCtrl?._viewModel;
+      const limit = Number(
+        safeCall(vm, 'getSelectionLimit') ?? raw.maxSubmitBatch ?? 15
+      );
+      const streamlined: StreamlinedSBCChallenge = {
+        kind: 'streamlined',
+        id: String(raw.id ?? raw.challengeId ?? 'streamlined-current'),
+        name: String(raw.name ?? 'Streamlined SBC'),
+        ...sharedMeta,
+        targetScore: Number.isFinite(targetScoreNum) && targetScoreNum > 0 ? targetScoreNum : 1000,
+        currentScore: Number(raw.submittedScore ?? raw.currentScore ?? raw.progressScore ?? 0),
+        minRating: typeof raw.minRating === 'number' ? raw.minRating : undefined,
+        maxRating: typeof raw.maxRating === 'number' ? raw.maxRating : undefined,
+        maxSubmitBatch: Number.isFinite(limit) && limit > 0 ? limit : 15,
+        rawChallenge: { raw, workAreaCtrl: resolved.workAreaCtrl },
+      };
+      return streamlined;
+    }
+
+    const rawPlayers: any[] =
+      (Array.isArray(safeCall(raw.squad, 'getPlayers'))
+        ? safeCall(raw.squad, 'getPlayers').slice(0, 11)
+        : Array.isArray(raw.squad?._players)
+        ? raw.squad._players.slice(0, 11)
+        : []);
+
+    const brickSet = new Set<number>(
+      Array.isArray(raw.squad?.simpleBrickIndices)
+        ? raw.squad.simpleBrickIndices.map(Number).filter((n: number) => Number.isFinite(n) && n >= 0 && n < 11)
+        : []
+    );
+    rawPlayers.forEach((slot: any, idx: number) => {
+      if (
+        safeCall(slot, 'isBrick') === true ||
+        slot?.isBrick === true ||
+        (slot?.requirement &&
+          pw.SBCPlayerRequirementType?.DEFAULT !== undefined &&
+          slot.requirement.playerType !== undefined &&
+          slot.requirement.playerType !== pw.SBCPlayerRequirementType.DEFAULT)
+      ) {
+        brickSet.add(idx);
+      }
+    });
+    const brickIndices = Array.from(brickSet).sort((a, b) => a - b);
+
+    const generalPositions: unknown[] = Array.isArray(raw.squad?._formation?.generalPositions)
+      ? raw.squad._formation.generalPositions
+      : [];
+    const formation = generalPositions.map((pos, idx) =>
+      brickSet.has(idx) ? 'BRICK' : normalizePositionCode(pos)
+    );
+    while (formation.length < 11) formation.push('CM');
+
+    const existingPlayers = rawPlayers.map((slot) => {
+      const it = safeCall(slot, 'getItem') ?? slot?._item ?? slot?.item;
+      return it && Number(it.id ?? 0) > 0 ? normalizeEAItem(it) : null;
+    });
+    while (existingPlayers.length < 11) existingPlayers.push(null);
+
+    const normalizeClub = (clubId: number) => {
+      const linked = safeCall(pw.repositories?.TeamConfig, 'getLinkedTeam', clubId);
+      return typeof linked === 'number' && Number.isFinite(linked) && linked > 0 ? linked : clubId;
+    };
+
+    const constraints: SBCRequirement[] = [];
+    for (const el of raw.eligibilityRequirements ?? []) {
+      const parsed = parseEAEligibilityRequirement(
+        el,
+        pw.SBCEligibilityKey,
+        pw.SBCEligibilityScope,
+        normalizeClub
+      );
+      if (parsed) constraints.push(parsed);
+    }
+
+    const opRaw = String(raw.eligibilityOperation ?? 'AND').toUpperCase();
+    const eligibilityOperation: 'AND' | 'OR' = opRaw === 'OR' || opRaw === '1' ? 'OR' : 'AND';
+
+    const trad: TraditionalSBCChallenge = {
+      kind: 'traditional',
+      id: String(raw.id ?? raw.challengeId ?? 'traditional-current'),
+      name: String(raw.name ?? 'SBC Challenge'),
+      ...sharedMeta,
+      formationName: String(raw.squad?._formation?.name ?? '4-3-3'),
+      formation,
+      brickIndices,
+      existingPlayers,
+      constraints,
+      eligibilityOperation,
+      rawChallenge: raw,
+    };
+    return trad;
+  }
+
+  private syncSBCSquadViews(pw: any, rawChallenge: any): void {
+    try {
+      const controllers = collectMountedControllers(pw);
+      for (const ctrl of controllers) {
+        const clsName = String(ctrl?.className ?? ctrl?.constructor?.name ?? '');
+        const isSbcView =
+          (pw.UTSBCSquadSplitViewController && ctrl instanceof pw.UTSBCSquadSplitViewController) ||
+          (pw.UTSBCSquadOverviewViewController && ctrl instanceof pw.UTSBCSquadOverviewViewController) ||
+          (pw.UTSBCSquadDetailPanelViewController &&
+            ctrl instanceof pw.UTSBCSquadDetailPanelViewController) ||
+          /SBCSquad/i.test(clsName);
+        if (!isSbcView) continue;
+
+        if (typeof ctrl.updateSquad === 'function') {
+          safeCall(ctrl, 'updateSquad', rawChallenge?.squad);
+        }
+        if (typeof ctrl.updateView === 'function') {
+          safeCall(ctrl, 'updateView');
+        } else if (typeof ctrl.renderView === 'function') {
+          safeCall(ctrl, 'renderView');
+        } else if (typeof ctrl.refresh === 'function') {
+          safeCall(ctrl, 'refresh');
+        }
+
+        const view = safeCall(ctrl, 'getView') ?? ctrl._view;
+        if (view && typeof view.render === 'function' && /DetailPanel/i.test(clsName)) {
+          safeCall(view, 'render', rawChallenge);
+        }
+      }
+    } catch {
+      // Never disrupt EA SBC screen lifecycle
+    }
+  }
+
+  public async saveTraditionalSquad(
+    challenge: TraditionalSBCChallenge,
+    squad: (NormalizedPlayerItem | null)[]
+  ): Promise<{ success: boolean; message: string }> {
+    const pw = getPageWindow();
+    const raw = challenge.rawChallenge as any;
+    if (!raw?.squad || !pw.services?.SBC?.saveChallenge) {
+      return { success: false, message: '找不到 EA SBC 服務實例' };
+    }
+    try {
+      const rawItems = squad.map((p) => (p ? p.rawRef ?? null : null));
+      raw.squad.removeAllItems?.();
+      raw.squad.setPlayers?.(rawItems, true);
+      const saveRes = await observeAsPromise(pw.services.SBC.saveChallenge(raw));
+      if (!saveRes?.success) {
+        return { success: false, message: 'EA 儲存 SBC 陣容失敗' };
+      }
+      const savedIds = squad
+        .filter((p): p is NormalizedPlayerItem => Boolean(p && p.id > 0))
+        .map((p) => p.id);
+      recordSavedSBCSquad(pw, challenge.id, savedIds);
+      let reloadedSquad = raw.squad;
+      if (pw.services.SBC.loadChallengeData) {
+        const reloadRes = await observeAsPromise(pw.services.SBC.loadChallengeData(raw));
+        if (reloadRes?.response?.squad) {
+          reloadedSquad = reloadRes.response.squad;
+        }
+      }
+      safeCall(raw.onDataChange, 'notify', { squad: reloadedSquad });
+      safeCall(raw.squad?.onDataChange, 'notify', reloadedSquad);
+      this.syncSBCSquadViews(pw, raw);
+      return { success: true, message: '已成功填入並儲存 SBC 陣容（請於原畫面手動按 Submit 提交）' };
+    } catch (err) {
+      return { success: false, message: `儲存錯誤：${String(err)}` };
+    }
+  }
+
+  public async submitStreamlinedItems(
+    challenge: StreamlinedSBCChallenge,
+    items: NormalizedPlayerItem[]
+  ): Promise<{ success: boolean; newScore: number; message: string }> {
+    const pw = getPageWindow();
+    const wrapped = challenge.rawChallenge as any;
+    const raw = wrapped?.raw ?? wrapped;
+    const workAreaCtrl = wrapped?.workAreaCtrl;
+
+    try {
+      // Safe mode: clear stale selection then select items inside EA's native One-Click SBC screen
+      const vm = safeCall(workAreaCtrl, 'getViewModel') ?? workAreaCtrl?._viewModel;
+      if (vm && typeof vm.selectItem === 'function') {
+        if (typeof vm.clearSelection === 'function') safeCall(vm, 'clearSelection');
+        else if (typeof vm.deselectAll === 'function') safeCall(vm, 'deselectAll');
+        else if (typeof vm.resetSelection === 'function') safeCall(vm, 'resetSelection');
+
+        const selectedIds: number[] = [];
+        for (const it of items) {
+          if (it.rawRef) {
+            safeCall(vm, 'selectItem', it.rawRef);
+            if (it.id > 0) selectedIds.push(it.id);
+          }
+        }
+        recordSavedSBCSquad(pw, challenge.id, selectedIds);
+        safeCall(workAreaCtrl, 'refresh');
+        safeCall(workAreaCtrl, 'updateView');
+        safeCall(workAreaCtrl, 'renderView');
+        return {
+          success: true,
+          newScore: challenge.currentScore,
+          message: `已喺 EA 畫面勾選 ${selectedIds.length} 位球員，請自行檢查後按提交`,
+        };
+      }
+
+      if (pw.services?.SBC?.submitStreamlinedChallenge && raw) {
+        const itemIds = items.map((i) => i.id);
+        const res = await observeAsPromise(
+          pw.services.SBC.submitStreamlinedChallenge(raw, itemIds)
+        );
+        if (res?.success) {
+          this.removeItemsFromCache(itemIds);
+          this.invalidateCache();
+          safeCall(workAreaCtrl, 'refresh');
+          safeCall(workAreaCtrl, 'updateView');
+          await this.syncMainView({ movedDestinations: ['storage', 'club'], movedIds: itemIds });
+          const newScore = Number(res?.response?.currentScore ?? challenge.currentScore);
+          return { success: true, newScore, message: 'Streamlined SBC 已提交進度並同步主介面' };
+        }
+      }
+      return {
+        success: false,
+        newScore: challenge.currentScore,
+        message: '請喺 EA 原生 Streamlined 畫面確認已選球員後手動提交',
+      };
+    } catch (err) {
+      return {
+        success: false,
+        newScore: challenge.currentScore,
+        message: `操作錯誤：${String(err)}`,
+      };
+    }
+  }
+
+  public async moveItem(
+    item: NormalizedPlayerItem,
+    destination: 'club' | 'storage' | 'transfer'
+  ): Promise<{ success: boolean; message: string }> {
+    const pw = getPageWindow();
+    if (!pw.services?.Item?.move || !item.rawRef) {
+      return { success: false, message: '找不到 EA Item.move 服務' };
+    }
+    const ItemPile = pw.ItemPile ?? { CLUB: 7, TRANSFER: 5, STORAGE: 11 };
+    const pile =
+      destination === 'storage'
+        ? ItemPile.STORAGE ?? 11
+        : destination === 'transfer'
+        ? ItemPile.TRANSFER ?? 5
+        : ItemPile.CLUB ?? 7;
+    try {
+      pw.__FC27E_INTERNAL_MOVE_DEPTH__ = (Number(pw.__FC27E_INTERNAL_MOVE_DEPTH__) || 0) + 1;
+      let moveObservable: any;
+      try {
+        moveObservable = pw.services.Item.move(item.rawRef, pile);
+      } finally {
+        pw.__FC27E_INTERNAL_MOVE_DEPTH__ = Math.max(
+          0,
+          (Number(pw.__FC27E_INTERNAL_MOVE_DEPTH__) || 1) - 1
+        );
+      }
+      const res = await observeAsPromise(moveObservable);
+      if (res?.success) {
+        this.invalidateCache();
+        const destPile =
+          destination === 'storage'
+            ? 'STORAGE'
+            : destination === 'transfer'
+            ? 'TRANSFER'
+            : 'CLUB';
+        markEAItemPilesDirty(pw, ['PURCHASED', 'INBOX', destPile], true);
+      }
+      return {
+        success: Boolean(res?.success),
+        message: res?.success ? '已移動' : '移動失敗',
+      };
+    } catch (err) {
+      return { success: false, message: String(err) };
+    }
+  }
+
+  /**
+   * Moves multiple items to the same destination in one native EA `services.Item.move(items[], pile)`
+   * request (matching EA's own "Send All to Club / Storage" call), falling back per-item if EA
+   * rejects the batch so partial progress still succeeds cleanly.
+   */
+  public async moveItemsBatch(
+    items: NormalizedPlayerItem[],
+    destination: 'club' | 'storage' | 'transfer'
+  ): Promise<{ success: boolean; movedIds: number[]; message: string }> {
+    const valid = items.filter((it) => Boolean(it.rawRef));
+    if (valid.length === 0) {
+      return { success: false, movedIds: [], message: '找不到可移動的 EA 卡片參照' };
+    }
+    if (valid.length === 1) {
+      const single = await this.moveItem(valid[0], destination);
+      return {
+        success: single.success,
+        movedIds: single.success ? [valid[0].id] : [],
+        message: single.message,
+      };
+    }
+
+    const pw = getPageWindow();
+    if (!pw.services?.Item?.move) {
+      return { success: false, movedIds: [], message: '找不到 EA Item.move 服務' };
+    }
+    const ItemPile = pw.ItemPile ?? { CLUB: 7, TRANSFER: 5, STORAGE: 11 };
+    const pile =
+      destination === 'storage'
+        ? ItemPile.STORAGE ?? 11
+        : destination === 'transfer'
+        ? ItemPile.TRANSFER ?? 5
+        : ItemPile.CLUB ?? 7;
+
+    try {
+      pw.__FC27E_INTERNAL_MOVE_DEPTH__ = (Number(pw.__FC27E_INTERNAL_MOVE_DEPTH__) || 0) + 1;
+      let moveObservable: any;
+      try {
+        moveObservable = pw.services.Item.move(
+          valid.map((it) => it.rawRef),
+          pile
+        );
+      } finally {
+        pw.__FC27E_INTERNAL_MOVE_DEPTH__ = Math.max(
+          0,
+          (Number(pw.__FC27E_INTERNAL_MOVE_DEPTH__) || 1) - 1
+        );
+      }
+      const res = await observeAsPromise(moveObservable);
+      if (res?.success) {
+        this.invalidateCache();
+        const destPile =
+          destination === 'storage'
+            ? 'STORAGE'
+            : destination === 'transfer'
+            ? 'TRANSFER'
+            : 'CLUB';
+        markEAItemPilesDirty(pw, ['PURCHASED', 'INBOX', destPile], true);
+        return {
+          success: true,
+          movedIds: valid.map((it) => it.id),
+          message: `已批次移動 ${valid.length} 張卡`,
+        };
+      }
+    } catch {
+      // Fall back to item-by-item move below
+    }
+
+    // Graceful per-item fallback if EA rejects a mixed batch
+    const movedIds: number[] = [];
+    for (const it of valid) {
+      const r = await this.moveItem(it, destination);
+      if (r.success) movedIds.push(it.id);
+    }
+    return {
+      success: movedIds.length > 0,
+      movedIds,
+      message:
+        movedIds.length > 0
+          ? `已移動 ${movedIds.length}/${valid.length} 張卡`
+          : '批次與單張移動均失敗',
+    };
+  }
+
+  /**
+   * Synchronizes EA Companion Web App's native main view (Unassigned / Pack Reveal,
+   * Detail panel, Transfer List, SBC Storage / Club, Home Unassigned Tile) after plugin
+   * item moves so moved cards disappear immediately from EA's UI without manually leaving
+   * and re-entering the screen.
+   */
+  public async syncMainView(
+    options: {
+      movedDestinations?: Array<'club' | 'storage' | 'transfer'>;
+      movedIds?: number[];
+      sbcRefresh?: boolean;
+    } = {}
+  ): Promise<void> {
+    const pw = getPageWindow();
+    markEAItemPilesDirty(pw, ['PURCHASED', 'INBOX', 'STORAGE', 'CLUB', 'TRANSFER'], true);
+
+    // Let EA backend commit the pile update before re-querying active controllers
+    await sleep(80);
+
+    const controllers = collectMountedControllers(pw);
+    const dests = new Set(options.movedDestinations ?? ['storage', 'club', 'transfer']);
+    const movedIdSet = new Set(options.movedIds ?? []);
+    const refreshedCtrls = new Set<any>();
+    let refreshedUnassigned = false;
+
+    for (const ctrl of controllers) {
+      if (refreshedCtrls.has(ctrl)) continue;
+      const clsName = String(ctrl?.className ?? ctrl?.constructor?.name ?? '');
+
+      // Clear stale right-hand card detail view if its shown item was just moved away
+      const isDetailCtrl =
+        (pw.UTItemDetailsViewController && ctrl instanceof pw.UTItemDetailsViewController) ||
+        /ItemDetails/i.test(clsName);
+      if (isDetailCtrl && movedIdSet.size > 0) {
+        try {
+          const shownItem = safeCall(ctrl, 'getItem') ?? ctrl._item ?? ctrl.item;
+          const shownId = Number(shownItem?.id ?? 0);
+          if (shownId > 0 && movedIdSet.has(shownId)) {
+            if (typeof ctrl.clear === 'function') ctrl.clear();
+            else if (typeof ctrl.reset === 'function') ctrl.reset();
+            else if (typeof ctrl.setItem === 'function') ctrl.setItem(null);
+            refreshedCtrls.add(ctrl);
+          }
+        } catch {
+          // ignore
+        }
+        continue;
+      }
+
+      // Unassigned Split View: unwrap listViewController so we refresh the real list controller
+      const isUnassignedSplit =
+        (pw.UTUnassignedItemsSplitViewController &&
+          ctrl instanceof pw.UTUnassignedItemsSplitViewController) ||
+        /Unassigned.*Split/i.test(clsName);
+      const targetCtrl =
+        isUnassignedSplit && (ctrl.listViewController || ctrl._listViewController)
+          ? ctrl.listViewController || ctrl._listViewController
+          : ctrl;
+
+      if (refreshedCtrls.has(targetCtrl)) continue;
+      const targetClsName = String(targetCtrl?.className ?? targetCtrl?.constructor?.name ?? '');
+
+      const isUnassignedCtrl =
+        (pw.UTUnassignedItemsViewController &&
+          targetCtrl instanceof pw.UTUnassignedItemsViewController) ||
+        typeof targetCtrl.getUnassignedItems === 'function' ||
+        typeof targetCtrl._getUnassignedItems === 'function' ||
+        /Unassigned|StoreReveal|PackReveal/i.test(targetClsName);
+
+      if (isUnassignedCtrl && !/Split/i.test(targetClsName)) {
+        refreshedUnassigned = true;
+        refreshedCtrls.add(targetCtrl);
+        try {
+          // Match EA Web App / PaleTools native signature: getUnassignedItems() with 0 args
+          if (typeof targetCtrl.getUnassignedItems === 'function') {
+            targetCtrl.getUnassignedItems();
+          } else if (typeof targetCtrl._getUnassignedItems === 'function') {
+            targetCtrl._getUnassignedItems();
+          } else if (typeof targetCtrl.viewmodel?.requestUnassignedItems === 'function') {
+            const res = await observeAsPromise(targetCtrl.viewmodel.requestUnassignedItems());
+            const view = safeCall(targetCtrl, 'getView') ?? targetCtrl._view;
+            if (view) {
+              safeCall(view, 'setInteractionState', true);
+              if (res?.success !== false) {
+                safeCall(targetCtrl, 'renderView');
+                safeCall(targetCtrl.onDataChange, 'notify');
+              }
+            }
+          } else if (typeof targetCtrl.refreshList === 'function') {
+            targetCtrl.refreshList();
+          }
+        } catch {
+          // Never break EA view lifecycle
+        }
+        continue;
+      }
+
+      const isTransferCtrl =
+        (pw.UTTransferListViewController && ctrl instanceof pw.UTTransferListViewController) ||
+        (/TransferList/i.test(clsName) && typeof ctrl.refreshList === 'function');
+      if (isTransferCtrl && dests.has('transfer')) {
+        refreshedCtrls.add(ctrl);
+        try {
+          ctrl.refreshList?.();
+        } catch {
+          // ignore
+        }
+        continue;
+      }
+
+      const isStorageOrClubCtrl =
+        (pw.UTClubSearchResultsViewController &&
+          ctrl instanceof pw.UTClubSearchResultsViewController) ||
+        /Storage|ClubSearch|ClubItems/i.test(clsName);
+      if (isStorageOrClubCtrl && (dests.has('storage') || dests.has('club'))) {
+        refreshedCtrls.add(ctrl);
+        try {
+          if (typeof ctrl.refreshList === 'function') ctrl.refreshList();
+          else if (typeof ctrl.reloadItems === 'function') ctrl.reloadItems();
+          else if (typeof ctrl._requestItems === 'function') ctrl._requestItems();
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    // Refresh EA's background unassigned pile + Home hub unassigned tile count when not on Unassigned screen
+    if (!refreshedUnassigned && pw.services?.Item?.requestUnassignedItems) {
+      try {
+        const res = await observeAsPromise(pw.services.Item.requestUnassignedItems());
+        const remaining = Array.isArray(res?.response?.items) ? res.response.items.length : null;
+        if (remaining !== null) {
+          for (const ctrl of controllers) {
+            const view = safeCall(ctrl, 'getView') ?? ctrl._view;
+            const tile = view?._unassignedTile ?? view?.unassignedTile ?? ctrl?._unassignedTile;
+            if (tile && typeof tile.setNumberOfItems === 'function') {
+              safeCall(tile, 'setNumberOfItems', remaining);
+            }
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  public notify(
+    message: string,
+    type: 'info' | 'success' | 'warning' | 'error' = 'info'
+  ): void {
+    const pw = getPageWindow();
+    try {
+      if (pw.services?.Notification?.queue && pw.UINotificationType) {
+        const map = {
+          info: pw.UINotificationType.NEUTRAL,
+          success: pw.UINotificationType.POSITIVE,
+          warning: pw.UINotificationType.NEUTRAL,
+          error: pw.UINotificationType.NEGATIVE,
+        };
+        pw.services.Notification.queue([message, map[type]]);
+      }
+    } catch {
+      // Fallback to UI toast handled by AppUI.
+    }
+  }
+}
+
+function createPlayerSearchCriteria(pw: any, offset: number, forStorage: boolean): any | null {
+  let criteria: any = null;
+  try {
+    if (forStorage) {
+      criteria = pw?.UTSearchCriteriaDTO
+        ? new pw.UTSearchCriteriaDTO()
+        : pw?.UTItemSearchViewModel
+        ? new pw.UTItemSearchViewModel().searchCriteria
+        : pw?.UTBucketedItemSearchViewModel
+        ? new pw.UTBucketedItemSearchViewModel().searchCriteria
+        : null;
+    } else {
+      criteria = pw?.UTItemSearchViewModel
+        ? new pw.UTItemSearchViewModel().searchCriteria
+        : pw?.UTBucketedItemSearchViewModel
+        ? new pw.UTBucketedItemSearchViewModel().searchCriteria
+        : pw?.UTSearchCriteriaDTO
+        ? new pw.UTSearchCriteriaDTO()
+        : null;
+    }
+  } catch {
+    criteria = null;
+  }
+  if (!criteria) return null;
+  criteria.count = BATCH_SIZE;
+  criteria.offset = offset;
+  if (!forStorage) {
+    if (pw?.SearchType?.PLAYER !== undefined) {
+      criteria.type = pw.SearchType.PLAYER;
+    } else if (!criteria.type) {
+      criteria.type = 'player';
+    }
+    if (pw?.SearchSortType?.RATING !== undefined && !criteria.sortBy) {
+      criteria.sortBy = pw.SearchSortType.RATING;
+    }
+    if (pw?.SearchSortOrder?.ASCENDING !== undefined && !criteria.sort) {
+      criteria.sort = pw.SearchSortOrder.ASCENDING;
+    }
+  }
+  return criteria;
+}
+
+function markEAItemPilesDirty(
+  pw: any,
+  piles: Array<'PURCHASED' | 'INBOX' | 'STORAGE' | 'CLUB' | 'TRANSFER'>,
+  resetUnassignedRepo = false
+): void {
+  const fallbackCodes: Record<string, number> = {
+    TRANSFER: 5,
+    PURCHASED: 6,
+    CLUB: 7,
+    STORAGE: 11,
+  };
+  const repo = pw?.repositories?.Item;
+  if (repo && typeof repo.setDirty === 'function') {
+    for (const key of piles) {
+      const code = pw?.ItemPile?.[key] ?? fallbackCodes[key];
+      if (code !== undefined) {
+        try {
+          repo.setDirty(code);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+  if (resetUnassignedRepo) {
+    try {
+      pw?.services?.Item?.itemDao?.itemRepo?.unassigned?.reset?.();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function collectMountedControllers(pw: any): any[] {
+  const mounted: any[] = [];
+  const seen = new Set<any>();
+
+  const pushNext = (stack: any[], ctrl: any) => {
+    if (ctrl && typeof ctrl === 'object' && !seen.has(ctrl)) {
+      stack.push(ctrl);
+    }
+  };
+
+  const traverse = (start: any) => {
+    if (!start) return;
+    const stack: any[] = [start];
+    for (let steps = 0; stack.length && steps < 400; steps++) {
+      const ctrl = stack.pop();
+      if (!ctrl || seen.has(ctrl)) continue;
+      seen.add(ctrl);
+
+      const view = safeCall(ctrl, 'getView') ?? ctrl._view;
+      if (view) {
+        const rootEl = safeCall(view, 'getRootElement') ?? view.__root;
+        if (!rootEl || rootEl.isConnected !== false) {
+          mounted.push(ctrl);
+        }
+      }
+
+      pushNext(stack, safeCall(ctrl, 'getPresentedViewController'));
+      pushNext(stack, ctrl.presentedViewController);
+      pushNext(stack, ctrl._presentedViewController);
+      pushNext(stack, safeCall(ctrl, 'getCurrentViewController'));
+      pushNext(stack, ctrl.currentViewController);
+      pushNext(stack, ctrl._currentViewController);
+      pushNext(stack, safeCall(ctrl, 'getCurrentController'));
+      pushNext(stack, ctrl.currentController);
+      pushNext(stack, ctrl._currentController);
+      pushNext(stack, ctrl.listViewController);
+      pushNext(stack, ctrl._listViewController);
+      pushNext(stack, ctrl.leftController);
+      pushNext(stack, ctrl._leftController);
+      pushNext(stack, ctrl.rightController);
+      pushNext(stack, ctrl._rightController);
+      pushNext(stack, ctrl.detailViewController);
+      pushNext(stack, ctrl._detailViewController);
+
+      const children =
+        (Array.isArray(ctrl.childViewControllers) ? ctrl.childViewControllers : null) ??
+        (Array.isArray(ctrl._childViewControllers) ? ctrl._childViewControllers : null);
+      if (children) {
+        for (const ch of children) pushNext(stack, ch);
+      }
+    }
+  };
+
+  try {
+    const root =
+      safeCall(pw?.getAppMain?.(), 'getRootViewController') ?? pw?._appMain?._rootViewController;
+    const presented = safeCall(root, 'getPresentedViewController') ?? root?.presentedViewController;
+    const currentView =
+      safeCall(presented, 'getCurrentViewController') ?? presented?.currentViewController;
+    const active = safeCall(currentView, 'getCurrentController') ?? currentView?.currentController;
+
+    // Prioritize the active screen branch first, then walk full tree for split/nested views
+    if (active) traverse(active);
+    if (root) traverse(root);
+  } catch {
+    // ignore
+  }
+  return mounted;
+}
+
+export interface CardHookHandlers {
+  onRenderCard: (rootEl: HTMLElement, item: NormalizedPlayerItem) => void;
+  onSBCPanelReady: (containerEl: HTMLElement) => void;
+  onRenderSBCTile?: (rootEl: HTMLElement, setSummary: SBCSetSummary) => void;
+  onPoolMutated?: (event: PoolMutationEvent) => void;
+}
+
+function findMethodOwner(rootObj: any, method: string): any | null {
+  let cur = rootObj;
+  let depth = 0;
+  while (cur && cur !== Object.prototype && depth < 6) {
+    if (Object.prototype.hasOwnProperty.call(cur, method)) {
+      try {
+        const desc = Object.getOwnPropertyDescriptor(cur, method);
+        if (desc && typeof desc.value === 'function') return cur;
+      } catch {
+        return null;
+      }
+    }
+    cur = Object.getPrototypeOf(cur);
+    depth += 1;
+  }
+  return null;
+}
+
+function discoverMethodNames(rootObj: any, pattern: RegExp): string[] {
+  const names = new Set<string>();
+  let cur = rootObj;
+  let depth = 0;
+  while (cur && cur !== Object.prototype && depth < 6) {
+    for (const key of Object.getOwnPropertyNames(cur)) {
+      if (key === 'constructor' || key.startsWith('__fc27eHooked_')) continue;
+      if (!pattern.test(key)) continue;
+      try {
+        const desc = Object.getOwnPropertyDescriptor(cur, key);
+        if (desc && typeof desc.value === 'function') {
+          names.add(key);
+        }
+      } catch {
+        // ignore
+      }
+    }
+    cur = Object.getPrototypeOf(cur);
+    depth += 1;
+  }
+  return Array.from(names);
+}
+
+function extractItemIdsFromArg(arg: any): number[] {
+  const ids = new Set<number>();
+  const addId = (val: unknown) => {
+    const n = Number(val);
+    if (Number.isFinite(n) && n > 0) ids.add(n);
+  };
+  const visit = (entry: any) => {
+    if (entry == null) return;
+    if (typeof entry === 'number') {
+      addId(entry);
+      return;
+    }
+    if (Array.isArray(entry)) {
+      for (const el of entry) visit(el);
+      return;
+    }
+    if (typeof entry === 'object') {
+      addId(entry._item?.id ?? entry.item?.id ?? entry.id);
+    }
+  };
+  visit(arg);
+  return Array.from(ids);
+}
+
+function recordSavedSBCSquad(pw: any, challengeId: unknown, ids: number[]): void {
+  const cleanIds = Array.from(new Set(ids.filter((n) => Number.isFinite(n) && n > 0)));
+  if (!pw.__FC27E_SAVED_SBC_SQUADS__) {
+    pw.__FC27E_SAVED_SBC_SQUADS__ = new Map<string, number[]>();
+  }
+  const store = pw.__FC27E_SAVED_SBC_SQUADS__ as Map<string, number[]>;
+  const key = challengeId !== undefined && challengeId !== null ? String(challengeId) : '';
+  if (cleanIds.length === 0) {
+    if (key) store.delete(key);
+    return;
+  }
+  if (key) store.set(key, cleanIds);
+  store.set('__last__', cleanIds);
+}
+
+function getSavedSBCSquadIds(pw: any, challengeId?: unknown): number[] {
+  const store = pw?.__FC27E_SAVED_SBC_SQUADS__ as Map<string, number[]> | undefined;
+  if (!store) return [];
+  const key = challengeId !== undefined && challengeId !== null ? String(challengeId) : '';
+  if (key && store.has(key)) return (store.get(key) ?? []).slice();
+  return (store.get('__last__') ?? []).slice();
+}
+
+function clearSavedSBCSquad(pw: any, challengeId?: unknown): void {
+  const store = pw?.__FC27E_SAVED_SBC_SQUADS__ as Map<string, number[]> | undefined;
+  if (!store) return;
+  const key = challengeId !== undefined && challengeId !== null ? String(challengeId) : '';
+  if (key) store.delete(key);
+  store.delete('__last__');
+}
+
+function extractItemIdsFromPayload(payload: unknown): number[] {
+  const ids = new Set<number>();
+  const addId = (val: unknown) => {
+    const n = Number(val);
+    if (Number.isFinite(n) && n > 0) ids.add(n);
+  };
+  let parsed: any = payload;
+  if (typeof payload === 'string') {
+    const trimmed = payload.trim();
+    if (!trimmed || (trimmed[0] !== '{' && trimmed[0] !== '[')) return [];
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      return [];
+    }
+  }
+  const visit = (node: any, depth: number) => {
+    if (!node || depth > 5) return;
+    if (Array.isArray(node)) {
+      for (const el of node) visit(el, depth + 1);
+      return;
+    }
+    if (typeof node !== 'object') return;
+    if (node.itemData && typeof node.itemData === 'object') {
+      addId(node.itemData.id);
+    }
+    if (Array.isArray(node.itemIds)) {
+      for (const id of node.itemIds) addId(id);
+    }
+    if (Array.isArray(node.players)) {
+      for (const p of node.players) {
+        if (typeof p === 'number') addId(p);
+        else visit(p, depth + 1);
+      }
+    }
+    if (Array.isArray(node.squad)) {
+      visit(node.squad, depth + 1);
+    }
+    if (Array.isArray(node.items)) {
+      for (const it of node.items) {
+        if (typeof it === 'number') addId(it);
+        else if (it && typeof it === 'object') addId(it.id ?? it.itemData?.id);
+      }
+    }
+    if (Array.isArray(node.removedItems)) {
+      for (const it of node.removedItems) {
+        if (typeof it === 'number') addId(it);
+        else if (it && typeof it === 'object') addId(it.id ?? it.itemData?.id);
+      }
+    }
+    if (Array.isArray(node.selectedItems)) {
+      for (const it of node.selectedItems) {
+        if (typeof it === 'number') addId(it);
+        else if (it && typeof it === 'object') addId(it.id ?? it.itemData?.id);
+      }
+    }
+  };
+  visit(parsed, 0);
+  return Array.from(ids);
+}
+
+function extractSubmittedPlayerIds(args: any[], pw?: any): number[] {
+  const ids = new Set<number>();
+  let challengeId: string | undefined;
+  const addId = (val: unknown) => {
+    const n = Number(val);
+    if (Number.isFinite(n) && n > 0) ids.add(n);
+  };
+
+  for (const arg of args) {
+    if (arg == null) continue;
+    if (Array.isArray(arg)) {
+      for (const id of extractItemIdsFromArg(arg)) ids.add(id);
+      continue;
+    }
+    if (typeof arg === 'object') {
+      if (challengeId === undefined && (arg.id !== undefined || arg.challengeId !== undefined)) {
+        challengeId = String(arg.id ?? arg.challengeId);
+      }
+      if (arg.squad) {
+        const slotSources = [
+          safeCall(arg.squad, 'getNonBrickSlots'),
+          safeCall(arg.squad, 'getPlayers'),
+          safeCall(arg.squad, 'getFieldPlayers'),
+          arg.squad._players,
+        ];
+        for (const slots of slotSources) {
+          if (!Array.isArray(slots)) continue;
+          for (const slot of slots) {
+            const slotItem = safeCall(slot, 'getItem') ?? slot?._item ?? slot?.item;
+            addId(slotItem?.id);
+          }
+        }
+      }
+      if (Array.isArray(arg.selectedItems)) {
+        for (const id of extractItemIdsFromArg(arg.selectedItems)) ids.add(id);
+      }
+      if (Array.isArray(arg._selectedItems)) {
+        for (const id of extractItemIdsFromArg(arg._selectedItems)) ids.add(id);
+      }
+      if (Array.isArray(arg.itemIds)) {
+        for (const id of arg.itemIds) addId(id);
+      }
+    }
+  }
+  if (ids.size === 0 && pw) {
+    for (const id of getSavedSBCSquadIds(pw, challengeId)) ids.add(id);
+  }
+  return Array.from(ids);
+}
+
+function containsAnyPlayerOrUnknown(arg: any): boolean {
+  if (arg == null) return true;
+  const list = Array.isArray(arg) ? arg : [arg];
+  if (list.length === 0) return false;
+  return list.some((entry) => {
+    const item = entry?._item ?? entry?.item ?? entry;
+    if (!item || typeof item !== 'object') return true;
+    if (typeof item.isPlayer === 'function') {
+      return Boolean(safeCall(item, 'isPlayer'));
+    }
+    return true;
+  });
+}
+
+function attachSuccessObserver(result: any, onSuccess: (response: any) => void): void {
+  if (!result) return;
+  if (typeof result.observe === 'function') {
+    let fired = false;
+    const token = {};
+    try {
+      result.observe(token, (_sender: any, response: any) => {
+        try {
+          result.unobserve?.(token);
+        } catch {
+          // ignore
+        }
+        if (fired) return;
+        fired = true;
+        if (response?.success === true) {
+          onSuccess(response);
+        }
+      });
+    } catch {
+      // Never disrupt EA observables
+    }
+    return;
+  }
+  if (typeof result.then === 'function') {
+    result.then(
+      (response: any) => {
+        if (!response || response.success !== false) {
+          onSuccess(response);
+        }
+      },
+      () => {
+        // ignore rejection
+      }
+    );
+  }
+}
+
+/**
+ * Idempotently hooks EA Web App view & service prototypes so re-running the Bookmarklet
+ * or hot-reloading NEVER double-wraps prototypes.
+ * Also observes SBC submissions, pack openings, and item pile mutations to auto-refresh the pool.
+ */
+export function installEAPrototypeHooks(handlersRef: { current: CardHookHandlers }): void {
+  const pw = getPageWindow();
+  pw.__FC27E_HOOK_HANDLERS__ = handlersRef;
+
+  const hookOnce = (
+    target: any,
+    method: string,
+    factory: (orig: (...args: any[]) => any) => (...args: any[]) => any
+  ) => {
+    const owner = findMethodOwner(target, method);
+    if (!owner) return;
+    const guardKey = `__fc27eHooked_${method}`;
+    if (Object.prototype.hasOwnProperty.call(owner, guardKey)) return;
+    Object.defineProperty(owner, guardKey, {
+      value: true,
+      enumerable: false,
+      configurable: true,
+    });
+    const orig = owner[method];
+    owner[method] = factory(orig);
+  };
+
+  // 1. Card rendering & SBC panel hooks
+  if (pw.UTPlayerItemView?.prototype) {
+    hookOnce(pw.UTPlayerItemView.prototype, 'renderItem', (orig) => function (this: any, item: any, ...rest: any[]) {
+      const res = orig.call(this, item, ...rest);
+      try {
+        const root = this.__mainViewDiv || this.__root || this.getRootElement?.();
+        if (root && item && Number(item.definitionId ?? item.id ?? 0) > 0) {
+          pw.__FC27E_HOOK_HANDLERS__?.current?.onRenderCard(root, normalizeEAItem(item));
+        }
+      } catch {
+        // Never break EA rendering.
+      }
+      return res;
+    });
+  }
+
+  if (pw.UTSquadPitchView?.prototype) {
+    hookOnce(pw.UTSquadPitchView.prototype, 'setSlots', (orig) => function (this: any, slots: any, ...rest: any[]) {
+      const res = orig.call(this, slots, ...rest);
+      try {
+        const views = this.getSlotViews?.() ?? [];
+        views.forEach((sv: any, idx: number) => {
+          const slot = slots?.[idx];
+          const item = safeCall(slot, 'getItem') ?? slot?._item ?? slot?.item ?? slot;
+          const slotEl = sv?.getRootElement?.();
+          const cardEl =
+            sv?._itemView?.__mainViewDiv ||
+            sv?._itemView?.__root ||
+            slotEl?.querySelector?.('.ut-item-view, .item.player') ||
+            slotEl;
+          if (cardEl && item && Number(item.id ?? 0) > 0 && Number(item.definitionId ?? 0) > 0) {
+            pw.__FC27E_HOOK_HANDLERS__?.current?.onRenderCard(cardEl, normalizeEAItem(item));
+          }
+        });
+      } catch {
+        // ignore
+      }
+      return res;
+    });
+  }
+
+  if (pw.UTSBCSquadDetailPanelView?.prototype) {
+    hookOnce(pw.UTSBCSquadDetailPanelView.prototype, 'init', (orig) => function (this: any, ...args: any[]) {
+      const res = orig.call(this, ...args);
+      try {
+        const root = this.getRootElement?.() || this.__root;
+        if (root) {
+          setTimeout(() => {
+            pw.__FC27E_HOOK_HANDLERS__?.current?.onSBCPanelReady(root);
+          }, 50);
+        }
+      } catch {
+        // ignore
+      }
+      return res;
+    });
+  }
+
+  for (const CtrlCtor of [pw.UTSBCSquadSplitViewController, pw.UTSBCChallengesViewController]) {
+    if (CtrlCtor?.prototype) {
+      hookOnce(CtrlCtor.prototype, 'initWithSBCSet', (orig) => function (this: any, ...args: any[]) {
+        try {
+          if (args[0] && typeof args[0] === 'object') {
+            pw.__FC27E_CURRENT_SBC_SET__ = args[0];
+          }
+        } catch {
+          // ignore
+        }
+        return orig.apply(this, args);
+      });
+    }
+  }
+
+  if (pw.UTSBCSetTileView?.prototype) {
+    hookOnce(pw.UTSBCSetTileView.prototype, 'render', (orig) => function (this: any, ...args: any[]) {
+      const res = orig.apply(this, args);
+      try {
+        const root = this.getRootElement?.() || this.__root;
+        const rawSet = this.data ?? this._data ?? args[0];
+        if (root && rawSet && typeof rawSet === 'object') {
+          const summary = normalizeEASBCSet(rawSet, pw);
+          pw.__FC27E_HOOK_HANDLERS__?.current?.onRenderSBCTile?.(root, summary);
+        }
+      } catch {
+        // Never break EA SBC Hub tile rendering
+      }
+      return res;
+    });
+  }
+
+  // 2. SBC Submission hooks (Traditional & FC 27 Streamlined / One-Click SBC)
+  const sbcTargets = [pw.UTSBCService?.prototype, pw.services?.SBC].filter(Boolean);
+  for (const target of sbcTargets) {
+    const methods = new Set<string>([
+      'submitChallenge',
+      'submitStreamlinedChallenge',
+      'submitOneClickChallenge',
+      'submitOneClickSBC',
+      'completeChallenge',
+      ...discoverMethodNames(target, /^(submit|complete|exchange)/i),
+    ]);
+    for (const method of methods) {
+      hookOnce(target, method, (orig) => function (this: any, ...args: any[]) {
+        let removedIds: number[] = [];
+        let challengeId: string | undefined;
+        try {
+          removedIds = extractSubmittedPlayerIds(args, pw);
+          const first = args[0];
+          if (first && typeof first === 'object') {
+            challengeId = String(first.id ?? first.challengeId ?? '');
+          }
+        } catch {
+          removedIds = [];
+        }
+        const res = orig.apply(this, args);
+        attachSuccessObserver(res, () => {
+          try {
+            markEAItemPilesDirty(pw, ['CLUB', 'STORAGE', 'PURCHASED', 'INBOX'], true);
+            pw.services?.Club?.clubDao?.resetStatsCache?.();
+            clearSavedSBCSquad(pw, challengeId);
+            pw.__FC27E_LAST_PROTO_MUTATION__ = {
+              reason: 'sbc_submit',
+              at: Date.now(),
+              ids: new Set(removedIds),
+            };
+            pw.__FC27E_HOOK_HANDLERS__?.current?.onPoolMutated?.({
+              reason: 'sbc_submit',
+              removedIds,
+              label:
+                removedIds.length > 0
+                  ? `SBC 已提交（消耗 ${removedIds.length} 張卡），正在自動刷新卡池...`
+                  : 'SBC 已提交，正在自動刷新卡池...',
+            });
+          } catch {
+            // ignore
+          }
+        });
+        return res;
+      });
+    }
+  }
+
+  // 3. Pack Open / Purchase / Player Pick hooks
+  const packEntityProtos = [pw.UTStorePackEntity?.prototype, pw.UTPackEntity?.prototype].filter(Boolean);
+  for (const proto of packEntityProtos) {
+    const methods = new Set<string>([
+      'open',
+      'openPack',
+      'purchase',
+      'purchasePack',
+      ...discoverMethodNames(proto, /^(open|purchase)/i),
+    ]);
+    for (const method of methods) {
+      hookOnce(proto, method, (orig) => function (this: any, ...args: any[]) {
+        const res = orig.apply(this, args);
+        attachSuccessObserver(res, () => {
+          try {
+            pw.__FC27E_HOOK_HANDLERS__?.current?.onPoolMutated?.({
+              reason: 'pack_open',
+              label: '開包完成，正在自動刷新卡池...',
+            });
+          } catch {
+            // ignore
+          }
+        });
+        return res;
+      });
+    }
+  }
+
+  const storeTargets = [pw.UTStoreService?.prototype, pw.services?.Store].filter(Boolean);
+  for (const target of storeTargets) {
+    const methods = new Set<string>([
+      'openPack',
+      'openMyPack',
+      'openPreviewPack',
+      'purchasePack',
+      'purchase',
+      'buyPack',
+      'redeemPack',
+      'claimPack',
+      ...discoverMethodNames(target, /^(open.*pack|purchase|buy.*pack|redeem.*pack|claim.*pack)/i),
+    ]);
+    for (const method of methods) {
+      hookOnce(target, method, (orig) => function (this: any, ...args: any[]) {
+        const res = orig.apply(this, args);
+        attachSuccessObserver(res, () => {
+          try {
+            pw.__FC27E_HOOK_HANDLERS__?.current?.onPoolMutated?.({
+              reason: 'pack_open',
+              label: '開包完成，正在自動刷新卡池...',
+            });
+          } catch {
+            // ignore
+          }
+        });
+        return res;
+      });
+    }
+  }
+
+  const objectiveTargets = [pw.UTObjectivesService?.prototype, pw.services?.Objectives].filter(Boolean);
+  for (const target of objectiveTargets) {
+    const methods = discoverMethodNames(target, /^(claim|redeem)/i);
+    for (const method of methods) {
+      hookOnce(target, method, (orig) => function (this: any, ...args: any[]) {
+        const res = orig.apply(this, args);
+        attachSuccessObserver(res, () => {
+          try {
+            pw.__FC27E_HOOK_HANDLERS__?.current?.onPoolMutated?.({
+              reason: 'pack_open',
+              label: '獎勵已領取，正在自動刷新卡池...',
+            });
+          } catch {
+            // ignore
+          }
+        });
+        return res;
+      });
+    }
+  }
+
+  // 4. Item pile mutation hooks (Pack claim to club/storage, quick sell, transfer list, player picks)
+  const itemTargets = [pw.UTItemService?.prototype, pw.services?.Item].filter(Boolean);
+  for (const target of itemTargets) {
+    const packLikeItemMethods = discoverMethodNames(
+      target,
+      /^(open.*pack|select.*pick|claim.*pick)/i
+    );
+    for (const method of packLikeItemMethods) {
+      hookOnce(target, method, (orig) => function (this: any, ...args: any[]) {
+        const res = orig.apply(this, args);
+        attachSuccessObserver(res, () => {
+          try {
+            pw.__FC27E_HOOK_HANDLERS__?.current?.onPoolMutated?.({
+              reason: 'pack_open',
+              label: '開包／選卡完成，正在自動刷新卡池...',
+            });
+          } catch {
+            // ignore
+          }
+        });
+        return res;
+      });
+    }
+
+    for (const method of ['move', 'swapDuplicateWithClub', 'redeem']) {
+      hookOnce(target, method, (orig) => function (this: any, ...args: any[]) {
+        const isInternal = (Number(pw.__FC27E_INTERNAL_MOVE_DEPTH__) || 0) > 0;
+        const hasPlayer = containsAnyPlayerOrUnknown(args[0]);
+        const res = orig.apply(this, args);
+        if (!isInternal && hasPlayer) {
+          attachSuccessObserver(res, () => {
+            try {
+              markEAItemPilesDirty(pw, ['PURCHASED', 'INBOX', 'STORAGE', 'CLUB', 'TRANSFER']);
+              pw.__FC27E_HOOK_HANDLERS__?.current?.onPoolMutated?.({
+                reason: 'item_move',
+                label: '卡片移動完成，正在自動刷新卡池...',
+              });
+            } catch {
+              // ignore
+            }
+          });
+        }
+        return res;
+      });
+    }
+
+    for (const method of ['discard', 'list']) {
+      hookOnce(target, method, (orig) => function (this: any, ...args: any[]) {
+        const hasPlayer = containsAnyPlayerOrUnknown(args[0]);
+        let removedIds: number[] = [];
+        try {
+          if (hasPlayer) removedIds = extractItemIdsFromArg(args[0]);
+        } catch {
+          removedIds = [];
+        }
+        const res = orig.apply(this, args);
+        if (hasPlayer) {
+          attachSuccessObserver(res, () => {
+            try {
+              pw.__FC27E_HOOK_HANDLERS__?.current?.onPoolMutated?.({
+                reason: 'item_discard',
+                removedIds,
+                label: '卡片已移除／上架，正在自動刷新卡池...',
+              });
+            } catch {
+              // ignore
+            }
+          });
+        }
+        return res;
+      });
+    }
+  }
+
+  // 5. Ensure EA's native Unassigned reload always bypasses stale cached piles
+  if (pw.UTUnassignedItemsViewController?.prototype) {
+    hookOnce(
+      pw.UTUnassignedItemsViewController.prototype,
+      '_getUnassignedItems',
+      (orig) =>
+        function (this: any, ...args: any[]) {
+          try {
+            markEAItemPilesDirty(pw, ['PURCHASED', 'INBOX']);
+          } catch {
+            // ignore
+          }
+          return orig.apply(this, args);
+        }
+    );
+  }
+
+  // 6. Passive read-only XHR/fetch observer (fallback when EA lazy-loads or renames SBC/Pack service methods)
+  const handleObservedHttpSuccess = (
+    methodRaw: string,
+    urlRaw: string,
+    reqBody: unknown,
+    resText?: string
+  ) => {
+    const method = String(methodRaw || 'GET').toUpperCase();
+    const url = String(urlRaw || '');
+    if (!url || method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return;
+
+    // 6a. Track SBC draft squad saves so empty-body SBC submit PUTs still know every submitted player ID
+    const squadSaveMatch = url.match(/(?:^|\/)(?:sbs|sbc)\/challenge\/(\d+)\/squad(?:$|\?)/i);
+    if (squadSaveMatch && (method === 'PUT' || method === 'POST')) {
+      const savedIds = extractItemIdsFromPayload(reqBody);
+      recordSavedSBCSquad(pw, squadSaveMatch[1], savedIds);
+      return;
+    }
+
+    // 6b. Detect SBC Submit (Traditional PUT /sbs/challenge/{id}, or Streamlined/One-Click submit)
+    const isSquadPath = /\/squad(?:\/|$|\?)/i.test(url);
+    const sbcChallengeMatch = !isSquadPath
+      ? url.match(/(?:^|\/)(?:sbs|sbc)\/challenge\/(\d+)(?:\/submit)?(?:$|\?)/i)
+      : null;
+    const isOtherSbcSubmit =
+      !isSquadPath &&
+      /(?:^|\/)(?:sbs|sbc)\/(?:[^?#]*\/)?(?:submit|complete|oneclick|streamlined|exchange)(?:\/|$|\?)/i.test(
+        url
+      );
+
+    if ((sbcChallengeMatch || isOtherSbcSubmit) && (method === 'PUT' || method === 'POST')) {
+      const challengeId = sbcChallengeMatch?.[1];
+      const idSet = new Set<number>([
+        ...extractItemIdsFromPayload(reqBody),
+        ...extractItemIdsFromPayload(resText),
+        ...getSavedSBCSquadIds(pw, challengeId),
+      ]);
+      const removedIds = Array.from(idSet);
+      const lastProto = pw.__FC27E_LAST_PROTO_MUTATION__;
+      if (lastProto?.reason === 'sbc_submit' && Date.now() - Number(lastProto.at || 0) < 2000) {
+        const extraIds = removedIds.filter((id) => !lastProto.ids?.has?.(id));
+        if (extraIds.length === 0) return;
+        for (const id of extraIds) lastProto.ids?.add?.(id);
+        pw.__FC27E_HOOK_HANDLERS__?.current?.onPoolMutated?.({
+          reason: 'sbc_submit',
+          removedIds: extraIds,
+          label: `SBC 已提交（補同步 ${extraIds.length} 張消耗卡），正在自動刷新卡池...`,
+        });
+        return;
+      }
+
+      markEAItemPilesDirty(pw, ['CLUB', 'STORAGE', 'PURCHASED', 'INBOX'], true);
+      try {
+        pw.services?.Club?.clubDao?.resetStatsCache?.();
+      } catch {
+        // ignore
+      }
+      clearSavedSBCSquad(pw, challengeId);
+      pw.__FC27E_LAST_PROTO_MUTATION__ = {
+        reason: 'sbc_submit',
+        at: Date.now(),
+        ids: new Set(removedIds),
+      };
+      pw.__FC27E_HOOK_HANDLERS__?.current?.onPoolMutated?.({
+        reason: 'sbc_submit',
+        removedIds,
+        label:
+          removedIds.length > 0
+            ? `SBC 已提交（消耗 ${removedIds.length} 張卡），正在自動刷新卡池...`
+            : 'SBC 已提交，正在自動刷新卡池...',
+      });
+      return;
+    }
+
+    // 6c. Detect Pack Open / Purchase fallback
+    if (
+      method === 'POST' &&
+      /(?:^|\/)(?:purchased\/items|store\/[^?#]*pack|packs?\/)/i.test(url)
+    ) {
+      const lastProto = pw.__FC27E_LAST_PROTO_MUTATION__;
+      if (lastProto?.reason === 'pack_open' && Date.now() - Number(lastProto.at || 0) < 1500) {
+        return;
+      }
+      markEAItemPilesDirty(pw, ['PURCHASED', 'INBOX'], true);
+      pw.__FC27E_LAST_PROTO_MUTATION__ = { reason: 'pack_open', at: Date.now(), ids: new Set() };
+      pw.__FC27E_HOOK_HANDLERS__?.current?.onPoolMutated?.({
+        reason: 'pack_open',
+        label: '開包完成，正在自動刷新卡池...',
+      });
+      return;
+    }
+
+    // 6d. Detect DELETE /item/{ids} discard fallback
+    if (method === 'DELETE' && /(?:^|\/)item(?:\/|\?|$)/i.test(url)) {
+      const match = url.match(/(?:\/item\/|itemIds=)([\d,]+)/i);
+      const removedIds = match
+        ? match[1]
+            .split(',')
+            .map(Number)
+            .filter((n) => Number.isFinite(n) && n > 0)
+        : [];
+      const lastProto = pw.__FC27E_LAST_PROTO_MUTATION__;
+      if (lastProto?.reason === 'item_discard' && Date.now() - Number(lastProto.at || 0) < 1500) {
+        return;
+      }
+      pw.__FC27E_LAST_PROTO_MUTATION__ = {
+        reason: 'item_discard',
+        at: Date.now(),
+        ids: new Set(removedIds),
+      };
+      pw.__FC27E_HOOK_HANDLERS__?.current?.onPoolMutated?.({
+        reason: 'item_discard',
+        removedIds,
+        label: '卡片已移除，正在自動刷新卡池...',
+      });
+    }
+  };
+
+  if (
+    pw.XMLHttpRequest?.prototype &&
+    !Object.prototype.hasOwnProperty.call(pw.XMLHttpRequest.prototype, '__fc27eHooked_xhr')
+  ) {
+    Object.defineProperty(pw.XMLHttpRequest.prototype, '__fc27eHooked_xhr', {
+      value: true,
+      enumerable: false,
+      configurable: true,
+    });
+    const origOpen = pw.XMLHttpRequest.prototype.open;
+    const origSend = pw.XMLHttpRequest.prototype.send;
+    pw.XMLHttpRequest.prototype.open = function (this: any, ...args: any[]) {
+      this.__fc27eMethod = args[0];
+      this.__fc27eUrl = typeof args[1] === 'string' ? args[1] : String(args[1] ?? '');
+      return (origOpen as (...a: any[]) => any).apply(this, args);
+    };
+    pw.XMLHttpRequest.prototype.send = function (this: any, body?: any) {
+      const method = this.__fc27eMethod;
+      const url = this.__fc27eUrl;
+      const reqBody = body;
+      if (typeof this.addEventListener === 'function' && url) {
+        this.addEventListener(
+          'load',
+          () => {
+            try {
+              if (this.status >= 200 && this.status < 300) {
+                const resText =
+                  typeof this.responseText === 'string' ? this.responseText : undefined;
+                handleObservedHttpSuccess(method, url, reqBody, resText);
+              }
+            } catch {
+              // Never interfere with EA XHR callbacks
+            }
+          },
+          { once: true }
+        );
+      }
+      return origSend.call(this, body);
+    };
+  }
+
+  if (
+    typeof pw.fetch === 'function' &&
+    !Object.prototype.hasOwnProperty.call(pw, '__fc27eHooked_fetch')
+  ) {
+    Object.defineProperty(pw, '__fc27eHooked_fetch', {
+      value: true,
+      enumerable: false,
+      configurable: true,
+    });
+    const origFetch = pw.fetch.bind(pw);
+    pw.fetch = function (input: any, init?: any) {
+      const url =
+        typeof input === 'string'
+          ? input
+          : typeof input?.url === 'string'
+          ? input.url
+          : String(input ?? '');
+      const method = String(init?.method ?? input?.method ?? 'GET').toUpperCase();
+      const reqBody = init?.body;
+      const promise = origFetch(input, init);
+      if (promise && typeof promise.then === 'function' && method !== 'GET') {
+        promise.then(
+          (resp: any) => {
+            try {
+              if (resp && resp.ok) {
+                const cloned = typeof resp.clone === 'function' ? resp.clone() : null;
+                if (cloned && typeof cloned.text === 'function') {
+                  cloned.text().then(
+                    (txt: string) => handleObservedHttpSuccess(method, url, reqBody, txt),
+                    () => handleObservedHttpSuccess(method, url, reqBody)
+                  );
+                } else {
+                  handleObservedHttpSuccess(method, url, reqBody);
+                }
+              }
+            } catch {
+              // ignore
+            }
+          },
+          () => {
+            // ignore network error
+          }
+        );
+      }
+      return promise;
+    };
+  }
+}

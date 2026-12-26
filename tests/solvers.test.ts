@@ -1,0 +1,1657 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  extractEAAwards,
+  installEAPrototypeHooks,
+  normalizeEAItem,
+  normalizeEASBCSet,
+  parseEAEligibilityRequirement,
+  RealEABridge,
+} from '../src/bridge/eaBridge.ts';
+import { MockEABridge } from '../src/bridge/mockBridge.ts';
+import {
+  computeMetaBadge,
+  formatCompactPrice,
+  getNonCommonRarityBadge,
+  isNonCommonCard,
+} from '../src/core/cardEnhancer.ts';
+import {
+  analyzeFodderInventory,
+  isCommonGoldSilverBronze,
+  isStandardGoldSilverBronze,
+} from '../src/core/fodderAnalyzer.ts';
+import { executeUnassignedPlan, planUnassignedActions } from '../src/core/packDuplicateTools.ts';
+import { LockManager } from '../src/core/protection.ts';
+import {
+  buildStreamlinedResultFromItems,
+  findStreamlinedItemReplacements,
+  solveStreamlinedSBC,
+  solveStreamlinedSBCPlansAsync,
+} from '../src/core/sbcSolverStreamlined.ts';
+import {
+  buildTraditionalResultFromSquad,
+  evaluateConstraints,
+  findTraditionalSlotReplacements,
+  solveTraditionalSBC,
+  solveTraditionalSBCAsync,
+  solveTraditionalSBCPlansAsync,
+} from '../src/core/sbcSolverTraditional.ts';
+import {
+  estimatePlayerRewardBenchmark,
+  evaluateSBCChallengeValue,
+  evaluateSBCSetTileValue,
+} from '../src/core/sbcValueAnalyzer.ts';
+import { applyTemplate, PRESET_TEMPLATES } from '../src/core/templateEngine.ts';
+import {
+  DEFAULT_SETTINGS,
+  type PoolMutationEvent,
+  type SBCSetSummary,
+  type StreamlinedSBCChallenge,
+  type TraditionalSBCChallenge,
+} from '../src/types.ts';
+import { ActionQueue } from '../src/utils/env.ts';
+
+function freshSettings() {
+  return {
+    ...DEFAULT_SETTINGS,
+    protection: { ...DEFAULT_SETTINGS.protection },
+  };
+}
+
+test('solveTraditionalSBC meets TEAM_RATING, CHEMISTRY_POINTS, LEAGUE_ID and protects locked/active/holographic cards', async () => {
+  const bridge = new MockEABridge();
+  const inv = await bridge.getAllInventory();
+  const activeIds = await bridge.getActiveSquadPlayerIds();
+  const locks = new LockManager(false);
+  const settings = freshSettings();
+
+  // Explicitly lock Alisson (1117) so solver must skip him
+  const alisson = inv.find((p) => p.id === 1117)!;
+  locks.lockItem(alisson);
+
+  const challenge = (await bridge.getCurrentChallenge()) as TraditionalSBCChallenge;
+  const result = solveTraditionalSBC(challenge, inv, locks, settings, activeIds);
+
+  assert.equal(result.success, true, `Expected valid solution, warnings: ${result.warnings.join('; ')}`);
+  assert.ok(result.evaluation.squadRating >= 84);
+  assert.ok(result.evaluation.totalChem >= 18);
+
+  const usedIds = new Set(result.squad.filter(Boolean).map((p) => p!.id));
+  const usedBaseIds = result.squad.filter(Boolean).map((p) => p!.baseId);
+  // No duplicate baseId in traditional 11-player SBC
+  assert.equal(new Set(usedBaseIds).size, 11);
+  // Locked & Active squad & Holographic cards never used
+  assert.equal(usedIds.has(1117), false);
+  for (const activeId of activeIds) {
+    assert.equal(usedIds.has(activeId), false);
+  }
+  // Should prefer SBC storage / duplicate cards when available
+  assert.ok(result.usedScopesSummary.storage + result.usedScopesSummary.duplicate >= 1);
+});
+
+test('evaluateConstraints enforces PLAYER_EXACT_OVR strictly (not >=)', async () => {
+  const bridge = new MockEABridge();
+  const inv = await bridge.getClubPlayers();
+  const formation = ['GK', 'LB', 'CB', 'CB', 'RB', 'CDM', 'CM', 'CM', 'LW', 'ST', 'RW'];
+  const eleven = inv.slice(0, 11);
+  // Require exactly 11 players with OVR = 85 -> must fail on mixed OVR squad
+  const ev = evaluateConstraints(eleven, formation, [], [
+    { requirementKey: 'PLAYER_EXACT_OVR', scope: 'EXACT', count: 11, eligibilityValues: [85] },
+  ]);
+  assert.equal(ev.valid, false);
+  assert.equal(ev.details[0].passed, false);
+});
+
+test('solveStreamlinedSBC meets score target allowing duplicates and supports duplicates_only partial progress', async () => {
+  const bridge = new MockEABridge();
+  const inv = await bridge.getAllInventory();
+  const activeIds = await bridge.getActiveSquadPlayerIds();
+  const locks = new LockManager(false);
+  const settings = freshSettings();
+
+  const streamlined: StreamlinedSBCChallenge = {
+    kind: 'streamlined',
+    id: 'test-stream',
+    name: 'Test Streamlined',
+    targetScore: 1400,
+    currentScore: 320,
+    minRating: 75,
+    maxSubmitBatch: 15,
+  };
+
+  const fullRes = solveStreamlinedSBC(streamlined, inv, locks, settings, activeIds, 'complete');
+  assert.equal(fullRes.success, true);
+  assert.ok(fullRes.newTotalScore >= streamlined.targetScore);
+  assert.ok(fullRes.selectedItems.length > 0);
+  // Must never include active squad starters
+  for (const p of fullRes.selectedItems) {
+    assert.equal(activeIds.has(p.id), false);
+  }
+
+  // Duplicate-only partial mode should pick only duplicate / storage untradeables
+  const dupRes = solveStreamlinedSBC(
+    { ...streamlined, targetScore: 5000 },
+    inv,
+    locks,
+    settings,
+    activeIds,
+    'duplicates_only'
+  );
+  assert.ok(dupRes.selectedItems.length > 0);
+  assert.equal(dupRes.partial, true);
+  for (const p of dupRes.selectedItems) {
+    assert.equal(p.isDuplicate || p.isStorage, true);
+    assert.equal(p.isTradeable, false);
+  }
+});
+
+test('templateEngine, fodderAnalyzer, cardEnhancer helpers, and packDuplicateTools work cleanly', async () => {
+  const bridge = new MockEABridge();
+  const inv = await bridge.getAllInventory();
+  const activeIds = await bridge.getActiveSquadPlayerIds();
+  const locks = new LockManager(false);
+  const settings = freshSettings();
+
+  // Template application
+  const challenge = (await bridge.getCurrentChallenge()) as TraditionalSBCChallenge;
+  const tplRes = applyTemplate(PRESET_TEMPLATES[0], challenge, inv, locks, settings, activeIds);
+  assert.ok('squad' in tplRes);
+  assert.ok(tplRes.squad.filter(Boolean).length >= 5);
+
+  // Fodder analyzer (defaults to standard Gold/Silver/Bronze, excluding special/promo/icon/hero/evo/holo)
+  const report = analyzeFodderInventory(inv, locks, settings, activeIds);
+  assert.equal(report.rarityFilter, 'standard_gsb');
+  assert.ok(report.excludedNonMatchingRarity > 0);
+  assert.equal(report.totalCards + report.excludedNonMatchingRarity + report.excludedLoans, inv.length);
+  assert.ok(report.totalStorage >= 5);
+  assert.ok(report.totalDuplicates >= 5);
+  assert.ok(report.squadReadiness.some((r) => r.targetRating === 84 && r.possibleSquads >= 1));
+
+  // Price formatting & Meta badge
+  assert.equal(formatCompactPrice(17800), '17.8K');
+  assert.equal(formatCompactPrice(184000), '184K');
+  assert.equal(formatCompactPrice(1250000), '1.25M');
+  assert.equal(formatCompactPrice(null, true), 'EXT');
+  const mbappe = inv.find((p) => p.id === 1001)!;
+  assert.equal(computeMetaBadge(mbappe).tier, 'S');
+
+  // Unassigned pack organizer + ActionQueue execution
+  const unassigned = await bridge.getUnassignedPlayers();
+  const cap = await bridge.getStorageCapacity();
+  const plan = planUnassignedActions(unassigned, cap.used, cap.max, locks, 'smart_organize');
+  assert.equal(plan.toStorageCount, 2); // Palhinha + Pope (UT dupes)
+  assert.equal(plan.toTransferCount, 1); // Bowen (tradeable dupe)
+  assert.equal(plan.toClubCount, 1); // Merino (new card)
+
+  const queue = new ActionQueue({ minDelayMs: 0, maxDelayMs: 0, maxPerMinute: 60 });
+  const exec = await executeUnassignedPlan(plan, bridge, queue);
+  assert.equal(exec.movedToStorage, 2);
+  assert.equal(exec.movedToTransfer, 1);
+  assert.equal(exec.movedToClub, 1);
+  assert.equal((await bridge.getUnassignedPlayers()).length, 0);
+});
+
+test('ActionQueue supports abort mid-batch', async () => {
+  const queue = new ActionQueue({ minDelayMs: 0, maxDelayMs: 0, maxPerMinute: 60 });
+  let ran = 0;
+  const tasks = [1, 2, 3, 4].map((n) => ({
+    label: `Task ${n}`,
+    run: async () => {
+      ran += 1;
+      if (n === 2) queue.abort();
+      return n;
+    },
+  }));
+  const res = await queue.runBatch(tasks);
+  assert.equal(res.aborted, true);
+  assert.equal(ran, 2);
+});
+
+test('Regression: Winter Wildcards Crafting Upgrade (7 players, 4 bricks, PLAYER_QUALITY Min. Gold with count=-1) selects ONLY Gold cards', async () => {
+  const bridge = new MockEABridge();
+  const inv = await bridge.getAllInventory();
+  const activeIds = await bridge.getActiveSquadPlayerIds();
+  const locks = new LockManager(false);
+  const settings = freshSettings();
+
+  // Simulate exact EA UTSBCEligibilityDTO for "Player Quality: Min. Gold" (key=3, scope=0, val=[3], count=-1)
+  const rawQualityDto = {
+    scope: 0, // GREATER
+    count: -1, // EA sentinel meaning ALL players in squad
+    keys: () => [3],
+    getValue: (k: number) => (k === 3 ? [3] : [-1]),
+    buildString: () => 'Player Quality: Min. Gold',
+  };
+  const rawCountDto = {
+    scope: 2, // EXACT
+    count: 7,
+    keys: () => [2],
+    getValue: (k: number) => (k === 2 ? [7] : [-1]),
+    buildString: () => 'Number of Players in the Squad: 7',
+  };
+
+  const parsedQuality = parseEAEligibilityRequirement(rawQualityDto)!;
+  const parsedCount = parseEAEligibilityRequirement(rawCountDto)!;
+  assert.equal(parsedQuality.requirementKey, 'PLAYER_QUALITY');
+  assert.equal(parsedQuality.scope, 'GREATER');
+  assert.equal(parsedQuality.count, -1);
+  assert.deepEqual(parsedQuality.eligibilityValues, [3]);
+  assert.equal(parsedQuality.label, 'Player Quality: Min. Gold');
+
+  const craftingUpgrade: TraditionalSBCChallenge = {
+    kind: 'traditional',
+    id: 'ww-crafting-upgrade',
+    name: 'Winter Wildcards Crafting Upgrade',
+    formationName: 'f352',
+    formation: ['BRICK', 'BRICK', 'BRICK', 'BRICK', 'LM', 'CDM', 'CDM', 'RM', 'CAM', 'ST', 'ST'],
+    brickIndices: [0, 1, 2, 3],
+    existingPlayers: new Array(11).fill(null),
+    constraints: [parsedQuality, parsedCount],
+  };
+
+  const res = solveTraditionalSBC(craftingUpgrade, inv, locks, settings, activeIds);
+  assert.equal(res.success, true, `Expected valid gold squad, warnings: ${res.warnings.join('; ')}`);
+
+  const filled = res.squad.filter(Boolean);
+  assert.equal(filled.length, 7);
+  // Every single chosen player MUST be Gold (rating >= 75, tier === 3) — NEVER Bronze 62-63!
+  for (const p of filled) {
+    assert.ok(p!.rating >= 75, `Found non-gold player ${p!.name} (${p!.rating})`);
+  }
+
+  // Verify bronze squad explicitly FAILS PLAYER_QUALITY count=-1
+  const bronzeSeven = inv.filter((p) => p.rating <= 74).slice(0, 7);
+  const badSquad = [null, null, null, null, ...bronzeSeven];
+  while (badSquad.length < 11) badSquad.push(null);
+  const badEval = evaluateConstraints(
+    badSquad,
+    craftingUpgrade.formation,
+    craftingUpgrade.brickIndices,
+    craftingUpgrade.constraints
+  );
+  assert.equal(badEval.valid, false);
+  assert.equal(badEval.details[0].passed, false);
+});
+
+test('Regression: normalizeEAItem invokes UTItemEntity.isDuplicate() method instead of treating function as truthy', () => {
+  // Stub minimal window so getPageWindow() works in Node
+  const origWindow = (globalThis as Record<string, unknown>).window;
+  (globalThis as Record<string, unknown>).window = globalThis;
+  try {
+    const rawNonDup = {
+      id: 999001,
+      definitionId: 200100,
+      databaseId: 200100,
+      rating: 62,
+      rareflag: 0,
+      tradable: false,
+      duplicateId: 0,
+      isDuplicate: () => false,
+      getTier: () => 1,
+      isPlayer: () => true,
+      _staticData: { name: 'Dürr' },
+    };
+    const item = normalizeEAItem(rawNonDup);
+    assert.equal(item.isDuplicate, false);
+    assert.equal(item.isTradeable, false);
+    assert.equal(item.sourceTag, 'UT');
+    assert.equal(item.ratingTier, 1);
+
+    const rawActualDup = {
+      ...rawNonDup,
+      id: 999002,
+      duplicateId: 999001,
+      isDuplicate: () => true,
+    };
+    const dupItem = normalizeEAItem(rawActualDup);
+    assert.equal(dupItem.isDuplicate, true);
+    assert.equal(dupItem.sourceTag, 'DUP');
+  } finally {
+    if (origWindow === undefined) delete (globalThis as Record<string, unknown>).window;
+    else (globalThis as Record<string, unknown>).window = origWindow;
+  }
+});
+
+test('Regression: parseEAEligibilityRequirement and evaluateConstraints handle combined requirements', async () => {
+  const bridge = new MockEABridge();
+  const inv = await bridge.getAllInventory();
+  const rawCombined = {
+    scope: 0, // GREATER
+    count: 2,
+    keys: () => [11, 26], // LEAGUE_ID + PLAYER_MIN_OVR
+    getValue: (k: number) => (k === 11 ? [13] : k === 26 ? [85] : [-1]),
+    buildString: () => 'Premier League + Min. 85 OVR: Min. 2',
+  };
+  const parsed = parseEAEligibilityRequirement(rawCombined)!;
+  assert.equal(parsed.terms?.length, 2);
+
+  const formation = ['GK', 'LB', 'CB', 'CB', 'RB', 'CDM', 'CM', 'CM', 'LW', 'ST', 'RW'];
+  // Pick 11 players with at least 2 EPL >= 85
+  const eplHigh = inv.filter((p) => p.leagueId === 13 && p.rating >= 85).slice(0, 3);
+  const others = inv.filter((p) => !eplHigh.some((h) => h.baseId === p.baseId)).slice(0, 8);
+  const squad = [...eplHigh, ...others];
+  const ev = evaluateConstraints(squad, formation, [], [parsed]);
+  assert.equal(ev.valid, true);
+  assert.equal(ev.details[0].passed, true);
+});
+
+test('Inventory reading and async SBC solving emit structured progress events', async () => {
+  const bridge = new MockEABridge();
+  const invPhases: string[] = [];
+  const inv = await bridge.getAllInventory((p) => invPhases.push(p.phase));
+  assert.deepEqual(invPhases, ['storage', 'unassigned', 'club', 'done']);
+
+  const activeIds = await bridge.getActiveSquadPlayerIds();
+  const locks = new LockManager(false);
+  const settings = freshSettings();
+  const challenge = (await bridge.getCurrentChallenge()) as TraditionalSBCChallenge;
+
+  const solvePhases: string[] = [];
+  const res = await solveTraditionalSBCAsync(challenge, inv, locks, settings, activeIds, (sp) => {
+    solvePhases.push(sp.phase);
+  });
+
+  assert.equal(res.success, true);
+  assert.ok(solvePhases.includes('filtering'));
+  assert.ok(solvePhases.includes('searching'));
+  assert.ok(solvePhases.includes('polishing'));
+  assert.equal(solvePhases[solvePhases.length - 1], 'done');
+});
+
+test('Multi-plan Traditional & Streamlined solvers generate all 6 plans respecting each pool boundary', async () => {
+  const bridge = new MockEABridge();
+  const baseInv = await bridge.getAllInventory();
+  // Add extra tradeable gold cards so tradeable_only plan has enough cards to verify strict filtering
+  const extraTradeables = baseInv
+    .filter((p) => !p.isStorage && !p.isUnassigned && p.rating >= 82 && p.rating <= 87)
+    .slice(0, 12)
+    .map((p, idx) => ({
+      ...p,
+      id: 9000 + idx,
+      definitionId: 90000 + idx,
+      baseId: 90000 + idx,
+      isTradeable: true,
+      isStorage: false,
+      isDuplicate: false,
+      sourceTag: 'TRD' as const,
+    }));
+  const inv = [...baseInv, ...extraTradeables];
+  const activeIds = await bridge.getActiveSquadPlayerIds();
+  const locks = new LockManager(false);
+  const settings = freshSettings();
+  // Even if global untradeableOnly is true, tradeable_only plan must still solve with tradeable cards
+  settings.protection.untradeableOnly = true;
+
+  const challenge = (await bridge.getCurrentChallenge()) as TraditionalSBCChallenge;
+  const tradPlans = await solveTraditionalSBCPlansAsync(challenge, inv, locks, settings, activeIds);
+  assert.equal(tradPlans.length, 6);
+  const byId = Object.fromEntries(tradPlans.map((p) => [p.id, p]));
+
+  assert.equal(byId.balanced.result.success, true);
+  assert.equal(byId.no_storage.result.success, true);
+  assert.equal(byId.untradeable_only.result.success, true);
+  assert.equal(byId.tradeable_only.result.success, true);
+  assert.equal(byId.min_streamlined_cost.result.success, true);
+
+  // Verify strict pool boundaries
+  assert.equal(byId.no_storage.result.squad.some((p) => p?.isStorage), false);
+  assert.equal(byId.untradeable_only.result.squad.some((p) => p?.isTradeable), false);
+  assert.equal(byId.tradeable_only.result.squad.some((p) => p && !p.isTradeable), false);
+  assert.equal(byId.storage_only.result.squad.filter(Boolean).every((p) => p!.isStorage), true);
+  assert.ok(byId.min_streamlined_cost.totalStreamlinedScore > 0);
+
+  // Streamlined 6-plan solver
+  const streamlined: StreamlinedSBCChallenge = {
+    kind: 'streamlined',
+    id: 'multi-stream',
+    name: 'Multi Streamlined',
+    targetScore: 1200,
+    currentScore: 200,
+    minRating: 75,
+    maxSubmitBatch: 15,
+  };
+  const streamPlans = await solveStreamlinedSBCPlansAsync(
+    streamlined,
+    inv,
+    locks,
+    settings,
+    activeIds
+  );
+  assert.equal(streamPlans.length, 6);
+  const sById = Object.fromEntries(streamPlans.map((p) => [p.id, p]));
+  assert.equal(sById.balanced.result.success, true);
+  assert.equal(sById.no_storage.result.selectedItems.some((p) => p.isStorage), false);
+  assert.equal(sById.untradeable_only.result.selectedItems.some((p) => p.isTradeable), false);
+  assert.equal(sById.tradeable_only.result.selectedItems.some((p) => !p.isTradeable), false);
+  assert.equal(sById.storage_only.result.selectedItems.every((p) => p.isStorage), true);
+  assert.equal(sById.min_streamlined_cost.result.success, true);
+});
+
+test('EA mutation hooks fire idempotently on SBC submit, pack open, and item move/discard, while deduplicating concurrent RealEABridge scans', async () => {
+  const origWindow = (globalThis as Record<string, unknown>).window;
+  const fakeWin: Record<string, any> = {};
+
+  function makeEAObservable(response: any, delayMs = 5) {
+    const observers = new Map<any, (sender: any, res: any) => void>();
+    setTimeout(() => {
+      for (const [, cb] of Array.from(observers.entries())) {
+        cb(null, response);
+      }
+    }, delayMs);
+    return {
+      observe(scope: any, cb: (sender: any, res: any) => void) {
+        observers.set(scope, cb);
+      },
+      unobserve(scope: any) {
+        observers.delete(scope);
+      },
+    };
+  }
+
+  let clubSearchCalls = 0;
+  let storageSearchCalls = 0;
+  let liveClubRaw = [
+    { id: 501, definitionId: 9501, rating: 84, tradable: false, isPlayer: () => true, _staticData: { name: 'Card A' } },
+    { id: 502, definitionId: 9502, rating: 85, tradable: false, isPlayer: () => true, _staticData: { name: 'Card B' } },
+  ];
+  let liveStorageRaw = [
+    { id: 601, definitionId: 9601, rating: 84, tradable: false, isPlayer: () => true, _staticData: { name: 'Storage A' } },
+  ];
+  let liveUnassignedRaw: any[] = [];
+
+  class MockUTSBCService {
+    submitChallenge(_challenge: any) {
+      return makeEAObservable({ success: true, status: 200 });
+    }
+    submitFailedChallenge(_challenge: any) {
+      return makeEAObservable({ success: false, status: 461 });
+    }
+  }
+  class MockUTStorePackEntity {
+    open() {
+      return makeEAObservable({ success: true, status: 200 });
+    }
+  }
+  class MockUTStoreService {
+    openPack() {
+      return makeEAObservable({ success: true, status: 200 });
+    }
+  }
+  class MockUTItemService {
+    move(_items: any, _pile: number) {
+      return makeEAObservable({ success: true, status: 200 });
+    }
+    discard(_items: any) {
+      return makeEAObservable({ success: true, status: 200 });
+    }
+    searchStorageItems(_criteria: any) {
+      storageSearchCalls += 1;
+      return makeEAObservable({ success: true, status: 200, response: { items: liveStorageRaw, endOfList: true } }, 15);
+    }
+    requestUnassignedItems() {
+      return makeEAObservable({ success: true, status: 200, response: { items: liveUnassignedRaw } }, 5);
+    }
+  }
+
+  fakeWin.UTSBCService = MockUTSBCService;
+  fakeWin.UTStorePackEntity = MockUTStorePackEntity;
+  fakeWin.UTStoreService = MockUTStoreService;
+  fakeWin.UTItemService = MockUTItemService;
+  fakeWin.UTBucketedItemSearchViewModel = class {
+    searchCriteria = { count: 91, offset: 0 };
+  };
+  fakeWin.services = {
+    SBC: new MockUTSBCService(),
+    Store: new MockUTStoreService(),
+    Item: new MockUTItemService(),
+    Club: {
+      search: (_criteria: any) => {
+        clubSearchCalls += 1;
+        return makeEAObservable({ success: true, status: 200, response: { items: liveClubRaw, endOfList: true } }, 15);
+      },
+    },
+  };
+
+  (globalThis as Record<string, unknown>).window = fakeWin;
+  try {
+    const events: PoolMutationEvent[] = [];
+    const handlersRef = {
+      current: {
+        onRenderCard: () => {},
+        onSBCPanelReady: () => {},
+        onPoolMutated: (ev: PoolMutationEvent) => events.push(ev),
+      },
+    };
+
+    // Call installEAPrototypeHooks TWICE to prove strict idempotency
+    installEAPrototypeHooks(handlersRef);
+    installEAPrototypeHooks(handlersRef);
+
+    // 1. RealEABridge concurrent getAllInventory deduplicates into ONE scan
+    const bridge = new RealEABridge();
+    const [inv1, inv2] = await Promise.all([
+      bridge.getAllInventory(),
+      bridge.getAllInventory(),
+    ]);
+    assert.equal(clubSearchCalls, 1);
+    assert.equal(storageSearchCalls, 1);
+    assert.equal(inv1.length, 3);
+    assert.equal(inv2.length, 3);
+
+    // 2. SBC submit succeeds -> extracts player IDs (not challenge.id!) and fires ONCE
+    const fakeChallenge = {
+      id: 77777, // challenge ID must NOT leak into removedIds
+      squad: {
+        _players: [{ _item: { id: 501 } }, { _item: { id: 601 } }, { _item: null }],
+      },
+    };
+    fakeWin.services.SBC.submitChallenge(fakeChallenge);
+    fakeWin.services.SBC.submitFailedChallenge(fakeChallenge); // failed response must NOT emit
+    await new Promise((r) => setTimeout(r, 25));
+
+    const sbcEvents = events.filter((e) => e.reason === 'sbc_submit');
+    assert.equal(sbcEvents.length, 1);
+    assert.deepEqual(sbcEvents[0].removedIds?.sort((a, b) => a - b), [501, 601]);
+
+    // Immediate cache removal strips submitted IDs even before full re-fetch
+    bridge.removeItemsFromCache(sbcEvents[0].removedIds ?? []);
+    const cachedAfterRemove = await bridge.getClubPlayers(false);
+    assert.deepEqual(cachedAfterRemove.map((p) => p.id), [502]);
+
+    // 3. Pack open via UTStorePackEntity.prototype.open & services.Store.openPack
+    const pack = new MockUTStorePackEntity();
+    pack.open();
+    fakeWin.services.Store.openPack();
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(events.filter((e) => e.reason === 'pack_open').length, 2);
+
+    // 4. Item.move: external player move emits item_move; non-player move skipped; internal bridge.moveItem skipped
+    fakeWin.services.Item.move({ id: 502, isPlayer: () => true }, 7);
+    fakeWin.services.Item.move({ id: 888, isPlayer: () => false }, 7); // badge/contract
+    await bridge.moveItem(inv1[0], 'storage'); // internal ActionQueue move
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(events.filter((e) => e.reason === 'item_move').length, 1);
+
+    // 5. Item.discard extracts discarded player IDs
+    fakeWin.services.Item.discard([{ id: 502, isPlayer: () => true }]);
+    await new Promise((r) => setTimeout(r, 25));
+    const discardEv = events.find((e) => e.reason === 'item_discard');
+    assert.ok(discardEv);
+    assert.deepEqual(discardEv.removedIds, [502]);
+
+    // 6. After invalidateCache(), next getAllInventory re-fetches newly packed cards & drops submitted ones
+    liveClubRaw = [
+      { id: 502, definitionId: 9502, rating: 85, tradable: false, isPlayer: () => true, _staticData: { name: 'Card B' } },
+    ];
+    liveStorageRaw = [];
+    liveUnassignedRaw = [
+      { id: 901, definitionId: 9901, rating: 88, tradable: false, isPlayer: () => true, _staticData: { name: 'New Pack Pull' } },
+    ];
+    bridge.invalidateCache();
+    const freshInv = await bridge.getAllInventory();
+    assert.equal(clubSearchCalls, 2);
+    assert.equal(freshInv.some((p) => p.id === 501), false);
+    assert.equal(freshInv.some((p) => p.id === 901 && p.isUnassigned), true);
+  } finally {
+    if (origWindow === undefined) delete (globalThis as Record<string, unknown>).window;
+    else (globalThis as Record<string, unknown>).window = origWindow;
+  }
+});
+
+test('Regression: RealEABridge.syncMainView dirties EA item piles and refreshes mounted Unassigned view while skipping detached controllers', async () => {
+  const origWindow = (globalThis as Record<string, unknown>).window;
+  const dirtyCalls: number[] = [];
+  let unassignedResetCount = 0;
+  let mountedRefreshCalls = 0;
+  let detachedRefreshCalls = 0;
+  let transferRefreshCalls = 0;
+  let hookedInternalCalls = 0;
+
+  let detailClearCalls = 0;
+
+  class MockUnassignedCtrl {
+    public viewObj: any;
+    constructor(viewObj: any) {
+      this.viewObj = viewObj;
+    }
+    getView() {
+      return this.viewObj;
+    }
+    getUnassignedItems(...args: any[]) {
+      assert.equal(args.length, 0, 'EA native getUnassignedItems should be called with 0 args');
+      if (this.viewObj) mountedRefreshCalls += 1;
+      else detachedRefreshCalls += 1;
+    }
+    _getUnassignedItems() {
+      hookedInternalCalls += 1;
+    }
+  }
+
+  class MockDetailCtrl {
+    getView() {
+      return { getRootElement: () => ({ isConnected: true }) };
+    }
+    getItem() {
+      return { id: 101 };
+    }
+    clear() {
+      detailClearCalls += 1;
+    }
+  }
+
+  class MockTransferCtrl {
+    getView() {
+      return { getRootElement: () => ({ isConnected: true }) };
+    }
+    refreshList() {
+      transferRefreshCalls += 1;
+    }
+  }
+
+  const mountedUnassigned = new MockUnassignedCtrl({
+    getRootElement: () => ({ isConnected: true }),
+  });
+  const detachedUnassigned = new MockUnassignedCtrl(null);
+  const disconnectedUnassigned = new MockUnassignedCtrl({
+    getRootElement: () => ({ isConnected: false }),
+  });
+  disconnectedUnassigned.getUnassignedItems = () => {
+    detachedRefreshCalls += 1;
+  };
+  const detailCtrl = new MockDetailCtrl();
+  const transferCtrl = new MockTransferCtrl();
+
+  const splitView = {
+    listViewController: mountedUnassigned,
+    detailViewController: detailCtrl,
+    childViewControllers: [detachedUnassigned, disconnectedUnassigned, transferCtrl],
+  };
+
+  const fakeWin: Record<string, any> = {
+    ItemPile: { TRANSFER: 5, PURCHASED: 6, CLUB: 7, INBOX: 8, STORAGE: 11 },
+    UTUnassignedItemsViewController: MockUnassignedCtrl,
+    UTItemDetailsViewController: MockDetailCtrl,
+    UTTransferListViewController: MockTransferCtrl,
+    repositories: {
+      Item: {
+        setDirty: (pile: number) => dirtyCalls.push(pile),
+      },
+    },
+    services: {
+      Item: {
+        itemDao: {
+          itemRepo: {
+            unassigned: {
+              reset: () => {
+                unassignedResetCount += 1;
+              },
+            },
+          },
+        },
+      },
+    },
+    getAppMain: () => ({
+      getRootViewController: () => ({
+        getPresentedViewController: () => ({
+          getCurrentViewController: () => ({
+            getCurrentController: () => splitView,
+          }),
+        }),
+      }),
+    }),
+  };
+
+  (globalThis as Record<string, unknown>).window = fakeWin;
+  try {
+    installEAPrototypeHooks({
+      current: { onRenderCard: () => {}, onSBCPanelReady: () => {} },
+    });
+
+    const bridge = new RealEABridge();
+    await bridge.syncMainView({ movedDestinations: ['storage', 'transfer'], movedIds: [101, 102] });
+
+    assert.equal(unassignedResetCount, 1);
+    assert.ok(dirtyCalls.includes(6)); // PURCHASED
+    assert.ok(dirtyCalls.includes(8)); // INBOX
+    assert.ok(dirtyCalls.includes(11)); // STORAGE
+    assert.equal(mountedRefreshCalls, 1);
+    assert.equal(detachedRefreshCalls, 0);
+    assert.equal(detailClearCalls, 1);
+    assert.equal(transferRefreshCalls, 1);
+
+    // Verify _getUnassignedItems hook dirties PURCHASED & INBOX automatically
+    dirtyCalls.length = 0;
+    mountedUnassigned._getUnassignedItems();
+    assert.equal(hookedInternalCalls, 1);
+    assert.deepEqual(dirtyCalls, [6, 8]);
+  } finally {
+    if (origWindow === undefined) delete (globalThis as Record<string, unknown>).window;
+    else (globalThis as Record<string, unknown>).window = origWindow;
+  }
+});
+
+test('Fodder analysis excludes match-count loans, expired loans, and time-limited loans completely', async () => {
+  const bridge = new MockEABridge();
+  const baseInv = await bridge.getAllInventory();
+  const activeIds = await bridge.getActiveSquadPlayerIds();
+  const locks = new LockManager(false);
+  const settings = freshSettings();
+
+  const baseReport = analyzeFodderInventory(baseInv, locks, settings, activeIds);
+  assert.equal(baseReport.excludedLoans, 0);
+
+  const sample = baseInv.find((p) => p.rating === 88)!;
+  const loanCards = [
+    { ...sample, id: 88001, name: 'Loan Icon 94', rating: 94, loans: 5, isTimeLimited: false, marketPrice: 1200000 },
+    { ...sample, id: 88002, name: 'Expired Loan 91', rating: 91, loans: 0, isTimeLimited: false, marketPrice: 500000 },
+    { ...sample, id: 88003, name: 'Timed Loan 92', rating: 92, loans: -1, isTimeLimited: true, marketPrice: 800000 },
+  ];
+
+  const reportWithLoans = analyzeFodderInventory(
+    [...baseInv, ...loanCards],
+    locks,
+    settings,
+    activeIds
+  );
+
+  assert.equal(reportWithLoans.excludedLoans, 3);
+  assert.equal(reportWithLoans.totalCards, baseReport.totalCards);
+  assert.equal(reportWithLoans.totalUnlocked, baseReport.totalUnlocked);
+  assert.equal(reportWithLoans.totalProtected, baseReport.totalProtected);
+  assert.equal(reportWithLoans.totalEstimatedValue, baseReport.totalEstimatedValue);
+  assert.deepEqual(reportWithLoans.squadReadiness, baseReport.squadReadiness);
+  const b91Base = baseReport.buckets.find((b) => b.bucket === '91+')!;
+  const b91WithLoans = reportWithLoans.buckets.find((b) => b.bucket === '91+')!;
+  assert.equal(b91WithLoans.total, b91Base.total);
+  assert.equal(b91WithLoans.lockedOrProtected, b91Base.lockedOrProtected);
+  assert.equal(b91WithLoans.estimatedValue, b91Base.estimatedValue);
+});
+
+test('Regression: RealEABridge club & storage searches honor retrievedAll, set SearchType.PLAYER, and never duplicate cards across pages', async () => {
+  const origWindow = (globalThis as Record<string, unknown>).window;
+  let storageCalls = 0;
+  let clubCalls = 0;
+  const seenClubCriteriaTypes: unknown[] = [];
+
+  function syncObs(response: any) {
+    return {
+      observe(_scope: any, cb: (s: any, r: any) => void) {
+        setTimeout(() => cb(null, response), 1);
+      },
+      unobserve() {},
+    };
+  }
+
+  const fakeWin: Record<string, any> = {
+    SearchType: { PLAYER: 'player' },
+    UTItemSearchViewModel: class {
+      searchCriteria: Record<string, any> = {};
+    },
+    UTSearchCriteriaDTO: class {},
+    services: {
+      Item: {
+        // Simulate EA searchStorageItems returning same 2 items without `endOfList`
+        searchStorageItems: () => {
+          storageCalls += 1;
+          return syncObs({
+            success: true,
+            status: 200,
+            response: {
+              items: [
+                { id: 701, definitionId: 9701, rating: 84, isPlayer: () => true, _staticData: { name: 'Sto 84' } },
+                { id: 702, definitionId: 9702, rating: 86, isPlayer: () => true, _staticData: { name: 'Sto 86' } },
+              ],
+            },
+          });
+        },
+        requestUnassignedItems: () =>
+          syncObs({ success: true, status: 200, response: { items: [] } }),
+      },
+      Club: {
+        // Simulate EA returning smaller page size (2 items/page < 91) until retrievedAll: true
+        search: (criteria: any) => {
+          clubCalls += 1;
+          seenClubCriteriaTypes.push(criteria.type);
+          if (criteria.offset === 0) {
+            return syncObs({
+              success: true,
+              status: 200,
+              response: {
+                retrievedAll: false,
+                items: [
+                  { id: 801, definitionId: 9801, rating: 83, isPlayer: () => true, _staticData: { name: 'Club 83' } },
+                  { id: 802, definitionId: 9802, rating: 85, isPlayer: () => true, _staticData: { name: 'Club 85' } },
+                ],
+              },
+            });
+          }
+          return syncObs({
+            success: true,
+            status: 200,
+            response: {
+              retrievedAll: true,
+              items: [
+                { id: 802, definitionId: 9802, rating: 85, isPlayer: () => true, _staticData: { name: 'Club 85' } }, // overlapping dup
+                { id: 803, definitionId: 9803, rating: 88, isPlayer: () => true, _staticData: { name: 'Club 88' } },
+              ],
+            },
+          });
+        },
+      },
+    },
+  };
+
+  (globalThis as Record<string, unknown>).window = fakeWin;
+  try {
+    const bridge = new RealEABridge();
+    const all = await bridge.getAllInventory();
+
+    // Storage returned same IDs on page 2 -> stopped immediately instead of looping 10x
+    assert.ok(storageCalls <= 2);
+    // Club paginated across 2 pages despite page size 2 < 91 and stopped on retrievedAll: true
+    assert.equal(clubCalls, 2);
+    assert.deepEqual(seenClubCriteriaTypes, ['player', 'player']);
+
+    // Exact unique count: 2 storage + 3 unique club = 5 cards (zero duplicates!)
+    assert.equal(all.length, 5);
+    assert.deepEqual(
+      all.map((p) => p.rating).sort((a, b) => a - b),
+      [83, 84, 85, 86, 88]
+    );
+  } finally {
+    if (origWindow === undefined) delete (globalThis as Record<string, unknown>).window;
+    else (globalThis as Record<string, unknown>).window = origWindow;
+  }
+});
+
+test('Non-Common rarity badge returns null for Common cards and labels every Rare, TOTW, Icon, Hero, EVO, and Special card', () => {
+  const baseCommon = {
+    rarityId: 0,
+    rarityName: undefined as string | undefined,
+    isSpecial: false,
+    isIcon: false,
+    isHero: false,
+    holographic: 'none' as const,
+    sourceTag: 'UT' as const,
+  };
+
+  assert.equal(isNonCommonCard(baseCommon), false);
+  assert.equal(getNonCommonRarityBadge(baseCommon), null);
+
+  // Rare Gold/Silver/Bronze (rarityId = 1)
+  const rare = getNonCommonRarityBadge({ ...baseCommon, rarityId: 1 });
+  assert.deepEqual(rare, { label: '★RARE', title: '稀有卡 (Rare)', variant: 'rare' });
+
+  // TOTW (rarityId = 3)
+  const totw = getNonCommonRarityBadge({ ...baseCommon, rarityId: 3, isSpecial: true });
+  assert.equal(totw?.label, 'TOTW');
+  assert.equal(totw?.variant, 'totw');
+
+  // Icon & Hero
+  const icon = getNonCommonRarityBadge({ ...baseCommon, rarityId: 12, isSpecial: true, isIcon: true });
+  assert.equal(icon?.label, 'ICON');
+  assert.equal(icon?.variant, 'icon');
+
+  const hero = getNonCommonRarityBadge({ ...baseCommon, rarityId: 72, isSpecial: true, isHero: true });
+  assert.equal(hero?.label, 'HERO');
+  assert.equal(hero?.variant, 'hero');
+
+  // Evolution card even if rarityId === 0
+  const evo = getNonCommonRarityBadge({ ...baseCommon, sourceTag: 'EVO' });
+  assert.equal(evo?.label, 'EVO');
+  assert.equal(evo?.variant, 'special');
+
+  // Short EA localized promo name vs long promo name fallback
+  const shortPromo = getNonCommonRarityBadge({
+    ...baseCommon,
+    rarityId: 99,
+    isSpecial: true,
+    rarityName: 'WW',
+  });
+  assert.equal(shortPromo?.label, 'WW');
+  assert.equal(shortPromo?.variant, 'special');
+
+  const longPromo = getNonCommonRarityBadge({
+    ...baseCommon,
+    rarityId: 105,
+    isSpecial: true,
+    rarityName: 'Winter Wildcards',
+  });
+  assert.equal(longPromo?.label, '★SPEC');
+  assert.equal(longPromo?.title, 'Winter Wildcards');
+  assert.equal(longPromo?.variant, 'special');
+
+  // Verify normalizeEAItem extracts localized rarityName from EA's Localization service
+  const origWindow = (globalThis as Record<string, unknown>).window;
+  (globalThis as Record<string, unknown>).window = {
+    services: {
+      Localization: {
+        localize: (key: string) => (key === 'item.raretype11' ? 'Team of the Season' : key),
+      },
+    },
+  };
+  try {
+    const normalized = normalizeEAItem({
+      id: 7701,
+      definitionId: 97701,
+      rating: 91,
+      rareflag: 11,
+      tradable: false,
+      isPlayer: () => true,
+      _staticData: { name: 'TOTS Star' },
+    });
+    assert.equal(normalized?.rarityId, 11);
+    assert.equal(normalized?.rarityName, 'Team of the Season');
+    const badge = getNonCommonRarityBadge(normalized!);
+    assert.equal(badge?.label, 'TOTS');
+    assert.equal(badge?.title, 'Team of the Season');
+  } finally {
+    if (origWindow === undefined) delete (globalThis as Record<string, unknown>).window;
+    else (globalThis as Record<string, unknown>).window = origWindow;
+  }
+});
+
+test('Single-slot SBC replacement respects active plan boundaries, preserves constraints, avoids duplicate baseIds, and cycles candidates', async () => {
+  const bridge = new MockEABridge();
+  const inv = await bridge.getAllInventory();
+  const activeIds = await bridge.getActiveSquadPlayerIds();
+  const locks = new LockManager(false);
+  const settings = freshSettings();
+
+  // 1. Traditional SBC: solve untradeable_only plan and swap slot 0
+  const tradChallenge = (await bridge.getCurrentChallenge()) as TraditionalSBCChallenge;
+  const tradPlans = await solveTraditionalSBCPlansAsync(tradChallenge, inv, locks, settings, activeIds);
+  const utPlan = tradPlans.find((p) => p.id === 'untradeable_only')!;
+  assert.equal(utPlan.result.success, true);
+
+  const originalSlot0 = utPlan.result.squad[0]!;
+  const otherBaseIds = new Set(
+    utPlan.result.squad
+      .filter((p, idx) => idx !== 0 && p !== null)
+      .map((p) => p!.baseId || p!.definitionId)
+  );
+
+  const cands1 = findTraditionalSlotReplacements(
+    tradChallenge,
+    utPlan.result.squad,
+    0,
+    inv,
+    locks,
+    settings,
+    activeIds,
+    { planId: 'untradeable_only', limit: 15 }
+  );
+  assert.ok(cands1.length >= 2, `Expected >=2 valid untradeable replacements for slot 0, got ${cands1.length}`);
+  for (const c of cands1) {
+    assert.equal(c.player.isTradeable, false, 'untradeable_only replacement must be untradeable');
+    assert.notEqual(c.player.id, originalSlot0.id);
+    assert.equal(otherBaseIds.has(c.player.baseId || c.player.definitionId), false);
+    assert.equal(c.evaluation.valid, true);
+  }
+
+  // Apply first replacement and verify updated squad result stays valid with only slot 0 changed
+  const swappedSquad = utPlan.result.squad.slice();
+  swappedSquad[0] = cands1[0].player;
+  const updatedTrad = buildTraditionalResultFromSquad(tradChallenge, swappedSquad, settings, 'untradeable_only');
+  assert.equal(updatedTrad.success, true);
+  assert.equal(updatedTrad.squad[0]?.id, cands1[0].player.id);
+
+  // Cycling with excludedIds rotates to a different replacement candidate
+  const cands2 = findTraditionalSlotReplacements(
+    tradChallenge,
+    swappedSquad,
+    0,
+    inv,
+    locks,
+    settings,
+    activeIds,
+    { planId: 'untradeable_only', excludedIds: new Set([originalSlot0.id, cands1[0].player.id]), limit: 15 }
+  );
+  assert.ok(cands2.length >= 1);
+  assert.notEqual(cands2[0].player.id, originalSlot0.id);
+  assert.notEqual(cands2[0].player.id, cands1[0].player.id);
+
+  // 2. Streamlined SBC: solve no_storage plan and verify single-item swap stays >= targetScore and avoids storage
+  const streamlined: StreamlinedSBCChallenge = {
+    kind: 'streamlined',
+    id: 'swap-stream-test',
+    name: 'Swap Streamlined Test',
+    targetScore: 1000,
+    currentScore: 100,
+    minRating: 75,
+    maxSubmitBatch: 15,
+  };
+  const streamPlans = await solveStreamlinedSBCPlansAsync(streamlined, inv, locks, settings, activeIds);
+  const noStoPlan = streamPlans.find((p) => p.id === 'no_storage')!;
+  assert.equal(noStoPlan.result.success, true);
+
+  const streamCands = findStreamlinedItemReplacements(
+    streamlined,
+    noStoPlan.result.selectedItems,
+    0,
+    inv,
+    locks,
+    settings,
+    activeIds,
+    { planId: 'no_storage', limit: 10 }
+  );
+  assert.ok(streamCands.length >= 1, 'Expected valid streamlined replacement under no_storage');
+  for (const c of streamCands) {
+    assert.equal(c.player.isStorage, false);
+    assert.equal(c.meetsTarget, true);
+  }
+
+  const newItems = noStoPlan.result.selectedItems.slice();
+  newItems[0] = streamCands[0].player;
+  const updatedStream = buildStreamlinedResultFromItems(streamlined, newItems, settings, 'no_storage');
+  assert.equal(updatedStream.success, true);
+  assert.equal(updatedStream.selectedItems[0].id, streamCands[0].player.id);
+});
+
+test('RealEABridge.moveItemsBatch, Home Unassigned tile sync, and saveTraditionalSquad refresh EA main UI controllers reliably', async () => {
+  const origWindow = (globalThis as Record<string, unknown>).window;
+  const moveCalls: Array<{ items: any; pile: number }> = [];
+  const dirtyCalls: number[] = [];
+  let unassignedResetCount = 0;
+  let tileCountSet: number | null = null;
+  let challengeDataNotified = 0;
+  let squadDataNotified = 0;
+  let sbcUpdateSquadCalls = 0;
+  let sbcDetailRenderCalls = 0;
+
+  const syncObs = (res: any) => ({
+    observe(_s: any, cb: (sender: any, r: any) => void) {
+      cb(null, res);
+    },
+    unobserve() {},
+  });
+
+  class MockSbcSplitCtrl {
+    getView() {
+      return { getRootElement: () => ({ isConnected: true }) };
+    }
+    updateSquad() {
+      sbcUpdateSquadCalls += 1;
+    }
+  }
+  class MockSbcDetailCtrl {
+    public className = 'UTSBCSquadDetailPanelViewController';
+    getView() {
+      return {
+        getRootElement: () => ({ isConnected: true }),
+        render: () => {
+          sbcDetailRenderCalls += 1;
+        },
+      };
+    }
+  }
+  class MockHomeCtrl {
+    getView() {
+      return {
+        getRootElement: () => ({ isConnected: true }),
+        _unassignedTile: {
+          setNumberOfItems: (n: number) => {
+            tileCountSet = n;
+          },
+        },
+      };
+    }
+  }
+
+  const rootCtrl = {
+    getView: () => ({ getRootElement: () => ({ isConnected: true }) }),
+    childViewControllers: [new MockHomeCtrl(), new MockSbcSplitCtrl(), new MockSbcDetailCtrl()],
+  };
+
+  const fakeWin: Record<string, any> = {
+    ItemPile: { TRANSFER: 5, PURCHASED: 6, CLUB: 7, INBOX: 8, STORAGE: 11 },
+    UTSBCSquadSplitViewController: MockSbcSplitCtrl,
+    UTSBCSquadDetailPanelViewController: MockSbcDetailCtrl,
+    repositories: {
+      Item: {
+        setDirty: (pile: number) => dirtyCalls.push(pile),
+      },
+    },
+    services: {
+      Item: {
+        itemDao: {
+          itemRepo: {
+            unassigned: {
+              reset: () => {
+                unassignedResetCount += 1;
+              },
+            },
+          },
+        },
+        move: (items: any, pile: number) => {
+          moveCalls.push({ items, pile });
+          return syncObs({ success: true, status: 200 });
+        },
+        requestUnassignedItems: () =>
+          syncObs({ success: true, status: 200, response: { items: [{ id: 999 }] } }),
+      },
+      SBC: {
+        saveChallenge: () => syncObs({ success: true, status: 200 }),
+        // Simulate loadChallengeData returning empty response (no response.squad)
+        loadChallengeData: () => syncObs({ success: true, status: 200, response: {} }),
+      },
+    },
+    getAppMain: () => ({
+      getRootViewController: () => rootCtrl,
+    }),
+  };
+
+  (globalThis as Record<string, unknown>).window = fakeWin;
+  try {
+    const bridge = new RealEABridge();
+    const mockBridge = new MockEABridge();
+    const inv = await mockBridge.getAllInventory();
+    const pair = inv.slice(0, 2).map((p) => ({ ...p, rawRef: { id: p.id } }));
+
+    // 1. Batch move to CLUB uses ONE native array call & marks piles dirty + resets unassigned repo
+    const batchRes = await bridge.moveItemsBatch(pair, 'club');
+    assert.equal(batchRes.success, true);
+    assert.deepEqual(batchRes.movedIds, [pair[0].id, pair[1].id]);
+    assert.equal(moveCalls.length, 1);
+    assert.equal(Array.isArray(moveCalls[0].items), true);
+    assert.equal(moveCalls[0].pile, 7); // CLUB
+    assert.ok(dirtyCalls.includes(6) && dirtyCalls.includes(7));
+    assert.equal(unassignedResetCount, 1);
+
+    // 2. syncMainView updates Home Hub Unassigned tile count when user is not on Unassigned screen
+    await bridge.syncMainView({ movedDestinations: ['club'], movedIds: batchRes.movedIds });
+    assert.equal(tileCountSet, 1);
+
+    // 3. saveTraditionalSquad always notifies challenge + squad + mounted SBC controllers
+    const rawChallenge = {
+      squad: {
+        removeAllItems: () => {},
+        setPlayers: () => {},
+        onDataChange: {
+          notify: () => {
+            squadDataNotified += 1;
+          },
+        },
+      },
+      onDataChange: {
+        notify: () => {
+          challengeDataNotified += 1;
+        },
+      },
+    };
+    const saveRes = await bridge.saveTraditionalSquad(
+      {
+        kind: 'traditional',
+        id: 'sbc-sync-test',
+        name: 'SBC Sync Test',
+        formationName: '4-3-3',
+        formation: new Array(11).fill('CM'),
+        brickIndices: [],
+        existingPlayers: new Array(11).fill(null),
+        constraints: [],
+        rawChallenge,
+      },
+      [pair[0], ...new Array(10).fill(null)]
+    );
+    assert.equal(saveRes.success, true);
+    assert.equal(challengeDataNotified, 1);
+    assert.equal(squadDataNotified, 1);
+    assert.equal(sbcUpdateSquadCalls, 1);
+    assert.equal(sbcDetailRenderCalls, 1);
+  } finally {
+    if (origWindow === undefined) delete (globalThis as Record<string, unknown>).window;
+    else (globalThis as Record<string, unknown>).window = origWindow;
+  }
+});
+
+test('Fodder analysis excludes special/non-standard cards by default (standard_gsb) and supports strict Common-only mode (common_only)', async () => {
+  const bridge = new MockEABridge();
+  const inv = await bridge.getAllInventory();
+  const activeIds = await bridge.getActiveSquadPlayerIds();
+  const locks = new LockManager(false);
+  const settings = freshSettings();
+
+  const template = inv.find((p) => p.rating === 84 && p.rarityId === 1)!;
+  const customPool = [
+    // Common Bronze, Silver, Gold (rarityId = 0)
+    { ...template, id: 90001, name: 'Common Bronze', rating: 62, quality: 'bronze' as const, rarityId: 0, isSpecial: false, isIcon: false, isHero: false, holographic: 'none' as const, sourceTag: 'UT' as const },
+    { ...template, id: 90002, name: 'Common Silver', rating: 72, quality: 'silver' as const, rarityId: 0, isSpecial: false, isIcon: false, isHero: false, holographic: 'none' as const, sourceTag: 'UT' as const },
+    { ...template, id: 90003, name: 'Common Gold', rating: 78, quality: 'gold' as const, rarityId: 0, isSpecial: false, isIcon: false, isHero: false, holographic: 'none' as const, sourceTag: 'STO' as const, isStorage: true },
+    // Rare Gold (rarityId = 1) — included in standard_gsb, excluded in common_only
+    { ...template, id: 90004, name: 'Rare Gold 88', rating: 88, quality: 'gold' as const, rarityId: 1, isSpecial: false, isIcon: false, isHero: false, holographic: 'none' as const, sourceTag: 'UT' as const },
+    // Non-standard Special / TOTW / Icon / Hero / EVO / Holo — excluded in BOTH modes
+    { ...template, id: 90005, name: 'TOTW 86', rating: 86, quality: 'special' as const, rarityId: 3, isSpecial: true, isIcon: false, isHero: false, holographic: 'none' as const, sourceTag: 'UT' as const },
+    { ...template, id: 90006, name: 'Icon 92', rating: 92, quality: 'special' as const, rarityId: 12, isSpecial: true, isIcon: true, isHero: false, holographic: 'none' as const, sourceTag: 'UT' as const },
+    { ...template, id: 90007, name: 'Hero 89', rating: 89, quality: 'special' as const, rarityId: 72, isSpecial: true, isIcon: false, isHero: true, holographic: 'none' as const, sourceTag: 'UT' as const },
+    { ...template, id: 90008, name: 'Evo 85', rating: 85, quality: 'gold' as const, rarityId: 0, isSpecial: false, isIcon: false, isHero: false, holographic: 'none' as const, sourceTag: 'EVO' as const },
+    { ...template, id: 90009, name: 'Holo 87', rating: 87, quality: 'gold' as const, rarityId: 1, isSpecial: false, isIcon: false, isHero: false, holographic: 'regular' as const, sourceTag: 'HOLO' as const },
+  ];
+
+  // Predicate checks
+  assert.equal(isStandardGoldSilverBronze(customPool[0]), true);
+  assert.equal(isStandardGoldSilverBronze(customPool[3]), true); // Rare Gold
+  assert.equal(isStandardGoldSilverBronze(customPool[4]), false); // TOTW
+  assert.equal(isStandardGoldSilverBronze(customPool[5]), false); // Icon
+  assert.equal(isStandardGoldSilverBronze(customPool[7]), false); // EVO
+  assert.equal(isStandardGoldSilverBronze(customPool[8]), false); // Holo
+
+  assert.equal(isCommonGoldSilverBronze(customPool[0]), true);
+  assert.equal(isCommonGoldSilverBronze(customPool[2]), true); // Common Gold in Storage
+  assert.equal(isCommonGoldSilverBronze(customPool[3]), false); // Rare Gold excluded
+
+  // Default standard_gsb report: 4 cards (3 Common + 1 Rare Gold 88), 5 specials excluded
+  const stdReport = analyzeFodderInventory(customPool, locks, settings, activeIds);
+  assert.equal(stdReport.rarityFilter, 'standard_gsb');
+  assert.equal(stdReport.totalCards, 4);
+  assert.equal(stdReport.excludedNonMatchingRarity, 5);
+  assert.equal(stdReport.buckets.find((b) => b.bucket === '88')?.total, 1);
+  assert.equal(stdReport.buckets.find((b) => b.bucket === '86')?.total, 0); // TOTW excluded
+  assert.equal(stdReport.buckets.find((b) => b.bucket === '91+')?.total, 0); // Icon excluded
+
+  // Strict common_only report: 3 cards (only Common Bronze/Silver/Gold), 6 non-common excluded
+  const commonReport = analyzeFodderInventory(customPool, locks, settings, activeIds, {
+    rarityFilter: 'common_only',
+  });
+  assert.equal(commonReport.rarityFilter, 'common_only');
+  assert.equal(commonReport.totalCards, 3);
+  assert.equal(commonReport.excludedNonMatchingRarity, 6);
+  assert.equal(commonReport.buckets.find((b) => b.bucket === '88')?.total, 0); // Rare Gold excluded
+  assert.equal(commonReport.buckets.find((b) => b.bucket === '<=74')?.total, 2);
+  assert.equal(commonReport.buckets.find((b) => b.bucket === '75-80')?.total, 1);
+});
+
+test('Regression: SBC submit tombstones prevent stale EA search results from re-adding submitted cards, and passive XHR observer catches empty-body SBC submits', async () => {
+  const origWindow = (globalThis as Record<string, unknown>).window;
+  const dirtyCalls: number[] = [];
+
+  const syncObs = (res: any) => ({
+    observe(_s: any, cb: (sender: any, r: any) => void) {
+      cb(null, res);
+    },
+    unobserve() {},
+  });
+
+  // Fake XHR class to test passive network observer fallback (no UTSBCService hook present!)
+  class FakeXHR {
+    public status = 200;
+    public responseText = '{}';
+    private listeners: Record<string, Array<() => void>> = {};
+    addEventListener(type: string, cb: () => void) {
+      (this.listeners[type] ||= []).push(cb);
+    }
+    open(_method: string, _url: string) {}
+    send(_body?: any) {
+      for (const cb of this.listeners.load ?? []) cb();
+    }
+  }
+
+  // EA backend stays eventually-consistent and STILL returns submitted IDs 501 & 601 after submit!
+  const staleClubRaw = [
+    { id: 501, definitionId: 9501, rating: 84, tradable: false, isPlayer: () => true, _staticData: { name: 'Submitted Club Card' } },
+    { id: 502, definitionId: 9502, rating: 85, tradable: false, isPlayer: () => true, _staticData: { name: 'Remaining Club Card' } },
+  ];
+  const staleStorageRaw = [
+    { id: 601, definitionId: 9601, rating: 84, tradable: false, isPlayer: () => true, _staticData: { name: 'Submitted Storage Card' } },
+    { id: 602, definitionId: 9602, rating: 86, tradable: false, isPlayer: () => true, _staticData: { name: 'Remaining Storage Card' } },
+  ];
+
+  const fakeWin: Record<string, any> = {
+    ItemPile: { TRANSFER: 5, PURCHASED: 6, CLUB: 7, INBOX: 8, STORAGE: 11 },
+    XMLHttpRequest: FakeXHR,
+    UTSearchCriteriaDTO: class {
+      count = 91;
+      offset = 0;
+    },
+    repositories: {
+      Item: {
+        setDirty: (pile: number) => dirtyCalls.push(pile),
+      },
+    },
+    services: {
+      Club: {
+        search: () =>
+          syncObs({ success: true, status: 200, response: { items: staleClubRaw, retrievedAll: true } }),
+      },
+      Item: {
+        searchStorageItems: () =>
+          syncObs({ success: true, status: 200, response: { items: staleStorageRaw, retrievedAll: true } }),
+        requestUnassignedItems: () =>
+          syncObs({ success: true, status: 200, response: { items: [] } }),
+      },
+    },
+  };
+
+  (globalThis as Record<string, unknown>).window = fakeWin;
+  try {
+    const bridge = new RealEABridge();
+    const events: PoolMutationEvent[] = [];
+    installEAPrototypeHooks({
+      current: {
+        onRenderCard: () => {},
+        onSBCPanelReady: () => {},
+        onPoolMutated: (ev) => {
+          events.push(ev);
+          if (ev.removedIds && ev.removedIds.length > 0) {
+            bridge.removeItemsFromCache(ev.removedIds);
+          }
+          bridge.invalidateCache();
+        },
+      },
+    });
+
+    // Initial scan has all 4 cards
+    const before = await bridge.getAllInventory();
+    assert.deepEqual(before.map((p) => p.id).sort((a, b) => a - b), [501, 502, 601, 602]);
+
+    // 1. Draft squad save XHR records saved IDs [501, 601] without emitting sbc_submit
+    const saveXhr = new fakeWin.XMLHttpRequest();
+    saveXhr.open('PUT', 'https://utas.mob.v4.fut.ea.com/ut/game/fc27/sbs/challenge/999/squad');
+    saveXhr.send(JSON.stringify({ players: [{ itemData: { id: 501 } }, { itemData: { id: 601 } }] }));
+    assert.equal(events.length, 0, 'Squad save must not fire sbc_submit');
+
+    // 2. Empty-body SBC submit XHR fires sbc_submit with [501, 601], dirties CLUB/STORAGE, and tombstones them
+    const submitXhr = new fakeWin.XMLHttpRequest();
+    submitXhr.open(
+      'PUT',
+      'https://utas.mob.v4.fut.ea.com/ut/game/fc27/sbs/challenge/999?skipUserSquadValidation=true'
+    );
+    submitXhr.send();
+
+    const submitEvents = events.filter((e) => e.reason === 'sbc_submit');
+    assert.equal(submitEvents.length, 1);
+    assert.deepEqual(submitEvents[0].removedIds?.sort((a, b) => a - b), [501, 601]);
+    assert.ok(dirtyCalls.includes(7) && dirtyCalls.includes(11));
+
+    // 3. Forced re-fetch against still-stale EA backend MUST NOT resurrect submitted IDs 501 & 601!
+    const after = await bridge.getAllInventory(undefined, true);
+    assert.deepEqual(after.map((p) => p.id).sort((a, b) => a - b), [502, 602]);
+  } finally {
+    if (origWindow === undefined) delete (globalThis as Record<string, unknown>).window;
+    else (globalThis as Record<string, unknown>).window = origWindow;
+  }
+});
+
+test('SBC Value Analyzer classifies must_do, skip, gamble, S-tier player rewards, and upgrades personal 0-coin untradeable solutions', async () => {
+  const bridge = new MockEABridge();
+  const inv = await bridge.getAllInventory();
+
+  // 1. High-ROI 83+ x10 Upgrade (83 squad, no TOTW) -> must_do
+  const greatUpgrade: TraditionalSBCChallenge = {
+    kind: 'traditional',
+    id: 'val-83x10',
+    name: '83+ x10 Upgrade',
+    setName: '83+ x10 Upgrade',
+    repeatable: true,
+    challengesCount: 1,
+    awards: [{ kind: 'pack', label: '83+ x10 Rare Gold Players Pack', isTradeable: false, isGroupReward: true }],
+    formationName: '4-3-3',
+    formation: new Array(11).fill('CM'),
+    brickIndices: [],
+    existingPlayers: new Array(11).fill(null),
+    constraints: [{ requirementKey: 'TEAM_RATING', scope: 'GREATER', count: 0, eligibilityValues: [83] }],
+  };
+  const greatEval = evaluateSBCChallengeValue(greatUpgrade);
+  assert.equal(greatEval.verdict, 'must_do');
+  assert.ok(greatEval.roiRatio !== null && greatEval.roiRatio >= 1.25);
+  assert.ok(greatEval.futGgUrl.includes('fut.gg/sbc/?search='));
+  assert.ok(greatEval.futbinUrl.includes('futbin.com/squad-building-challenges?search='));
+
+  // 2. Overpriced 86 squad + TOTW rewarding weak Gold Pack -> skip
+  const badSbc: TraditionalSBCChallenge = {
+    kind: 'traditional',
+    id: 'val-bad-totw',
+    name: 'Overpriced TOTW Trap',
+    setName: 'Overpriced TOTW Trap',
+    challengesCount: 1,
+    awards: [{ kind: 'pack', label: 'Gold Pack', isTradeable: false, isGroupReward: true }],
+    formationName: '4-3-3',
+    formation: new Array(11).fill('CM'),
+    brickIndices: [],
+    existingPlayers: new Array(11).fill(null),
+    constraints: [
+      { requirementKey: 'TEAM_RATING', scope: 'GREATER', count: 0, eligibilityValues: [86] },
+      { requirementKey: 'PLAYER_RARITY', scope: 'GREATER', count: 1, eligibilityValues: [3], label: 'TOTW' },
+    ],
+  };
+  const badEval = evaluateSBCChallengeValue(badSbc);
+  assert.equal(badEval.verdict, 'skip');
+  assert.equal(badEval.requiresTotw, true);
+  assert.ok(badEval.flags.includes('⚠️ 需 TOTW'));
+
+  // 3. Lottery Icon Pack -> gamble
+  const iconPack: TraditionalSBCChallenge = {
+    kind: 'traditional',
+    id: 'val-icon-lottery',
+    name: '87+ Base Icon Pack',
+    setName: '87+ Base Icon Upgrade',
+    challengesCount: 1,
+    awards: [{ kind: 'pack', label: '87+ Base Icon Pack', isTradeable: false, isGroupReward: true }],
+    formationName: '4-3-3',
+    formation: new Array(11).fill('CM'),
+    brickIndices: [],
+    existingPlayers: new Array(11).fill(null),
+    constraints: [{ requirementKey: 'TEAM_RATING', scope: 'GREATER', count: 0, eligibilityValues: [87] }],
+  };
+  const iconEval = evaluateSBCChallengeValue(iconPack);
+  assert.equal(iconEval.verdict, 'gamble');
+  assert.equal(iconEval.isLottery, true);
+
+  // 4. Borderline SBC (84 squad for untradeable Rare Players Pack, ROI ~0.69 -> situational)
+  // solved with 100% untradeable + storage cards -> personalCashCost === 0 upgrades situational -> worth_it
+  const borderline: TraditionalSBCChallenge = {
+    kind: 'traditional',
+    id: 'val-borderline',
+    name: 'Rare Players Upgrade',
+    setName: 'Rare Players Upgrade',
+    challengesCount: 1,
+    awards: [{ kind: 'pack', label: 'Rare Players Pack', isTradeable: false, isGroupReward: true }],
+    formationName: '4-3-3',
+    formation: new Array(11).fill('CM'),
+    brickIndices: [],
+    existingPlayers: new Array(11).fill(null),
+    constraints: [{ requirementKey: 'TEAM_RATING', scope: 'GREATER', count: 0, eligibilityValues: [84] }],
+  };
+  const preBorderline = evaluateSBCChallengeValue(borderline);
+  assert.equal(preBorderline.personalCashCost, null);
+  assert.equal(preBorderline.verdict, 'situational');
+
+  const utSquad = inv.filter((p) => !p.isTradeable && p.rating <= 84).slice(0, 11);
+  assert.equal(utSquad.length, 11);
+  const solvedUt = buildTraditionalResultFromSquad(borderline, utSquad, freshSettings(), 'untradeable_only');
+  // Adjust totalCoinValue cleanly so ROI sits right in the 0.65-0.85 borderline band
+  solvedUt.totalCoinValue = 15_000;
+  const postBorderline = evaluateSBCChallengeValue(borderline, { traditional: solvedUt });
+  assert.equal(postBorderline.personalCashCost, 0);
+  assert.equal(postBorderline.untradeableCoveragePct, 100);
+  assert.equal(postBorderline.verdict, 'worth_it');
+  assert.ok(postBorderline.score > preBorderline.score);
+  assert.ok(postBorderline.flags.includes('💰 0金幣可做'));
+
+  // 5. S-tier Meta player reward benchmark
+  const gullit = inv.find((p) => p.name.includes('Gullit'))!;
+  const bench = estimatePlayerRewardBenchmark(gullit);
+  assert.equal(bench.metaTier, 'S');
+  assert.ok(bench.value >= 1_000_000);
+
+  // 6. Hub tile lightweight evaluator
+  const dailySummary: SBCSetSummary = {
+    id: 'hub-daily',
+    name: 'Daily Gold Upgrade',
+    challengesCount: 1,
+    challengesCompletedCount: 0,
+    repeatable: true,
+    timesCompleted: 0,
+    awards: [{ kind: 'pack', label: 'Daily Gold Upgrade', isTradeable: false, isGroupReward: true }],
+  };
+  assert.equal(evaluateSBCSetTileValue(dailySummary).verdict, 'must_do');
+});
+
+test('EA SBC Hub tile render hook and initWithSBCSet enrich getCurrentChallenge() with set awards idempotently', async () => {
+  const origWindow = (globalThis as Record<string, unknown>).window;
+  const renderedTiles: Array<{ root: any; summary: SBCSetSummary }> = [];
+
+  class MockTileView {
+    public data: any;
+    public __root: any;
+    constructor(data: any, root: any) {
+      this.data = data;
+      this.__root = root;
+    }
+    getRootElement() {
+      return this.__root;
+    }
+    render() {
+      return this.__root;
+    }
+  }
+
+  class MockSquadSplitCtrl {
+    public _sbcSet: any = null;
+    initWithSBCSet(sbcSet: any) {
+      this._sbcSet = sbcSet;
+    }
+  }
+
+  const rawSet = {
+    id: 5001,
+    name: '85+ Player Pick',
+    description: '1 of 3 85+ Rare Gold Player Pick',
+    challengesCount: 1,
+    challengesCompletedCount: 0,
+    repeatable: true,
+    timesCompleted: 1,
+    endTime: Math.floor(Date.now() / 1000) + 7200,
+    awards: [
+      {
+        type: 'pack',
+        value: 8801,
+        isUntradable: true,
+        isGroupReward: true,
+      },
+    ],
+    challenges: [
+      {
+        id: 50011,
+        setId: 5001,
+        name: '85+ Player Pick',
+        eligibilityRequirements: [
+          {
+            scope: 0,
+            count: 1,
+            kvPairs: { _collection: { 18: [3] } }, // PLAYER_RARITY: TOTW
+          },
+        ],
+      },
+    ],
+  };
+
+  const activeRawChallenge = {
+    id: 50011,
+    setId: 5001,
+    name: '85+ Player Pick',
+    squad: {
+      _formation: { name: '4-3-3', generalPositions: new Array(11).fill('CM') },
+      getPlayers: () => new Array(11).fill(null),
+    },
+    eligibilityRequirements: [
+      {
+        scope: 0,
+        count: 0,
+        kvPairs: { _collection: { 19: [84] } }, // TEAM_RATING 84
+      },
+    ],
+  };
+
+  const fakeWin: Record<string, any> = {
+    UTSBCSetTileView: MockTileView,
+    UTSBCSquadSplitViewController: MockSquadSplitCtrl,
+    services: {
+      Localization: {
+        localize: (k: string) => (k === 'pack.name.8801' ? '1 of 3 85+ Player Pick' : k),
+      },
+    },
+    getAppMain: () => ({
+      getRootViewController: () => ({
+        currentController: {
+          _challenge: activeRawChallenge,
+        },
+      }),
+    }),
+  };
+
+  (globalThis as Record<string, unknown>).window = fakeWin;
+  try {
+    const handlersRef = {
+      current: {
+        onRenderCard: () => {},
+        onSBCPanelReady: () => {},
+        onRenderSBCTile: (root: any, summary: SBCSetSummary) => {
+          renderedTiles.push({ root, summary });
+        },
+      },
+    };
+    // Installing twice must stay strictly idempotent
+    installEAPrototypeHooks(handlersRef);
+    installEAPrototypeHooks(handlersRef);
+
+    const fakeRoot = { tagName: 'DIV' };
+    const tile = new MockTileView(rawSet, fakeRoot);
+    tile.render();
+    assert.equal(renderedTiles.length, 1, 'Idempotent tile hook must fire exactly once per render');
+    assert.equal(renderedTiles[0].summary.name, '85+ Player Pick');
+    assert.equal(renderedTiles[0].summary.repeatable, true);
+    assert.equal(renderedTiles[0].summary.requiresTotw, true);
+    assert.equal(renderedTiles[0].summary.awards.length, 1);
+    assert.equal(renderedTiles[0].summary.awards[0].kind, 'pick');
+    assert.equal(renderedTiles[0].summary.awards[0].label, '1 of 3 85+ Player Pick');
+    assert.equal(renderedTiles[0].summary.awards[0].isTradeable, false);
+
+    // Also test extractEAAwards on a Player Reward item
+    const playerAwards = extractEAAwards(
+      [
+        {
+          isUntradable: true,
+          item: {
+            id: 9123,
+            definitionId: 99123,
+            rating: 90,
+            rareflag: 42,
+            isPlayer: () => true,
+            _staticData: { name: 'SBC Reward Hero' },
+          },
+        },
+      ],
+      fakeWin
+    );
+    assert.equal(playerAwards.length, 1);
+    assert.equal(playerAwards[0].kind, 'player');
+    assert.equal(playerAwards[0].rewardPlayer?.name, 'SBC Reward Hero');
+    assert.equal(normalizeEASBCSet(rawSet, fakeWin).awards[0].label, '1 of 3 85+ Player Pick');
+
+    // Capture set via initWithSBCSet and confirm getCurrentChallenge() inherits parent set awards & metadata
+    const splitCtrl = new MockSquadSplitCtrl();
+    splitCtrl.initWithSBCSet(rawSet);
+
+    const bridge = new RealEABridge();
+    const challenge = await bridge.getCurrentChallenge();
+    assert.ok(challenge && challenge.kind === 'traditional');
+    assert.equal(challenge.setName, '85+ Player Pick');
+    assert.equal(challenge.repeatable, true);
+    assert.equal(challenge.challengesCount, 1);
+    assert.equal(challenge.awards?.[0]?.label, '1 of 3 85+ Player Pick');
+  } finally {
+    if (origWindow === undefined) delete (globalThis as Record<string, unknown>).window;
+    else (globalThis as Record<string, unknown>).window = origWindow;
+  }
+});
+
+
+
+
+
+
+
+
+
+
+

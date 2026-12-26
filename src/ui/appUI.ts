@@ -1,0 +1,2706 @@
+import {
+  computeMetaBadge,
+  decorateCardElement,
+  formatCompactPrice,
+  getNonCommonRarityBadge,
+  type PriceService,
+} from '../core/cardEnhancer';
+import { calcStreamlinedItemScore } from '../core/eaMath';
+import {
+  analyzeFodderInventory,
+  type FodderRarityFilter,
+} from '../core/fodderAnalyzer';
+import {
+  executeUnassignedPlan,
+  planUnassignedActions,
+} from '../core/packDuplicateTools';
+import { getProtectionReason, type LockManager } from '../core/protection';
+import {
+  buildStreamlinedResultFromItems,
+  findStreamlinedItemReplacements,
+  solveStreamlinedSBC,
+  solveStreamlinedSBCPlansAsync,
+} from '../core/sbcSolverStreamlined';
+import {
+  buildTraditionalResultFromSquad,
+  findTraditionalSlotReplacements,
+  getTraditionalPlanPolicy,
+  solveTraditionalSBCAsync,
+  solveTraditionalSBCPlansAsync,
+} from '../core/sbcSolverTraditional';
+import {
+  evaluateSBCChallengeValue,
+  evaluateSBCSetTileValue,
+} from '../core/sbcValueAnalyzer';
+import { applyTemplate, type TemplateStore } from '../core/templateEngine';
+import {
+  PLUGIN_VERSION,
+  REPO_HOMEPAGE_URL,
+  USERSCRIPT_DOWNLOAD_URL,
+  type CompanionBridge,
+  type InventoryProgress,
+  type NormalizedPlayerItem,
+  type PluginSettings,
+  type PoolMutationEvent,
+  type SBCChallenge,
+  type SBCPlanId,
+  type SBCSetSummary,
+  type SBCTemplate,
+  type SBCValueAssessment,
+  type StreamlinedSBCChallenge,
+  type StreamlinedSBCPlan,
+  type StreamlinedSolveResult,
+  type TraditionalSBCChallenge,
+  type TraditionalSBCPlan,
+  type TraditionalSolveResult,
+} from '../types';
+import { type ActionQueue, safeLocalStorageSet } from '../utils/env';
+
+export type DrawerTab = 'sbc' | 'templates' | 'locks' | 'fodder' | 'pack';
+
+type LiveStage = 'pool' | 'solve' | 'save' | 'pack' | 'done' | 'warning' | 'error';
+
+interface LiveStatusState {
+  visible: boolean;
+  active: boolean;
+  stage: LiveStage;
+  message: string;
+  percent: number | null;
+  startedAt: number;
+}
+
+const STAGE_LABELS: Record<LiveStage, string> = {
+  pool: '讀卡池',
+  solve: '求解中',
+  save: '寫入 EA',
+  pack: '整理中',
+  done: '完成',
+  warning: '提示',
+  error: '錯誤',
+};
+
+const SETTINGS_LS_KEY = 'fc27_enhancer_settings_v1';
+
+export interface AutoRefreshTimings {
+  sbcSubmitMs: number;
+  packOpenMs: number;
+  itemMoveMs: number;
+  minGapMs: number;
+}
+
+const DEFAULT_AUTO_REFRESH_TIMINGS: AutoRefreshTimings = {
+  sbcSubmitMs: 1200,
+  packOpenMs: 1400,
+  itemMoveMs: 1400,
+  minGapMs: 4500,
+};
+
+export interface AppUIDeps {
+  bridge: CompanionBridge;
+  lockManager: LockManager;
+  priceService: PriceService;
+  templateStore: TemplateStore;
+  actionQueue: ActionQueue;
+  settings: PluginSettings;
+  autoRefreshTimings?: Partial<AutoRefreshTimings>;
+  onHotReload?: () => void;
+  onStateChange?: () => void;
+}
+
+export class AppUI {
+  private fab: HTMLButtonElement | null = null;
+  private drawer: HTMLDivElement | null = null;
+  private toastTimer: ReturnType<typeof setTimeout> | null = null;
+  private elapsedTimer: ReturnType<typeof setInterval> | null = null;
+  private liveFadeTimer: ReturnType<typeof setTimeout> | null = null;
+  private autoRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+  private autoRefreshTimings: AutoRefreshTimings;
+  private mounted = false;
+  private activeTab: DrawerTab = 'sbc';
+  private isOpen = false;
+  private busy = false;
+  private autoRefreshInFlight = false;
+  private lastPoolRefreshAt = 0;
+  private lastPoolCount: number | null = null;
+  private poolStale = false;
+  private solvedChallengeId: string | null = null;
+  private lastTradResult: TraditionalSolveResult | null = null;
+  private lastStreamResult: StreamlinedSolveResult | null = null;
+  private tradPlans: TraditionalSBCPlan[] = [];
+  private streamPlans: StreamlinedSBCPlan[] = [];
+  private selectedPlanId: SBCPlanId = 'balanced';
+  private lastSolvePool: NormalizedPlayerItem[] = [];
+  private lastSolveActiveIds = new Set<number>();
+  private slotSwapHistory = new Map<number, Set<number>>();
+  private excludedSwapIds = new Set<number>();
+  private openSwapPickerSlot: number | null = null;
+  private statusText = '';
+  private keyHandler: ((e: KeyboardEvent) => void) | null = null;
+  private unsubscribeLock: (() => void) | null = null;
+  private decoratedCards = new WeakMap<HTMLElement, NormalizedPlayerItem>();
+  private decoratedSbcTiles = new WeakMap<HTMLElement, SBCSetSummary>();
+  private fodderRarityFilter: FodderRarityFilter = 'standard_gsb';
+  private lockSearch = '';
+  private liveStatus: LiveStatusState = {
+    visible: false,
+    active: false,
+    stage: 'done',
+    message: '',
+    percent: null,
+    startedAt: 0,
+  };
+
+  constructor(private deps: AppUIDeps) {
+    this.autoRefreshTimings = {
+      ...DEFAULT_AUTO_REFRESH_TIMINGS,
+      ...(deps.autoRefreshTimings ?? {}),
+    };
+  }
+
+  public setAutoRefreshTimings(timings: Partial<AutoRefreshTimings>): void {
+    this.autoRefreshTimings = { ...this.autoRefreshTimings, ...timings };
+  }
+
+  public mount(): void {
+    this.unmount();
+    this.mounted = true;
+
+    const fab = document.createElement('button');
+    fab.id = 'fc27e-fab';
+    fab.type = 'button';
+    fab.innerHTML = `<span class="fc27e-fab-dot"></span><span class="fc27e-fab-label">⚡ FC27</span>`;
+    this.attachDragAndClick(fab);
+    document.body.appendChild(fab);
+    this.fab = fab;
+
+    const drawer = document.createElement('div');
+    drawer.id = 'fc27e-drawer';
+    drawer.setAttribute('role', 'dialog');
+    drawer.setAttribute('aria-label', 'FC 27 Companion Enhancer');
+    document.body.appendChild(drawer);
+    this.drawer = drawer;
+
+    this.unsubscribeLock = this.deps.lockManager.onChange(() => {
+      this.redecorateVisibleCards();
+      if (this.isOpen && (this.activeTab === 'locks' || this.activeTab === 'sbc')) {
+        void this.renderDrawer();
+      }
+    });
+
+    this.keyHandler = (e: KeyboardEvent) => {
+      if (!this.deps.settings.enableKeyboardShortcuts) return;
+      if (!e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT')) {
+        return;
+      }
+      const key = e.key.toLowerCase();
+      if (key === 'p') {
+        e.preventDefault();
+        this.toggleDrawer();
+      } else if (key === 's') {
+        e.preventDefault();
+        void this.handleSolveCurrent('complete');
+      } else if (key === 't') {
+        e.preventDefault();
+        const first = this.deps.templateStore.getAll()[0];
+        if (first) void this.handleApplyTemplate(first);
+      } else if (key === 'd') {
+        e.preventDefault();
+        void this.handleOrganizeUnassigned('duplicates_to_storage');
+      }
+    };
+    window.addEventListener('keydown', this.keyHandler);
+  }
+
+  public unmount(): void {
+    this.mounted = false;
+    if (this.toastTimer) clearTimeout(this.toastTimer);
+    if (this.elapsedTimer) clearInterval(this.elapsedTimer);
+    if (this.liveFadeTimer) clearTimeout(this.liveFadeTimer);
+    if (this.autoRefreshTimer) clearTimeout(this.autoRefreshTimer);
+    this.toastTimer = null;
+    this.elapsedTimer = null;
+    this.liveFadeTimer = null;
+    this.autoRefreshTimer = null;
+    document.getElementById('fc27e-fab')?.remove();
+    document.getElementById('fc27e-drawer')?.remove();
+    document.querySelectorAll('.fc27e-toast').forEach((el) => el.remove());
+    document.querySelectorAll('.fc27e-inline-sbc-bar').forEach((el) => el.remove());
+    document.querySelectorAll('.fc27e-sbc-tile-badge').forEach((el) => el.remove());
+    if (this.keyHandler) {
+      window.removeEventListener('keydown', this.keyHandler);
+      this.keyHandler = null;
+    }
+    this.unsubscribeLock?.();
+    this.unsubscribeLock = null;
+    this.fab = null;
+    this.drawer = null;
+  }
+
+  public openDrawer(tab?: DrawerTab): void {
+    if (tab) this.activeTab = tab;
+    this.isOpen = true;
+    this.drawer?.classList.add('is-open');
+    void this.renderDrawer();
+  }
+
+  public closeDrawer(): void {
+    this.isOpen = false;
+    this.drawer?.classList.remove('is-open');
+  }
+
+  public toggleDrawer(): void {
+    if (this.isOpen) this.closeDrawer();
+    else this.openDrawer();
+  }
+
+  public showToast(
+    message: string,
+    type: 'info' | 'success' | 'warning' | 'error' = 'info'
+  ): void {
+    document.querySelectorAll('.fc27e-toast').forEach((el) => el.remove());
+    const toast = document.createElement('div');
+    toast.className = `fc27e-toast is-${type}`;
+    toast.textContent = message;
+    document.body.appendChild(toast);
+    this.deps.bridge.notify(message, type);
+    if (this.toastTimer) clearTimeout(this.toastTimer);
+    this.toastTimer = setTimeout(() => toast.remove(), 3200);
+  }
+
+  private setLiveStatus(update: {
+    active: boolean;
+    stage: LiveStage;
+    message: string;
+    percent?: number | null;
+    resetTimer?: boolean;
+  }): void {
+    if (this.liveFadeTimer) {
+      clearTimeout(this.liveFadeTimer);
+      this.liveFadeTimer = null;
+    }
+    const now = Date.now();
+    const startedAt =
+      update.resetTimer || !this.liveStatus.startedAt || (!this.liveStatus.active && update.active)
+        ? now
+        : this.liveStatus.startedAt;
+
+    this.liveStatus = {
+      visible: true,
+      active: update.active,
+      stage: update.stage,
+      message: update.message,
+      percent: update.percent === undefined ? null : update.percent,
+      startedAt,
+    };
+
+    if (update.active) {
+      if (!this.elapsedTimer) {
+        this.elapsedTimer = setInterval(() => this.syncLiveStatusDom(), 250);
+      }
+    } else {
+      if (this.elapsedTimer) {
+        clearInterval(this.elapsedTimer);
+        this.elapsedTimer = null;
+      }
+      // Keep final status visible for 6s so user can read it cleanly
+      this.liveFadeTimer = setTimeout(() => {
+        if (!this.liveStatus.active) {
+          this.liveStatus.visible = false;
+          this.syncLiveStatusDom();
+        }
+      }, 6000);
+    }
+
+    this.syncLiveStatusDom();
+  }
+
+  private syncLiveStatusDom(): void {
+    const st = this.liveStatus;
+    const elapsedSec = st.startedAt
+      ? ((Date.now() - st.startedAt) / 1000).toFixed(1)
+      : '0.0';
+    const stageText = STAGE_LABELS[st.stage] ?? '';
+
+    // 1. Drawer live status banner (in-place update, zero flicker)
+    const banner = this.drawer?.querySelector('#fc27e-live-status') as HTMLDivElement | null;
+    if (banner) {
+      banner.className = [
+        st.visible ? 'is-visible' : '',
+        !st.active && st.stage === 'done' ? 'is-done' : '',
+        !st.active && st.stage === 'warning' ? 'is-warning' : '',
+        !st.active && st.stage === 'error' ? 'is-error' : '',
+      ]
+        .filter(Boolean)
+        .join(' ');
+      if (st.visible) {
+        const showIndeterminate = st.active && st.percent === null;
+        const pct = st.percent !== null ? Math.min(100, Math.max(0, st.percent)) : 100;
+        banner.innerHTML = `
+          <div class="fc27e-live-status-row">
+            <div class="fc27e-live-status-main">
+              ${st.active ? '<span class="fc27e-spinner"></span>' : ''}
+              <span class="fc27e-live-stage">${stageText}</span>
+              <span class="fc27e-live-status-text" title="${st.message}">${st.message}</span>
+            </div>
+            <span class="fc27e-live-status-time">${elapsedSec}s</span>
+          </div>
+          ${
+            st.active
+              ? `<div class="fc27e-bar-track" style="height:5px;"><div class="fc27e-bar-fill ${
+                  showIndeterminate ? 'is-indeterminate' : ''
+                }" style="${showIndeterminate ? '' : `width:${pct}%`}"></div></div>`
+              : ''
+          }
+        `;
+      }
+    }
+
+    // 2. Floating FAB indicator
+    if (this.fab) {
+      this.fab.classList.toggle('is-busy', st.active);
+      const labelEl = this.fab.querySelector('.fc27e-fab-label');
+      if (labelEl) {
+        labelEl.textContent = st.active ? `⚡ ${stageText}...` : '⚡ FC27';
+      }
+    }
+
+    // 3. Inline SBC bar status pill & button lock
+    document.querySelectorAll('.fc27e-inline-sbc-bar').forEach((bar) => {
+      const pill = bar.querySelector('.fc27e-inline-status') as HTMLElement | null;
+      if (pill) {
+        pill.classList.toggle('is-visible', st.active);
+        if (st.active) {
+          pill.innerHTML = `<span class="fc27e-spinner"></span><span>${st.message} (${elapsedSec}s)</span>`;
+        }
+      }
+      bar.querySelectorAll('button[data-act="solve"], button[data-act="dups"]').forEach((b) => {
+        (b as HTMLButtonElement).disabled = this.busy;
+      });
+    });
+
+    // 4. Disable drawer solve/template/swap action buttons while busy
+    this.drawer
+      ?.querySelectorAll(
+        '[data-el="btn-solve"], [data-el="btn-solve-dups"], [data-tpl-apply], [data-swap-slot], [data-swap-stream], [data-pick-slot], [data-pick-stream], [data-exclude-slot]'
+      )
+      .forEach((b) => {
+        (b as HTMLButtonElement).disabled = this.busy;
+      });
+
+    // 5. Persistent bottom loading pill when drawer is closed so status is always visible
+    if (st.active && !this.isOpen) {
+      if (this.toastTimer) {
+        clearTimeout(this.toastTimer);
+        this.toastTimer = null;
+      }
+      let loadingToast = document.querySelector('.fc27e-toast.is-loading') as HTMLElement | null;
+      if (!loadingToast) {
+        document.querySelectorAll('.fc27e-toast').forEach((el) => el.remove());
+        loadingToast = document.createElement('div');
+        loadingToast.className = 'fc27e-toast is-loading';
+        document.body.appendChild(loadingToast);
+      }
+      loadingToast.innerHTML = `<span class="fc27e-spinner"></span><span>[${stageText}] ${st.message} (${elapsedSec}s)</span>`;
+    } else if (!st.active) {
+      document.querySelectorAll('.fc27e-toast.is-loading').forEach((el) => el.remove());
+    }
+  }
+
+  private handleInventoryProgress = (p: InventoryProgress): void => {
+    const percentMap: Record<InventoryProgress['phase'], number | null> = {
+      storage: 15,
+      unassigned: 30,
+      club: null, // indeterminate while paginating club pages
+      done: 100,
+      stopped: 100,
+    };
+    this.setLiveStatus({
+      active: p.phase !== 'done' && p.phase !== 'stopped',
+      stage: p.phase === 'stopped' ? 'warning' : 'pool',
+      message: p.message,
+      percent: percentMap[p.phase],
+    });
+  };
+
+  private cancelPendingAutoRefresh(): void {
+    if (this.autoRefreshTimer) {
+      clearTimeout(this.autoRefreshTimer);
+      this.autoRefreshTimer = null;
+    }
+  }
+
+  public handlePoolMutated(event: PoolMutationEvent): void {
+    if (event.removedIds && event.removedIds.length > 0) {
+      this.deps.bridge.removeItemsFromCache?.(event.removedIds);
+    }
+    this.deps.bridge.invalidateCache?.();
+    this.poolStale = true;
+    this.lastSolvePool = [];
+    this.slotSwapHistory.clear();
+    this.excludedSwapIds.clear();
+    this.openSwapPickerSlot = null;
+
+    if (event.reason === 'sbc_submit') {
+      this.solvedChallengeId = null;
+      this.lastTradResult = null;
+      this.lastStreamResult = null;
+      this.tradPlans = [];
+      this.streamPlans = [];
+      if (this.isOpen && this.activeTab === 'sbc') {
+        void this.renderDrawer();
+      }
+    }
+
+    if (!this.deps.settings.autoRefreshPool) {
+      const shortLabel = event.label.replace(/，正在自動刷新卡池\.\.\.$/, '');
+      if (!this.busy) {
+        this.setLiveStatus({
+          active: false,
+          stage: 'done',
+          message: `${shortLabel}，已清除舊快取（下次求解時重新讀取）`,
+          percent: 100,
+          resetTimer: true,
+        });
+      }
+      return;
+    }
+
+    if (!this.busy) {
+      this.setLiveStatus({
+        active: true,
+        stage: 'pool',
+        message: event.label,
+        percent: null,
+        resetTimer: true,
+      });
+    }
+
+    this.scheduleAutoRefresh(event);
+  }
+
+  private scheduleAutoRefresh(event: PoolMutationEvent): void {
+    this.cancelPendingAutoRefresh();
+    if (!this.mounted) return;
+
+    const baseDelay =
+      event.reason === 'sbc_submit'
+        ? this.autoRefreshTimings.sbcSubmitMs
+        : event.reason === 'pack_open'
+        ? this.autoRefreshTimings.packOpenMs
+        : this.autoRefreshTimings.itemMoveMs;
+    const elapsedSinceLast =
+      this.lastPoolRefreshAt > 0 ? Date.now() - this.lastPoolRefreshAt : Infinity;
+    const gapWait =
+      event.reason === 'sbc_submit' || !Number.isFinite(elapsedSinceLast)
+        ? 0
+        : Math.max(0, this.autoRefreshTimings.minGapMs - elapsedSinceLast);
+    const delay = Math.max(baseDelay, gapWait);
+
+    this.autoRefreshTimer = setTimeout(() => {
+      this.autoRefreshTimer = null;
+      if (!this.mounted) return;
+      if (this.busy) {
+        // Postpone until active solve/organize finishes; cache is already invalidated.
+        this.autoRefreshTimer = setTimeout(() => {
+          this.autoRefreshTimer = null;
+          if (this.mounted && !this.busy && this.poolStale) {
+            void this.runBackgroundPoolRefresh(event);
+          }
+        }, 800);
+        return;
+      }
+      void this.runBackgroundPoolRefresh(event);
+    }, delay);
+  }
+
+  public async runBackgroundPoolRefresh(
+    event?: PoolMutationEvent
+  ): Promise<NormalizedPlayerItem[] | null> {
+    if (!this.mounted) return null;
+    this.autoRefreshInFlight = true;
+    try {
+      const inventory = await this.deps.bridge.getAllInventory((p) => {
+        if (!this.busy && this.mounted) {
+          this.handleInventoryProgress(p);
+        }
+      }, true);
+      this.lastPoolRefreshAt = Date.now();
+      this.lastPoolCount = inventory.length;
+      this.poolStale = false;
+      this.lastSolvePool = inventory.slice();
+
+      if (!this.mounted) return inventory;
+      if (!this.busy) {
+        const unassignedCount = inventory.filter((p) => p.isUnassigned).length;
+        let msg = `✅ 卡池已重新整理（共 ${inventory.length} 張）`;
+        if (event?.reason === 'sbc_submit') {
+          msg = `✅ SBC 提交後卡池已自動更新（共 ${inventory.length} 張）`;
+        } else if (event?.reason === 'pack_open') {
+          msg =
+            unassignedCount > 0
+              ? `✅ 開包後卡池已自動更新（共 ${inventory.length} 張，未分配 ${unassignedCount} 張）`
+              : `✅ 開包後卡池已自動更新（共 ${inventory.length} 張）`;
+        } else if (event?.reason === 'item_move' || event?.reason === 'item_discard') {
+          msg = `✅ 卡池已自動同步（共 ${inventory.length} 張）`;
+        }
+        this.setLiveStatus({ active: false, stage: 'done', message: msg, percent: 100 });
+        this.showToast(msg, 'success');
+        this.deps.onStateChange?.();
+
+        if (this.isOpen && this.activeTab !== 'templates') {
+          const activeEl = document.activeElement as HTMLElement | null;
+          const editingInput =
+            activeEl &&
+            (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA');
+          if (!editingInput) {
+            await this.renderDrawer();
+          }
+        }
+      }
+      return inventory;
+    } catch (err) {
+      if (this.mounted && !this.busy) {
+        const msg = `自動刷新卡池失敗：${String(err)}`;
+        this.setLiveStatus({ active: false, stage: 'warning', message: msg, percent: 100 });
+      }
+      return null;
+    } finally {
+      this.autoRefreshInFlight = false;
+    }
+  }
+
+  public async handleManualRefreshPool(): Promise<void> {
+    if (this.busy) {
+      this.showToast('正在讀取或求解中，請稍候...', 'info');
+      return;
+    }
+    this.cancelPendingAutoRefresh();
+    this.deps.bridge.invalidateCache?.();
+    this.poolStale = true;
+    this.setLiveStatus({
+      active: true,
+      stage: 'pool',
+      message: '正在重新讀取球會、SBC 倉庫及未分配卡池...',
+      percent: 5,
+      resetTimer: true,
+    });
+    await this.runBackgroundPoolRefresh();
+  }
+
+  public getPoolSyncState(): {
+    lastPoolCount: number | null;
+    lastPoolRefreshAt: number;
+    poolStale: boolean;
+    autoRefreshInFlight: boolean;
+  } {
+    return {
+      lastPoolCount: this.lastPoolCount,
+      lastPoolRefreshAt: this.lastPoolRefreshAt,
+      poolStale: this.poolStale,
+      autoRefreshInFlight: this.autoRefreshInFlight,
+    };
+  }
+
+  public decorateCard(rootEl: HTMLElement, item: NormalizedPlayerItem): void {
+    if (!rootEl) return;
+    this.decoratedCards.set(rootEl, item);
+    rootEl.dataset.fc27eCard = '1';
+    decorateCardElement(rootEl, item, {
+      priceService: this.deps.priceService,
+      lockManager: this.deps.lockManager,
+      preciousThreshold: this.deps.settings.protection.maxCardPrice,
+      showBadges: this.deps.settings.showCardBadges,
+      onLockToggle: (it, locked) => {
+        this.showToast(
+          locked ? `已鎖定 ${it.name} (${it.rating})` : `已解鎖 ${it.name}`,
+          locked ? 'warning' : 'info'
+        );
+        this.deps.onStateChange?.();
+      },
+    });
+  }
+
+  public decorateSBCTile(rootEl: HTMLElement, setSummary: SBCSetSummary): void {
+    if (!rootEl) return;
+    this.decoratedSbcTiles.set(rootEl, setSummary);
+    rootEl.dataset.fc27eSbcTile = '1';
+
+    rootEl.querySelectorAll('.fc27e-sbc-tile-badge').forEach((el) => el.remove());
+    if (!this.deps.settings.showCardBadges) {
+      return;
+    }
+
+    const assessment = evaluateSBCSetTileValue(setSummary);
+    rootEl.classList.add('fc27e-sbc-tile-host');
+
+    const badge = document.createElement('div');
+    badge.className = `fc27e-sbc-tile-badge is-${assessment.verdict}`;
+    badge.dataset.sbcVerdict = assessment.verdict;
+    badge.dataset.sbcScore = String(assessment.score);
+
+    const subText = assessment.requiresTotw
+      ? 'TOTW'
+      : assessment.rewardMetaTier
+      ? `Meta ${assessment.rewardMetaTier}`
+      : assessment.estimatedMarketCost
+      ? `~${formatCompactPrice(assessment.estimatedMarketCost)}`
+      : '';
+
+    const labelSpan = document.createElement('span');
+    labelSpan.textContent = assessment.badgeText;
+    badge.appendChild(labelSpan);
+
+    if (subText) {
+      const subSpan = document.createElement('span');
+      subSpan.className = 'fc27e-sbc-tile-sub';
+      subSpan.textContent = subText;
+      badge.appendChild(subSpan);
+    }
+
+    const tipLines: string[] = [
+      `${setSummary.name} · ${assessment.badgeText} (${assessment.score}/100)`,
+      `獎勵：${assessment.rewardSummary}${
+        assessment.estimatedRewardValue
+          ? ` (保守估值 ~${formatCompactPrice(assessment.estimatedRewardValue)})`
+          : ''
+      }`,
+    ];
+    if (assessment.estimatedMarketCost) {
+      tipLines.push(`預估成本：~${formatCompactPrice(assessment.estimatedMarketCost)}`);
+    }
+    if (assessment.flags.length > 0) {
+      tipLines.push(`標籤：${assessment.flags.join(' · ')}`);
+    }
+    if (assessment.reasons.length > 0) {
+      tipLines.push(assessment.reasons.join('；'));
+    }
+    badge.title = tipLines.join('\n');
+
+    rootEl.appendChild(badge);
+  }
+
+  public redecorateVisibleCards(): void {
+    if (typeof document === 'undefined') return;
+    document.querySelectorAll<HTMLElement>('[data-fc27e-card="1"]').forEach((el) => {
+      const item = this.decoratedCards.get(el);
+      if (item) {
+        this.decorateCard(el, item);
+      }
+    });
+    document.querySelectorAll<HTMLElement>('[data-fc27e-sbc-tile="1"]').forEach((el) => {
+      const summary = this.decoratedSbcTiles.get(el);
+      if (summary) {
+        this.decorateSBCTile(el, summary);
+      }
+    });
+  }
+
+  public injectInlineSBCBar(containerEl: HTMLElement): void {
+    if (!containerEl || containerEl.querySelector('.fc27e-inline-sbc-bar')) return;
+    const bar = document.createElement('div');
+    bar.className = 'fc27e-inline-sbc-bar';
+    bar.innerHTML = `
+      <button type="button" class="fc27e-btn fc27e-btn-primary fc27e-btn-sm" data-act="solve">⚡ 智能一鍵填陣</button>
+      <button type="button" class="fc27e-btn fc27e-btn-sm" data-act="dups">💧 只交重複卡</button>
+      <button type="button" class="fc27e-btn fc27e-btn-sm" data-act="tpl">📋 套用模板</button>
+      <button type="button" class="fc27e-btn fc27e-btn-sm" data-act="open">⚙️ 工具箱</button>
+      <span class="fc27e-inline-status"></span>
+    `;
+    bar.querySelector('[data-act="solve"]')?.addEventListener('click', () => {
+      void this.handleSolveCurrent('complete');
+    });
+    bar.querySelector('[data-act="dups"]')?.addEventListener('click', () => {
+      void this.handleSolveCurrent('duplicates_only');
+    });
+    bar.querySelector('[data-act="tpl"]')?.addEventListener('click', () => {
+      this.openDrawer('templates');
+    });
+    bar.querySelector('[data-act="open"]')?.addEventListener('click', () => {
+      this.openDrawer('sbc');
+    });
+    containerEl.prepend(bar);
+    this.syncLiveStatusDom();
+  }
+
+  private persistSettings(): void {
+    safeLocalStorageSet(SETTINGS_LS_KEY, JSON.stringify(this.deps.settings));
+    this.deps.actionQueue.updateOptions({
+      minDelayMs: this.deps.settings.rateLimitMinDelayMs,
+      maxDelayMs: this.deps.settings.rateLimitMaxDelayMs,
+      maxPerMinute: this.deps.settings.rateLimitMaxPerMinute,
+    });
+    this.deps.onStateChange?.();
+  }
+
+  private attachDragAndClick(el: HTMLButtonElement): void {
+    let dragging = false;
+    let moved = false;
+    let startX = 0;
+    let startY = 0;
+    let initRight = 16;
+    let initBottom = 18;
+
+    el.addEventListener('pointerdown', (e) => {
+      dragging = true;
+      moved = false;
+      startX = e.clientX;
+      startY = e.clientY;
+      initRight = parseFloat(el.style.right) || 16;
+      initBottom = parseFloat(el.style.bottom) || 18;
+      el.setPointerCapture?.(e.pointerId);
+    });
+
+    el.addEventListener('pointermove', (e) => {
+      if (!dragging) return;
+      const dx = e.clientX - startX;
+      const dy = e.clientY - startY;
+      if (Math.abs(dx) > 5 || Math.abs(dy) > 5) moved = true;
+      if (!moved) return;
+      const maxR = Math.max(12, window.innerWidth - 96);
+      const maxB = Math.max(12, window.innerHeight - 48);
+      el.style.right = `${Math.min(maxR, Math.max(8, initRight - dx))}px`;
+      el.style.bottom = `${Math.min(maxB, Math.max(8, initBottom - dy))}px`;
+    });
+
+    el.addEventListener('pointerup', () => {
+      if (!dragging) return;
+      dragging = false;
+      if (!moved) this.toggleDrawer();
+    });
+  }
+
+  public async handleSolveCurrent(
+    streamMode: 'complete' | 'duplicates_only' = 'complete'
+  ): Promise<TraditionalSolveResult | StreamlinedSolveResult | null> {
+    if (this.busy) {
+      this.showToast('正在讀取或求解中，請稍候...', 'info');
+      return null;
+    }
+
+    const challenge = await this.deps.bridge.getCurrentChallenge();
+    if (!challenge) {
+      this.showToast('請先進入任何 SBC 挑戰頁面', 'warning');
+      return null;
+    }
+
+    const hadPendingRefresh = Boolean(this.autoRefreshTimer || this.autoRefreshInFlight);
+    const externalPitchCleared =
+      challenge.kind === 'traditional' &&
+      this.solvedChallengeId === challenge.id &&
+      Boolean(this.lastTradResult?.squad.some(Boolean)) &&
+      challenge.existingPlayers.every((p) => p === null);
+    const mustForceRefresh = this.poolStale || hadPendingRefresh || externalPitchCleared;
+
+    this.cancelPendingAutoRefresh();
+    this.busy = true;
+    this.setLiveStatus({
+      active: true,
+      stage: 'pool',
+      message: mustForceRefresh
+        ? '偵測到卡池變動，正在強制重新讀取最新球會與倉庫...'
+        : '正在讀取球會、SBC 倉庫及未分配卡池...',
+      percent: 5,
+      resetTimer: true,
+    });
+
+    try {
+      const activeIds = await this.deps.bridge.getActiveSquadPlayerIds();
+      const inventory = await this.deps.bridge.getAllInventory(
+        this.handleInventoryProgress,
+        mustForceRefresh
+      );
+      this.lastPoolCount = inventory.length;
+      this.lastPoolRefreshAt = Date.now();
+      this.poolStale = false;
+      this.solvedChallengeId = challenge.id;
+      this.lastSolvePool = inventory.slice();
+      this.lastSolveActiveIds = new Set(activeIds);
+      this.slotSwapHistory.clear();
+      this.excludedSwapIds.clear();
+      this.openSwapPickerSlot = null;
+
+      if (challenge.kind === 'traditional') {
+        this.setLiveStatus({
+          active: true,
+          stage: 'solve',
+          message: `已取得 ${inventory.length} 張卡，開始計算 6 個 SBC 方案...`,
+          percent: 10,
+        });
+
+        const plans = await solveTraditionalSBCPlansAsync(
+          challenge,
+          inventory,
+          this.deps.lockManager,
+          this.deps.settings,
+          activeIds,
+          (sp) => {
+            this.setLiveStatus({
+              active: true,
+              stage: 'solve',
+              message: sp.message,
+              percent: sp.percent,
+            });
+          }
+        );
+
+        this.tradPlans = plans;
+        this.streamPlans = [];
+        const preferred =
+          plans.find((p) => p.id === 'balanced' && p.result.success) ??
+          plans.find((p) => p.result.success) ??
+          plans[0];
+        this.selectedPlanId = preferred.id;
+        const res = preferred.result;
+        this.lastTradResult = res;
+        this.lastStreamResult = null;
+
+        this.setLiveStatus({
+          active: true,
+          stage: 'save',
+          message: `正在將「${preferred.badge} ${preferred.name}」寫入 EA 伺服器...`,
+          percent: 95,
+        });
+        const saveRes = await this.deps.bridge.saveTraditionalSquad(challenge, res.squad);
+        const validCount = plans.filter((p) => p.result.success).length;
+
+        if (res.success && saveRes.success) {
+          const msg = `✅ 已出 ${validCount}/${plans.length} 個達標方案！已套用「${preferred.name}」OVR ${res.evaluation.squadRating} / 化學 ${res.evaluation.totalChem}`;
+          this.setLiveStatus({ active: false, stage: 'done', message: msg, percent: 100 });
+          this.showToast(msg, 'success');
+        } else {
+          const msg = res.warnings[0] || saveRes.message || '未能完全滿足所有 SBC 條件';
+          this.setLiveStatus({ active: false, stage: 'warning', message: msg, percent: 100 });
+          this.showToast(msg, 'warning');
+        }
+
+        this.deps.onStateChange?.();
+        if (this.isOpen) await this.renderDrawer();
+        return res;
+      }
+
+      if (streamMode === 'duplicates_only') {
+        this.setLiveStatus({
+          active: true,
+          stage: 'solve',
+          message: `正在篩選重複卡／倉庫卡（卡池 ${inventory.length} 張）...`,
+          percent: 60,
+        });
+        await new Promise<void>((r) => setTimeout(r, 0));
+        const res = solveStreamlinedSBC(
+          challenge,
+          inventory,
+          this.deps.lockManager,
+          this.deps.settings,
+          activeIds,
+          'duplicates_only'
+        );
+        this.streamPlans = [];
+        this.tradPlans = [];
+        this.lastStreamResult = res;
+        this.lastTradResult = null;
+        const msg =
+          res.selectedItems.length > 0
+            ? `💧 重複卡方案：選中 ${res.selectedItems.length} 張 (+${res.addedScore} 分)`
+            : res.warnings[0] || '搵唔到可用重複卡';
+        this.setLiveStatus({
+          active: false,
+          stage: res.selectedItems.length > 0 ? 'done' : 'warning',
+          message: msg,
+          percent: 100,
+        });
+        this.showToast(msg, res.selectedItems.length > 0 ? 'info' : 'warning');
+        this.deps.onStateChange?.();
+        if (this.isOpen) await this.renderDrawer();
+        return res;
+      }
+
+      this.setLiveStatus({
+        active: true,
+        stage: 'solve',
+        message: `已取得 ${inventory.length} 張卡，計算 6 個 FC 27 Streamlined 方案...`,
+        percent: 15,
+      });
+
+      const plans = await solveStreamlinedSBCPlansAsync(
+        challenge,
+        inventory,
+        this.deps.lockManager,
+        this.deps.settings,
+        activeIds,
+        (sp) => {
+          this.setLiveStatus({
+            active: true,
+            stage: 'solve',
+            message: sp.message,
+            percent: sp.percent,
+          });
+        }
+      );
+
+      this.streamPlans = plans;
+      this.tradPlans = [];
+      const preferred =
+        plans.find((p) => p.id === 'balanced' && p.result.success) ??
+        plans.find((p) => p.result.success) ??
+        plans.find((p) => p.result.selectedItems.length > 0) ??
+        plans[0];
+      this.selectedPlanId = preferred.id;
+      const res = preferred.result;
+      this.lastStreamResult = res;
+      this.lastTradResult = null;
+      const validCount = plans.filter((p) => p.result.success).length;
+
+      if (res.selectedItems.length > 0) {
+        const msg = res.success
+          ? `✅ Streamlined 已出 ${validCount}/${plans.length} 個達標方案！預選「${preferred.name}」(+${res.addedScore} 分)`
+          : `💧 部分進度「${preferred.name}」：選中 ${res.selectedItems.length} 張 (+${res.addedScore} 分)`;
+        this.setLiveStatus({ active: false, stage: 'done', message: msg, percent: 100 });
+        this.showToast(msg, res.success ? 'success' : 'info');
+      } else {
+        const msg = res.warnings[0] || '搵唔到合適球員';
+        this.setLiveStatus({ active: false, stage: 'warning', message: msg, percent: 100 });
+        this.showToast(msg, 'warning');
+      }
+      this.deps.onStateChange?.();
+      if (this.isOpen) await this.renderDrawer();
+      return res;
+    } catch (err) {
+      const msg = `求解發生錯誤：${String(err)}`;
+      this.setLiveStatus({ active: false, stage: 'error', message: msg, percent: 100 });
+      this.showToast(msg, 'error');
+      return null;
+    } finally {
+      this.busy = false;
+      this.syncLiveStatusDom();
+    }
+  }
+
+  public async handleSelectPlan(planId: SBCPlanId): Promise<void> {
+    if (this.busy) return;
+    const challenge = await this.deps.bridge.getCurrentChallenge();
+    if (!challenge) return;
+
+    if (this.solvedChallengeId && this.solvedChallengeId !== challenge.id) {
+      this.solvedChallengeId = null;
+      this.lastTradResult = null;
+      this.lastStreamResult = null;
+      this.tradPlans = [];
+      this.streamPlans = [];
+      await this.handleSolveCurrent('complete');
+      return;
+    }
+
+    if (challenge.kind === 'traditional') {
+      const plan = this.tradPlans.find((p) => p.id === planId);
+      if (!plan) return;
+      this.selectedPlanId = plan.id;
+      this.lastTradResult = plan.result;
+      this.lastStreamResult = null;
+      this.slotSwapHistory.clear();
+      this.excludedSwapIds.clear();
+      this.openSwapPickerSlot = null;
+      if (plan.result.squad.filter(Boolean).length > 0) {
+        this.busy = true;
+        this.setLiveStatus({
+          active: true,
+          stage: 'save',
+          message: `正在切換並儲存「${plan.badge} ${plan.name}」至 EA...`,
+          percent: 80,
+          resetTimer: true,
+        });
+        try {
+          const saveRes = await this.deps.bridge.saveTraditionalSquad(challenge, plan.result.squad);
+          const msg = saveRes.success
+            ? `已切換至「${plan.badge} ${plan.name}」OVR ${plan.result.evaluation.squadRating} / 化學 ${plan.result.evaluation.totalChem}`
+            : saveRes.message;
+          this.setLiveStatus({
+            active: false,
+            stage: saveRes.success ? 'done' : 'warning',
+            message: msg,
+            percent: 100,
+          });
+          this.showToast(msg, saveRes.success ? 'success' : 'warning');
+        } finally {
+          this.busy = false;
+          this.syncLiveStatusDom();
+        }
+      }
+      this.deps.onStateChange?.();
+      if (this.isOpen) await this.renderDrawer();
+      return;
+    }
+
+    const plan = this.streamPlans.find((p) => p.id === planId);
+    if (!plan) return;
+    this.selectedPlanId = plan.id;
+    this.lastStreamResult = plan.result;
+    this.lastTradResult = null;
+    this.slotSwapHistory.clear();
+    this.excludedSwapIds.clear();
+    this.openSwapPickerSlot = null;
+    this.showToast(
+      `已切換至「${plan.badge} ${plan.name}」（${plan.result.selectedItems.length} 張 · +${plan.result.addedScore} 分）`,
+      'info'
+    );
+    this.deps.onStateChange?.();
+    if (this.isOpen) await this.renderDrawer();
+  }
+
+  public async handleSwapTraditionalSlot(
+    slotIndex: number,
+    specificPlayerId?: number
+  ): Promise<boolean> {
+    if (this.busy) {
+      this.showToast('正在處理中，請稍候...', 'info');
+      return false;
+    }
+    const challenge = await this.deps.bridge.getCurrentChallenge();
+    if (!challenge || challenge.kind !== 'traditional' || !this.lastTradResult) return false;
+    const oldPlayer = this.lastTradResult.squad[slotIndex];
+    if (!oldPlayer) return false;
+
+    if (this.lastSolvePool.length === 0) {
+      const [inv, activeIds] = await Promise.all([
+        this.deps.bridge.getAllInventory(this.handleInventoryProgress),
+        this.deps.bridge.getActiveSquadPlayerIds(),
+      ]);
+      this.lastSolvePool = inv.slice();
+      this.lastSolveActiveIds = new Set(activeIds);
+    }
+
+    const history = this.slotSwapHistory.get(slotIndex) ?? new Set<number>();
+    const candidates = findTraditionalSlotReplacements(
+      challenge,
+      this.lastTradResult.squad,
+      slotIndex,
+      this.lastSolvePool,
+      this.deps.lockManager,
+      this.deps.settings,
+      this.lastSolveActiveIds,
+      {
+        planId: this.selectedPlanId,
+        excludedIds: specificPlayerId !== undefined ? new Set<number>() : history,
+        limit: specificPlayerId !== undefined ? 200 : 20,
+      }
+    );
+
+    const chosen =
+      specificPlayerId !== undefined
+        ? candidates.find((c) => c.player.id === specificPlayerId)
+        : candidates[0];
+
+    if (!chosen) {
+      this.openSwapPickerSlot = slotIndex;
+      const activePlan = this.tradPlans.find((p) => p.id === this.selectedPlanId);
+      const planLabel = activePlan ? `「${activePlan.name}」` : '目前方案';
+      this.showToast(
+        `${planLabel} 無單換替代（需連動調整評分/化學），已展開選單可按「排除此卡重算」`,
+        'warning'
+      );
+      if (this.isOpen) await this.renderDrawer();
+      return false;
+    }
+
+    // Track cycled IDs so repeated single-clicks rotate through distinct valid replacements
+    if (specificPlayerId === undefined) {
+      history.add(oldPlayer.id);
+      if (history.has(chosen.player.id)) {
+        history.clear();
+        history.add(oldPlayer.id);
+      }
+      this.slotSwapHistory.set(slotIndex, history);
+    }
+
+    const newSquad = this.lastTradResult.squad.slice();
+    newSquad[slotIndex] = chosen.player;
+    const updatedResult = buildTraditionalResultFromSquad(
+      challenge,
+      newSquad,
+      this.deps.settings,
+      this.selectedPlanId,
+      this.lastTradResult.elapsedMs
+    );
+
+    this.lastTradResult = updatedResult;
+    const planEntry = this.tradPlans.find((p) => p.id === this.selectedPlanId);
+    if (planEntry) {
+      planEntry.result = updatedResult;
+      planEntry.totalStreamlinedScore = updatedResult.totalStreamlinedScore ?? 0;
+    }
+    this.openSwapPickerSlot = null;
+
+    this.busy = true;
+    this.setLiveStatus({
+      active: true,
+      stage: 'save',
+      message: `正在單點換人：${oldPlayer.name} → ${chosen.player.name} (${chosen.player.rating})...`,
+      percent: 85,
+      resetTimer: true,
+    });
+    try {
+      const saveRes = await this.deps.bridge.saveTraditionalSquad(challenge, newSquad);
+      const msg = saveRes.success
+        ? `🔄 已換人：${oldPlayer.name} (${oldPlayer.rating}) → ${chosen.player.name} (${chosen.player.rating}) · OVR ${updatedResult.evaluation.squadRating}`
+        : saveRes.message;
+      this.setLiveStatus({
+        active: false,
+        stage: saveRes.success ? 'done' : 'warning',
+        message: msg,
+        percent: 100,
+      });
+      this.showToast(msg, saveRes.success ? 'success' : 'warning');
+      this.deps.onStateChange?.();
+      if (this.isOpen) await this.renderDrawer();
+      return saveRes.success;
+    } finally {
+      this.busy = false;
+      this.syncLiveStatusDom();
+    }
+  }
+
+  public async handleExcludeAndResolveTraditional(slotIndex: number): Promise<boolean> {
+    if (this.busy) {
+      this.showToast('正在處理中，請稍候...', 'info');
+      return false;
+    }
+    const challenge = await this.deps.bridge.getCurrentChallenge();
+    if (!challenge || challenge.kind !== 'traditional' || !this.lastTradResult) return false;
+    const oldPlayer = this.lastTradResult.squad[slotIndex];
+    if (!oldPlayer) return false;
+
+    if (this.lastSolvePool.length === 0) {
+      const [inv, activeIds] = await Promise.all([
+        this.deps.bridge.getAllInventory(this.handleInventoryProgress),
+        this.deps.bridge.getActiveSquadPlayerIds(),
+      ]);
+      this.lastSolvePool = inv.slice();
+      this.lastSolveActiveIds = new Set(activeIds);
+    }
+
+    this.excludedSwapIds.add(oldPlayer.id);
+    const { filter, effectiveSettings, costStrategy } = getTraditionalPlanPolicy(
+      this.selectedPlanId,
+      this.deps.settings
+    );
+    const filteredPool = this.lastSolvePool.filter(
+      (p) => filter(p) && !this.excludedSwapIds.has(p.id)
+    );
+
+    this.busy = true;
+    this.setLiveStatus({
+      active: true,
+      stage: 'solve',
+      message: `正在排除 ${oldPlayer.name} (${oldPlayer.rating}) 並微調重算陣容...`,
+      percent: 55,
+      resetTimer: true,
+    });
+    try {
+      const res = await solveTraditionalSBCAsync(
+        challenge,
+        filteredPool,
+        this.deps.lockManager,
+        effectiveSettings,
+        this.lastSolveActiveIds,
+        undefined,
+        costStrategy
+      );
+      if (!res.success) {
+        this.excludedSwapIds.delete(oldPlayer.id);
+        const msg = `排除 ${oldPlayer.name} 後目前方案剩餘卡池無法達標（可切換「綜合最優」再試）`;
+        this.setLiveStatus({ active: false, stage: 'warning', message: msg, percent: 100 });
+        this.showToast(msg, 'warning');
+        return false;
+      }
+
+      this.lastTradResult = res;
+      const planEntry = this.tradPlans.find((p) => p.id === this.selectedPlanId);
+      if (planEntry) {
+        planEntry.result = res;
+        planEntry.totalStreamlinedScore = res.totalStreamlinedScore ?? 0;
+      }
+      this.slotSwapHistory.clear();
+      this.openSwapPickerSlot = null;
+
+      const saveRes = await this.deps.bridge.saveTraditionalSquad(challenge, res.squad);
+      const msg = saveRes.success
+        ? `🚫 已排除 ${oldPlayer.name} 並重算達標（OVR ${res.evaluation.squadRating} / 化學 ${res.evaluation.totalChem}）`
+        : saveRes.message;
+      this.setLiveStatus({
+        active: false,
+        stage: saveRes.success ? 'done' : 'warning',
+        message: msg,
+        percent: 100,
+      });
+      this.showToast(msg, saveRes.success ? 'success' : 'warning');
+      this.deps.onStateChange?.();
+      if (this.isOpen) await this.renderDrawer();
+      return saveRes.success;
+    } finally {
+      this.busy = false;
+      this.syncLiveStatusDom();
+    }
+  }
+
+  public async handleSwapStreamlinedItem(
+    itemIndex: number,
+    specificPlayerId?: number
+  ): Promise<boolean> {
+    if (this.busy) {
+      this.showToast('正在處理中，請稍候...', 'info');
+      return false;
+    }
+    const challenge = await this.deps.bridge.getCurrentChallenge();
+    if (!challenge || challenge.kind !== 'streamlined' || !this.lastStreamResult) return false;
+    const oldItem = this.lastStreamResult.selectedItems[itemIndex];
+    if (!oldItem) return false;
+
+    if (this.lastSolvePool.length === 0) {
+      const [inv, activeIds] = await Promise.all([
+        this.deps.bridge.getAllInventory(this.handleInventoryProgress),
+        this.deps.bridge.getActiveSquadPlayerIds(),
+      ]);
+      this.lastSolvePool = inv.slice();
+      this.lastSolveActiveIds = new Set(activeIds);
+    }
+
+    const history = this.slotSwapHistory.get(itemIndex) ?? new Set<number>();
+    const candidates = findStreamlinedItemReplacements(
+      challenge,
+      this.lastStreamResult.selectedItems,
+      itemIndex,
+      this.lastSolvePool,
+      this.deps.lockManager,
+      this.deps.settings,
+      this.lastSolveActiveIds,
+      {
+        planId: this.selectedPlanId,
+        excludedIds: specificPlayerId !== undefined ? new Set<number>() : history,
+        limit: specificPlayerId !== undefined ? 200 : 20,
+      }
+    );
+
+    const chosen =
+      specificPlayerId !== undefined
+        ? candidates.find((c) => c.player.id === specificPlayerId)
+        : candidates[0];
+
+    if (!chosen) {
+      this.showToast('目前方案池內搵唔到其他達標替代球員', 'warning');
+      return false;
+    }
+
+    if (specificPlayerId === undefined) {
+      history.add(oldItem.id);
+      if (history.has(chosen.player.id)) {
+        history.clear();
+        history.add(oldItem.id);
+      }
+      this.slotSwapHistory.set(itemIndex, history);
+    }
+
+    const newItems = this.lastStreamResult.selectedItems.slice();
+    newItems[itemIndex] = chosen.player;
+    const updatedResult = buildStreamlinedResultFromItems(
+      challenge,
+      newItems,
+      this.deps.settings,
+      this.selectedPlanId,
+      this.lastStreamResult.elapsedMs
+    );
+
+    this.lastStreamResult = updatedResult;
+    const planEntry = this.streamPlans.find((p) => p.id === this.selectedPlanId);
+    if (planEntry) {
+      planEntry.result = updatedResult;
+    }
+    this.openSwapPickerSlot = null;
+
+    this.showToast(
+      `🔄 已換人：${oldItem.name} (${oldItem.rating}) → ${chosen.player.name} (${chosen.player.rating}) · +${updatedResult.addedScore} 分`,
+      'success'
+    );
+    this.deps.onStateChange?.();
+    if (this.isOpen) await this.renderDrawer();
+    return true;
+  }
+
+  public async handleClearCurrent(): Promise<void> {
+    const challenge = await this.deps.bridge.getCurrentChallenge();
+    if (!challenge) return;
+    if (challenge.kind === 'traditional') {
+      const empty = new Array<NormalizedPlayerItem | null>(11).fill(null);
+      await this.deps.bridge.saveTraditionalSquad(challenge, empty);
+      this.lastTradResult = null;
+      this.tradPlans = [];
+    } else {
+      this.lastStreamResult = null;
+      this.streamPlans = [];
+    }
+    this.slotSwapHistory.clear();
+    this.excludedSwapIds.clear();
+    this.openSwapPickerSlot = null;
+    this.showToast('已清空目前 SBC 預選陣容', 'info');
+    this.deps.onStateChange?.();
+    if (this.isOpen) await this.renderDrawer();
+  }
+
+  public async handleSubmitStreamlined(): Promise<void> {
+    const challenge = await this.deps.bridge.getCurrentChallenge();
+    if (!challenge || challenge.kind !== 'streamlined' || !this.lastStreamResult) return;
+    if (this.lastStreamResult.selectedItems.length === 0) return;
+
+    const selectedItems = this.lastStreamResult.selectedItems.slice();
+    const prevScore = challenge.currentScore;
+
+    this.setLiveStatus({
+      active: true,
+      stage: 'save',
+      message: `正在套用 ${selectedItems.length} 位球員到 Streamlined SBC...`,
+      percent: 85,
+      resetTimer: true,
+    });
+    const submitRes = await this.deps.bridge.submitStreamlinedItems(
+      challenge,
+      selectedItems
+    );
+    this.setLiveStatus({
+      active: false,
+      stage: submitRes.success ? 'done' : 'warning',
+      message: submitRes.message,
+      percent: 100,
+    });
+    this.showToast(submitRes.message, submitRes.success ? 'success' : 'warning');
+    if (submitRes.success) {
+      this.lastStreamResult = null;
+      this.streamPlans = [];
+      // If submission actually consumed cards (Mock or direct submit API), auto-refresh pool
+      if (this.deps.bridge.isMock || submitRes.newScore > prevScore) {
+        this.handlePoolMutated({
+          reason: 'sbc_submit',
+          removedIds: selectedItems.map((p) => p.id),
+          label: `Streamlined SBC 已提交（消耗 ${selectedItems.length} 張卡），正在自動刷新卡池...`,
+        });
+      }
+    }
+    this.deps.onStateChange?.();
+    if (this.isOpen) await this.renderDrawer();
+  }
+
+  public async handleApplyTemplate(template: SBCTemplate): Promise<void> {
+    if (this.busy) {
+      this.showToast('正在讀取或求解中，請稍候...', 'info');
+      return;
+    }
+
+    const challenge = await this.deps.bridge.getCurrentChallenge();
+    if (!challenge) {
+      this.showToast('請先進入任何 SBC 挑戰頁面', 'warning');
+      return;
+    }
+
+    this.cancelPendingAutoRefresh();
+    this.busy = true;
+    this.setLiveStatus({
+      active: true,
+      stage: 'pool',
+      message: `正在讀取卡池以套用模板「${template.name}」...`,
+      percent: 10,
+      resetTimer: true,
+    });
+
+    try {
+      const activeIds = await this.deps.bridge.getActiveSquadPlayerIds();
+      const inventory = await this.deps.bridge.getAllInventory(this.handleInventoryProgress);
+      this.lastPoolCount = inventory.length;
+      this.lastPoolRefreshAt = Date.now();
+      this.poolStale = false;
+      this.lastSolvePool = inventory.slice();
+      this.lastSolveActiveIds = new Set(activeIds);
+      this.selectedPlanId = 'balanced';
+      this.slotSwapHistory.clear();
+      this.excludedSwapIds.clear();
+      this.openSwapPickerSlot = null;
+
+      this.setLiveStatus({
+        active: true,
+        stage: 'solve',
+        message: `正在套用模板「${template.name}」篩選 ${inventory.length} 張卡...`,
+        percent: 65,
+      });
+      await new Promise<void>((r) => setTimeout(r, 0));
+
+      const res = applyTemplate(
+        template,
+        challenge,
+        inventory,
+        this.deps.lockManager,
+        this.deps.settings,
+        activeIds
+      );
+      if (challenge.kind === 'traditional') {
+        this.lastTradResult = res as TraditionalSolveResult;
+        this.lastStreamResult = null;
+        this.setLiveStatus({
+          active: true,
+          stage: 'save',
+          message: '正在儲存模板陣容到 EA...',
+          percent: 90,
+        });
+        await this.deps.bridge.saveTraditionalSquad(challenge, this.lastTradResult.squad);
+        const msg = `📋 已套用模板「${template.name}」`;
+        this.setLiveStatus({ active: false, stage: 'done', message: msg, percent: 100 });
+        this.showToast(msg, 'success');
+      } else {
+        this.lastStreamResult = res as StreamlinedSolveResult;
+        this.lastTradResult = null;
+        const msg = `📋 已套用模板「${template.name}」：+${this.lastStreamResult.addedScore} 分`;
+        this.setLiveStatus({ active: false, stage: 'done', message: msg, percent: 100 });
+        this.showToast(msg, 'success');
+      }
+      this.activeTab = 'sbc';
+      this.deps.onStateChange?.();
+      if (this.isOpen) await this.renderDrawer();
+    } catch (err) {
+      const msg = `套用模板錯誤：${String(err)}`;
+      this.setLiveStatus({ active: false, stage: 'error', message: msg, percent: 100 });
+      this.showToast(msg, 'error');
+    } finally {
+      this.busy = false;
+      this.syncLiveStatusDom();
+    }
+  }
+
+  public async handleOrganizeUnassigned(
+    mode: 'duplicates_to_storage' | 'smart_organize'
+  ): Promise<void> {
+    if (this.busy) {
+      this.showToast('正在處理中，請稍候...', 'info');
+      return;
+    }
+
+    this.cancelPendingAutoRefresh();
+    this.busy = true;
+    this.setLiveStatus({
+      active: true,
+      stage: 'pool',
+      message: '正在讀取未分配區與 SBC 倉庫容量...',
+      percent: 15,
+      resetTimer: true,
+    });
+
+    try {
+      const [unassigned, cap] = await Promise.all([
+        this.deps.bridge.getUnassignedPlayers(this.handleInventoryProgress),
+        this.deps.bridge.getStorageCapacity(),
+      ]);
+      if (unassigned.length === 0) {
+        const msg = '目前未分配區冇球員卡';
+        this.setLiveStatus({ active: false, stage: 'done', message: msg, percent: 100 });
+        this.showToast(msg, 'info');
+        return;
+      }
+      const plan = planUnassignedActions(
+        unassigned,
+        cap.used,
+        cap.max,
+        this.deps.lockManager,
+        mode
+      );
+      const totalMoves = plan.toStorageCount + plan.toClubCount + plan.toTransferCount;
+      if (totalMoves === 0) {
+        const msg = '冇需要移動嘅卡牌（可能全部已鎖定或倉庫已滿）';
+        this.setLiveStatus({ active: false, stage: 'warning', message: msg, percent: 100 });
+        this.showToast(msg, 'warning');
+        return;
+      }
+
+      this.statusText = `正在整理 ${totalMoves} 張未分配卡...`;
+      this.setLiveStatus({
+        active: true,
+        stage: 'pack',
+        message: this.statusText,
+        percent: 0,
+      });
+      if (this.isOpen) await this.renderDrawer();
+
+      let liveSyncedBatches = 0;
+      const summary = await executeUnassignedPlan(
+        plan,
+        this.deps.bridge,
+        this.deps.actionQueue,
+        (p) => {
+          this.statusText = `處理中 ${p.done}/${p.total}：${p.currentLabel}`;
+          const pct = p.total > 0 ? Math.round((p.done / p.total) * 100) : 100;
+          this.setLiveStatus({
+            active: true,
+            stage: 'pack',
+            message: this.statusText,
+            percent: pct,
+          });
+          const statusEl = this.drawer?.querySelector('.fc27e-queue-status');
+          if (statusEl) statusEl.textContent = this.statusText;
+        },
+        async (batch) => {
+          this.deps.bridge.invalidateCache?.();
+          this.poolStale = true;
+          liveSyncedBatches += 1;
+          await this.deps.bridge.syncMainView?.({
+            movedDestinations: [batch.destination],
+            movedIds: batch.movedIds,
+          });
+        }
+      );
+
+      const movedTotal =
+        summary.movedToStorage + summary.movedToClub + summary.movedToTransfer;
+      if (movedTotal > 0) {
+        this.deps.bridge.invalidateCache?.();
+        this.poolStale = true;
+
+        if (liveSyncedBatches === 0) {
+          const movedDestinations: Array<'club' | 'storage' | 'transfer'> = [];
+          if (summary.movedToStorage > 0) movedDestinations.push('storage');
+          if (summary.movedToClub > 0) movedDestinations.push('club');
+          if (summary.movedToTransfer > 0) movedDestinations.push('transfer');
+
+          this.setLiveStatus({
+            active: true,
+            stage: 'pack',
+            message: '移動完成，正在同步更新 EA 主介面...',
+            percent: 95,
+          });
+          await this.deps.bridge.syncMainView?.({
+            movedDestinations,
+            movedIds: summary.movedIds,
+          });
+        }
+
+        if (this.deps.settings.autoRefreshPool) {
+          this.setLiveStatus({
+            active: true,
+            stage: 'pool',
+            message: '整理完成，正在自動刷新球會與倉庫卡池...',
+            percent: null,
+          });
+          const refreshed = await this.deps.bridge.getAllInventory(
+            this.handleInventoryProgress,
+            true
+          );
+          this.lastPoolCount = refreshed.length;
+          this.lastPoolRefreshAt = Date.now();
+          this.poolStale = false;
+        }
+      }
+
+      this.statusText = summary.aborted
+        ? '已取消執行'
+        : `完成：倉庫 ${summary.movedToStorage}、球會 ${summary.movedToClub}、轉會 ${summary.movedToTransfer}${
+            movedTotal > 0 && this.deps.settings.autoRefreshPool ? '（卡池已同步）' : ''
+          }`;
+      this.setLiveStatus({
+        active: false,
+        stage: summary.aborted ? 'warning' : 'done',
+        message: this.statusText,
+        percent: 100,
+      });
+      this.showToast(this.statusText, summary.aborted ? 'warning' : 'success');
+      this.deps.onStateChange?.();
+      if (this.isOpen) await this.renderDrawer();
+    } finally {
+      this.busy = false;
+      this.syncLiveStatusDom();
+    }
+  }
+
+  private async renderDrawer(): Promise<void> {
+    if (!this.drawer) return;
+    const isMock = this.deps.bridge.isMock;
+
+    const tabs: { id: DrawerTab; label: string }[] = [
+      { id: 'sbc', label: '一鍵 SBC' },
+      { id: 'templates', label: '條件模板' },
+      { id: 'locks', label: '鎖定防呆' },
+      { id: 'fodder', label: 'Fodder 分析' },
+      { id: 'pack', label: '開包 & 設定' },
+    ];
+
+    this.drawer.innerHTML = `
+      <div class="fc27e-drawer-header">
+        <div class="fc27e-brand">
+          <span>⚡ FC27 Enhancer</span>
+          <span class="fc27e-version-tag" data-el="plugin-version">v${PLUGIN_VERSION}</span>
+          <span class="fc27e-mode-badge ${isMock ? 'is-mock' : ''}">${isMock ? 'SANDBOX' : 'LIVE EA'}</span>
+        </div>
+        <div class="fc27e-row">
+          <button type="button" class="fc27e-btn fc27e-btn-sm" data-action="reload" title="熱重載插件">↻ 重載</button>
+          <button type="button" class="fc27e-btn fc27e-btn-sm" data-action="close" aria-label="關閉">✕</button>
+        </div>
+      </div>
+      <div class="fc27e-tabs">
+        ${tabs
+          .map(
+            (t) =>
+              `<button type="button" class="fc27e-tab-btn ${
+                this.activeTab === t.id ? 'is-active' : ''
+              }" data-tab="${t.id}">${t.label}</button>`
+          )
+          .join('')}
+      </div>
+      <div id="fc27e-live-status" aria-live="polite"></div>
+      <div class="fc27e-drawer-body"></div>
+    `;
+    this.syncLiveStatusDom();
+
+    this.drawer.querySelector('[data-action="close"]')?.addEventListener('click', () => {
+      this.closeDrawer();
+    });
+    this.drawer.querySelector('[data-action="reload"]')?.addEventListener('click', () => {
+      this.deps.onHotReload?.();
+    });
+    this.drawer.querySelectorAll('[data-tab]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.activeTab = (btn as HTMLElement).dataset.tab as DrawerTab;
+        void this.renderDrawer();
+      });
+    });
+
+    const body = this.drawer.querySelector('.fc27e-drawer-body') as HTMLDivElement;
+    switch (this.activeTab) {
+      case 'sbc':
+        await this.renderSbcTab(body);
+        break;
+      case 'templates':
+        this.renderTemplatesTab(body);
+        break;
+      case 'locks':
+        await this.renderLocksTab(body);
+        break;
+      case 'fodder':
+        await this.renderFodderTab(body);
+        break;
+      case 'pack':
+        await this.renderPackAndSettingsTab(body);
+        break;
+    }
+  }
+
+  private async renderSbcTab(body: HTMLDivElement): Promise<void> {
+    const challenges = (await this.deps.bridge.listChallenges?.()) ?? [];
+    const current = await this.deps.bridge.getCurrentChallenge();
+
+    const selectorHtml =
+      challenges.length > 0
+        ? `
+      <div class="fc27e-card">
+        <div class="fc27e-card-title"><span>切換 SBC 挑戰（模擬/快捷）</span></div>
+        <select class="fc27e-select" data-el="challenge-select">
+          ${challenges
+            .map(
+              (c) =>
+                `<option value="${c.id}" ${current?.id === c.id ? 'selected' : ''}>[${
+                  c.kind === 'streamlined' ? '分數制' : '傳統 11 人'
+                }] ${c.name}</option>`
+            )
+            .join('')}
+        </select>
+      </div>`
+        : '';
+
+    if (!current) {
+      body.innerHTML = `${selectorHtml}
+        <div class="fc27e-card">
+          <div class="fc27e-card-title">尚未偵測到 SBC 挑戰</div>
+          <p style="margin:0;color:#94a3b8;">請先喺 FC 27 Web App 打開任何傳統或 Streamlined SBC 畫面，再按「智能一鍵填陣」。</p>
+        </div>`;
+      return;
+    }
+
+    if (this.solvedChallengeId && current.id !== this.solvedChallengeId) {
+      this.solvedChallengeId = null;
+      this.lastTradResult = null;
+      this.lastStreamResult = null;
+      this.tradPlans = [];
+      this.streamPlans = [];
+      this.slotSwapHistory.clear();
+      this.excludedSwapIds.clear();
+      this.openSwapPickerSlot = null;
+    }
+
+    const esc = (s: string) =>
+      String(s)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+
+    const renderBadges = (p: NormalizedPlayerItem) => {
+      const rb = getNonCommonRarityBadge(p);
+      const rarityHtml = rb
+        ? `<span class="fc27e-rarity-badge is-inline is-${rb.variant}" title="${esc(rb.title)}">${esc(rb.label)}</span>`
+        : '';
+      const utBadge = p.isTradeable
+        ? '<span class="fc27e-ut-badge is-trd" title="可交易">TRD</span>'
+        : '<span class="fc27e-ut-badge is-ut" title="不可交易">⊘UT</span>';
+      const origin =
+        p.sourceTag !== 'UT' && p.sourceTag !== 'TRD'
+          ? `<span class="fc27e-source-tag fc27e-tag-${p.sourceTag.toLowerCase()}">${p.sourceTag}</span>`
+          : '';
+      return `<span class="fc27e-row" style="gap:3px;">${rarityHtml}${utBadge}${origin}</span>`;
+    };
+
+    const renderVerdictCardHtml = (assessment: SBCValueAssessment): string => {
+      const marketStr =
+        assessment.estimatedMarketCost !== null
+          ? formatCompactPrice(assessment.estimatedMarketCost)
+          : '—';
+
+      let cashValHtml: string;
+      let cashLblHtml: string;
+      if (assessment.personalCashCost === 0) {
+        cashValHtml = `<div class="fc27e-stat-val is-free" data-el="verdict-cash">0 金幣</div>`;
+        cashLblHtml = `<div class="fc27e-stat-lbl">你實付 (${assessment.untradeableCoveragePct ?? 100}% UT)</div>`;
+      } else if (assessment.personalCashCost !== null && assessment.personalCashCost > 0) {
+        cashValHtml = `<div class="fc27e-stat-val" data-el="verdict-cash">${formatCompactPrice(
+          assessment.personalCashCost
+        )}</div>`;
+        cashLblHtml = `<div class="fc27e-stat-lbl">你實付 (${assessment.untradeableCoveragePct ?? 0}% UT)</div>`;
+      } else {
+        cashValHtml = `<div class="fc27e-stat-val" data-el="verdict-cash" style="font-size:12px;color:#94a3b8;">待求解</div>`;
+        cashLblHtml = `<div class="fc27e-stat-lbl">按求解計實付</div>`;
+      }
+
+      const rewardValText =
+        assessment.estimatedRewardValue !== null
+          ? formatCompactPrice(assessment.estimatedRewardValue)
+          : assessment.rewardMetaTier
+          ? `Meta ${assessment.rewardMetaTier}`
+          : '查社群';
+      const rewardLblText =
+        assessment.estimatedRewardValue !== null && assessment.roiRatio !== null
+          ? `獎勵估值 (${assessment.roiRatio.toFixed(2)}×)`
+          : assessment.rewardMetaTier
+          ? '球員強度'
+          : '獎勵估值';
+
+      const flagsHtml =
+        assessment.flags.length > 0
+          ? `<div class="fc27e-verdict-flags">${assessment.flags
+              .map((f) => `<span class="fc27e-chip">${esc(f)}</span>`)
+              .join('')}</div>`
+          : '';
+
+      const reasonsHtml =
+        assessment.reasons.length > 0
+          ? `<ul class="fc27e-verdict-reasons">${assessment.reasons
+              .map((r) => `<li>${esc(r)}</li>`)
+              .join('')}</ul>`
+          : '';
+
+      return `
+        <div class="fc27e-card fc27e-verdict-card is-${assessment.verdict}" data-el="sbc-verdict-card" data-verdict="${assessment.verdict}">
+          <div class="fc27e-verdict-head">
+            <div class="fc27e-verdict-head-main">
+              <span class="fc27e-verdict-pill is-${assessment.verdict}" data-el="verdict-pill">${esc(assessment.badgeText)}</span>
+              <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(assessment.verdictLabel)}">${esc(assessment.verdictLabel)}</span>
+            </div>
+            <span class="fc27e-verdict-score" data-el="verdict-score">${assessment.score}/100</span>
+          </div>
+          <div class="fc27e-verdict-metrics">
+            <div class="fc27e-stat"><div class="fc27e-stat-val">${marketStr}</div><div class="fc27e-stat-lbl">預估市價</div></div>
+            <div class="fc27e-stat">${cashValHtml}${cashLblHtml}</div>
+            <div class="fc27e-stat"><div class="fc27e-stat-val">${esc(rewardValText)}</div><div class="fc27e-stat-lbl">${esc(rewardLblText)}</div></div>
+          </div>
+          <div class="fc27e-verdict-reward">🎁 <strong>獎勵：</strong>${esc(assessment.rewardSummary)}</div>
+          ${flagsHtml}
+          ${reasonsHtml}
+          <div class="fc27e-ext-links">
+            <a class="fc27e-ext-link" href="${esc(assessment.futGgUrl)}" target="_blank" rel="noopener noreferrer" data-ext-link="futgg">🌐 FUT.GG 查評價</a>
+            <a class="fc27e-ext-link" href="${esc(assessment.futbinUrl)}" target="_blank" rel="noopener noreferrer" data-ext-link="futbin">📊 FUTBIN 查讚好率</a>
+          </div>
+        </div>`;
+    };
+
+    if (current.kind === 'traditional') {
+      const trad = current as TraditionalSBCChallenge;
+      const ev = this.lastTradResult?.evaluation;
+      const activePlan = this.tradPlans.find((p) => p.id === this.selectedPlanId);
+      const tradVerdictHtml = renderVerdictCardHtml(
+        evaluateSBCChallengeValue(trad, { traditional: this.lastTradResult })
+      );
+      const sbsCost =
+        this.lastTradResult?.totalStreamlinedScore ??
+        activePlan?.totalStreamlinedScore ??
+        this.lastTradResult?.squad.reduce((s, p) => s + (p ? calcStreamlinedItemScore(p) : 0), 0) ??
+        0;
+
+      const plansHtml =
+        this.tradPlans.length > 0
+          ? `
+        <div class="fc27e-card">
+          <div class="fc27e-card-title">
+            <span>多方案對比（點擊即時切換填入）</span>
+            <span class="fc27e-chip is-pass">${this.tradPlans.filter((p) => p.result.success).length}/${this.tradPlans.length} 達標</span>
+          </div>
+          <div class="fc27e-plan-grid">
+            ${this.tradPlans
+              .map((plan) => {
+                const ok = plan.result.success;
+                const sel = plan.id === this.selectedPlanId;
+                return `<button type="button" class="fc27e-plan-card ${sel ? 'is-selected' : ''} ${
+                  ok ? '' : 'is-failed'
+                }" data-plan-id="${plan.id}" title="${esc(plan.description)}">
+                  <div class="fc27e-plan-head">
+                    <span>${plan.badge} ${plan.name}</span>
+                    <span class="fc27e-chip ${ok ? 'is-pass' : 'is-fail'}">${ok ? '達標' : '不足'}</span>
+                  </div>
+                  <div class="fc27e-plan-metrics">
+                    <span>OVR <strong>${plan.result.evaluation.squadRating}</strong></span>
+                    <span>💰 <strong>${formatCompactPrice(plan.result.totalCoinValue)}</strong></span>
+                    <span>💎 <strong>${plan.totalStreamlinedScore}</strong>分</span>
+                  </div>
+                </button>`;
+              })
+              .join('')}
+          </div>
+        </div>`
+          : '';
+
+      const poolBadgeHtml =
+        this.lastPoolCount !== null
+          ? `<span class="fc27e-chip ${this.poolStale ? 'is-fail' : 'is-pass'}">${
+              this.poolStale ? '卡池待更新' : `卡池 ${this.lastPoolCount} 張 · 已同步`
+            }</span>`
+          : '';
+
+      const tradRowsHtml = this.lastTradResult
+        ? this.lastTradResult.squad
+            .map((p, i) => {
+              if (!p) return '';
+              const pickerOpen = this.openSwapPickerSlot === i;
+              let pickerHtml = '';
+              if (pickerOpen) {
+                const cands = findTraditionalSlotReplacements(
+                  trad,
+                  this.lastTradResult!.squad,
+                  i,
+                  this.lastSolvePool,
+                  this.deps.lockManager,
+                  this.deps.settings,
+                  this.lastSolveActiveIds,
+                  { planId: this.selectedPlanId, limit: 8 }
+                );
+                pickerHtml = `
+                  <div class="fc27e-swap-picker" data-picker-slot="${i}">
+                    <div class="fc27e-swap-picker-head">
+                      <span>替換 <strong>${trad.formation[i]} ${esc(p.name)}</strong>（合規候選 ${cands.length} 位）</span>
+                      <button type="button" class="fc27e-swap-btn" data-close-picker="1">✕</button>
+                    </div>
+                    ${
+                      cands.length === 0
+                        ? '<div style="font-size:11px;color:#f59e0b;padding:4px 2px;">此位屬評分／化學關鍵位，無法單換而不影響其他位置；可按下方排除此卡並微調重算：</div>'
+                        : cands
+                            .map(
+                              (c) => `
+                          <button type="button" class="fc27e-swap-option" data-pick-trad-slot="${i}" data-pick-trad-id="${c.player.id}">
+                            <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+                              <strong>${c.player.rating}</strong> ${esc(c.player.name)}
+                              <span style="color:#94a3b8;font-size:10px;">${c.player.preferredPosition}${
+                                c.inPosition ? '·對位' : ''
+                              }</span>
+                            </span>
+                            <span class="fc27e-row" style="gap:3px;flex-shrink:0;">
+                              ${renderBadges(c.player)}
+                              <span style="color:#94a3b8;font-size:10px;">OVR ${c.squadRating} · 💰${formatCompactPrice(
+                                c.coinValue
+                              )}</span>
+                            </span>
+                          </button>`
+                            )
+                            .join('')
+                    }
+                    <button type="button" class="fc27e-btn fc27e-btn-sm" style="margin-top:2px;width:100%;" data-exclude-slot="${i}">
+                      🚫 排除 ${esc(p.name)} 並微調重算（可連動調整其他位置）
+                    </button>
+                  </div>`;
+              }
+              return `<div class="fc27e-player-row" data-squad-slot="${i}">
+                <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+                  <strong>${trad.formation[i]}</strong> ${esc(p.name)} (${p.rating})
+                </span>
+                <span class="fc27e-row" style="gap:3px;flex-shrink:0;">
+                  ${renderBadges(p)}
+                  <button type="button" class="fc27e-swap-btn" data-swap-slot="${i}" title="單點即時換走呢位球員（保持目前方案規則及達標）">🔄 換</button>
+                  <button type="button" class="fc27e-swap-btn ${pickerOpen ? 'is-active' : ''}" data-pick-slot="${i}" title="展開候選替代球員清單">▾</button>
+                </span>
+              </div>${pickerHtml}`;
+            })
+            .join('')
+        : '';
+
+      body.innerHTML = `
+        ${selectorHtml}
+        <div class="fc27e-card">
+          <div class="fc27e-card-title">
+            <span>${esc(trad.name)}</span>
+            <span class="fc27e-row" style="gap:4px;">${poolBadgeHtml}<span class="fc27e-chip">${trad.formationName}</span></span>
+          </div>
+          <div class="fc27e-row" style="margin-bottom:8px;">
+            <button type="button" class="fc27e-btn fc27e-btn-primary" data-el="btn-solve">⚡ 多方案一鍵求解</button>
+            <button type="button" class="fc27e-btn" data-el="btn-clear">🧹 清空</button>
+            <button type="button" class="fc27e-btn fc27e-btn-sm" data-el="btn-refresh-pool" title="立即重新讀取球會、倉庫與未分配卡池">↻ 刷新卡池</button>
+          </div>
+          <div style="display:flex;flex-wrap:wrap;gap:5px;">
+            ${
+              ev
+                ? ev.details
+                    .map(
+                      (d) =>
+                        `<span class="fc27e-chip ${d.passed ? 'is-pass' : 'is-fail'}">${
+                          d.passed ? '✓' : '✗'
+                        } ${esc(d.message)}</span>`
+                    )
+                    .join('')
+                : trad.constraints
+                    .map((c) => {
+                      if (c.label) return `<span class="fc27e-chip">${esc(c.label)}</span>`;
+                      const val = c.count > 0 ? c.count : c.eligibilityValues[0] ?? '全員';
+                      return `<span class="fc27e-chip">${c.requirementKey} ${
+                        c.scope === 'GREATER' ? '≥' : c.scope === 'LOWER' ? '≤' : '='
+                      } ${val}</span>`;
+                    })
+                    .join('')
+            }
+          </div>
+        </div>
+        ${tradVerdictHtml}
+        ${plansHtml}
+        ${
+          this.lastTradResult
+            ? `
+        <div class="fc27e-card">
+          <div class="fc27e-card-title">
+            <span>${activePlan ? `${activePlan.badge} ${activePlan.name}` : '求解結果'} ${
+                this.lastTradResult.success ? '✅ 達標' : '⚠️ 部分符合'
+              }</span>
+            <span style="font-size:11px;color:#94a3b8;">${this.lastTradResult.elapsedMs}ms</span>
+          </div>
+          <div style="display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:5px;margin-bottom:8px;">
+            <div class="fc27e-stat" title="EA 官方 11 人公式（磚塊/空位計 0 分，再加高於均分嘅超額）"><div class="fc27e-stat-val">${this.lastTradResult.evaluation.squadRating}</div><div class="fc27e-stat-lbl">${
+              trad.brickIndices.length > 0 ? `評分(含${trad.brickIndices.length}磚)` : '評分'
+            }</div></div>
+            <div class="fc27e-stat"><div class="fc27e-stat-val">${this.lastTradResult.evaluation.totalChem}</div><div class="fc27e-stat-lbl">化學</div></div>
+            <div class="fc27e-stat"><div class="fc27e-stat-val">${formatCompactPrice(this.lastTradResult.totalCoinValue)}</div><div class="fc27e-stat-lbl">預估金幣</div></div>
+            <div class="fc27e-stat"><div class="fc27e-stat-val">${sbsCost}</div><div class="fc27e-stat-lbl">Streamline分</div></div>
+          </div>
+          <div style="font-size:11px;color:#94a3b8;margin-bottom:4px;">
+            來源：倉庫 ${this.lastTradResult.usedScopesSummary.storage} · 重複卡 ${this.lastTradResult.usedScopesSummary.duplicate} · 球會 ${this.lastTradResult.usedScopesSummary.club} · 未分配 ${this.lastTradResult.usedScopesSummary.unassigned}
+          </div>
+          <div style="font-size:10px;color:#64748b;margin-bottom:6px;">
+            💡 按「🔄 換」單點即時換走該球員（保持其餘位置不變），按「▾」自選替代卡
+          </div>
+          ${tradRowsHtml}
+        </div>`
+            : ''
+        }
+      `;
+    } else {
+      const st = current as StreamlinedSBCChallenge;
+      const pct = Math.min(100, Math.round((st.currentScore / Math.max(1, st.targetScore)) * 100));
+      const preview = this.lastStreamResult;
+      const activePlan = this.streamPlans.find((p) => p.id === this.selectedPlanId);
+      const streamVerdictHtml = renderVerdictCardHtml(
+        evaluateSBCChallengeValue(st, { streamlined: preview })
+      );
+      const poolBadgeHtml =
+        this.lastPoolCount !== null
+          ? `<span class="fc27e-chip ${this.poolStale ? 'is-fail' : 'is-pass'}">${
+              this.poolStale ? '卡池待更新' : `卡池 ${this.lastPoolCount} 張 · 已同步`
+            }</span>`
+          : '';
+
+      const streamPlansHtml =
+        this.streamPlans.length > 0
+          ? `
+        <div class="fc27e-card">
+          <div class="fc27e-card-title">
+            <span>Streamlined 多方案（點擊切換）</span>
+            <span class="fc27e-chip is-pass">${this.streamPlans.filter((p) => p.result.success).length}/${this.streamPlans.length} 達標</span>
+          </div>
+          <div class="fc27e-plan-grid">
+            ${this.streamPlans
+              .map((plan) => {
+                const ok = plan.result.success;
+                const partial = plan.result.partial;
+                const sel = plan.id === this.selectedPlanId;
+                return `<button type="button" class="fc27e-plan-card ${sel ? 'is-selected' : ''} ${
+                  ok || partial ? '' : 'is-failed'
+                }" data-plan-id="${plan.id}" title="${esc(plan.description)}">
+                  <div class="fc27e-plan-head">
+                    <span>${plan.badge} ${plan.name}</span>
+                    <span class="fc27e-chip ${ok ? 'is-pass' : 'is-fail'}">${
+                  ok ? '達標' : partial ? '部分' : '無卡'
+                }</span>
+                  </div>
+                  <div class="fc27e-plan-metrics">
+                    <span>+<strong>${plan.result.addedScore}</strong>分</span>
+                    <span>溢出 <strong>${plan.result.overshoot}</strong></span>
+                    <span>💰 <strong>${formatCompactPrice(plan.result.totalCoinValue)}</strong></span>
+                  </div>
+                </button>`;
+              })
+              .join('')}
+          </div>
+        </div>`
+          : '';
+
+      const streamRowsHtml = preview
+        ? preview.selectedItems
+            .map((p, idx) => {
+              const pickerOpen = this.openSwapPickerSlot === idx;
+              let pickerHtml = '';
+              if (pickerOpen) {
+                const cands = findStreamlinedItemReplacements(
+                  st,
+                  preview.selectedItems,
+                  idx,
+                  this.lastSolvePool,
+                  this.deps.lockManager,
+                  this.deps.settings,
+                  this.lastSolveActiveIds,
+                  { planId: this.selectedPlanId, limit: 8 }
+                );
+                pickerHtml = `
+                  <div class="fc27e-swap-picker" data-picker-stream="${idx}">
+                    <div class="fc27e-swap-picker-head">
+                      <span>替換 <strong>${esc(p.name)} (${p.rating})</strong>（合規候選 ${cands.length} 位）</span>
+                      <button type="button" class="fc27e-swap-btn" data-close-picker="1">✕</button>
+                    </div>
+                    ${
+                      cands.length === 0
+                        ? '<div style="font-size:11px;color:#f59e0b;padding:4px 2px;">此方案池內無其他達標替代球員</div>'
+                        : cands
+                            .map(
+                              (c) => `
+                          <button type="button" class="fc27e-swap-option" data-pick-stream-idx="${idx}" data-pick-stream-id="${c.player.id}">
+                            <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+                              <strong>${c.player.rating}</strong> ${esc(c.player.name)}
+                            </span>
+                            <span class="fc27e-row" style="gap:3px;flex-shrink:0;">
+                              ${renderBadges(c.player)}
+                              <strong style="color:#38bdf8;font-size:10px;">+${calcStreamlinedItemScore(c.player)}</strong>
+                              <span style="color:#94a3b8;font-size:10px;">💰${formatCompactPrice(c.coinValue)}</span>
+                            </span>
+                          </button>`
+                            )
+                            .join('')
+                    }
+                  </div>`;
+              }
+              return `<div class="fc27e-player-row" data-stream-slot="${idx}">
+                <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+                  ${esc(p.name)} (${p.rating})
+                </span>
+                <span class="fc27e-row" style="gap:3px;flex-shrink:0;">
+                  ${renderBadges(p)}
+                  <strong style="color:#38bdf8;font-size:11px;">+${calcStreamlinedItemScore(p)}</strong>
+                  <button type="button" class="fc27e-swap-btn" data-swap-stream="${idx}" title="單點即時更換此張卡">🔄 換</button>
+                  <button type="button" class="fc27e-swap-btn ${pickerOpen ? 'is-active' : ''}" data-pick-stream="${idx}" title="展開候選替代球員清單">▾</button>
+                </span>
+              </div>${pickerHtml}`;
+            })
+            .join('')
+        : '';
+
+      body.innerHTML = `
+        ${selectorHtml}
+        <div class="fc27e-card">
+          <div class="fc27e-card-title">
+            <span>${esc(st.name)}</span>
+            <span class="fc27e-row" style="gap:4px;">${poolBadgeHtml}<span class="fc27e-chip is-pass">FC 27 分數制</span></span>
+          </div>
+          <div style="display:flex;justify-content:space-between;font-size:11px;margin-bottom:4px;color:#cbd5e1;">
+            <span>目前進度：<strong>${st.currentScore}</strong> / ${st.targetScore}</span>
+            <span>${pct}%</span>
+          </div>
+          <div class="fc27e-bar-track" style="margin-bottom:10px;">
+            <div class="fc27e-bar-fill" style="width:${pct}%"></div>
+          </div>
+          <div class="fc27e-row">
+            <button type="button" class="fc27e-btn fc27e-btn-primary" data-el="btn-solve">⚡ 多方案一鍵計算</button>
+            <button type="button" class="fc27e-btn" data-el="btn-solve-dups">💧 只交重複卡</button>
+            <button type="button" class="fc27e-btn" data-el="btn-clear">🧹 重置</button>
+            <button type="button" class="fc27e-btn fc27e-btn-sm" data-el="btn-refresh-pool" title="立即重新讀取球會、倉庫與未分配卡池">↻ 刷新卡池</button>
+          </div>
+        </div>
+        ${streamVerdictHtml}
+        ${streamPlansHtml}
+        ${
+          preview
+            ? `
+        <div class="fc27e-card">
+          <div class="fc27e-card-title">
+            <span>${activePlan ? `${activePlan.badge} ${activePlan.name}：` : ''}預選 ${preview.selectedItems.length} 張 (+${preview.addedScore} 分)</span>
+            <span class="fc27e-chip ${preview.success ? 'is-pass' : 'is-fail'}">${
+              preview.success ? `達標 (超出 ${preview.overshoot})` : '部分進度'
+            }</span>
+          </div>
+          <div style="font-size:10px;color:#64748b;margin-bottom:6px;">
+            💡 按「🔄 換」單點更換單張卡，或按「▾」自選替代卡
+          </div>
+          <div style="margin-bottom:8px;">
+            ${streamRowsHtml}
+          </div>
+          <button type="button" class="fc27e-btn fc27e-btn-success" style="width:100%;" data-el="btn-submit-stream">
+            ✓ 提交呢 ${preview.selectedItems.length} 張球員進度
+          </button>
+        </div>`
+            : ''
+        }
+      `;
+    }
+
+    body.querySelector('[data-el="challenge-select"]')?.addEventListener('change', async (e) => {
+      const id = (e.target as HTMLSelectElement).value;
+      await this.deps.bridge.selectChallenge?.(id);
+      this.lastTradResult = null;
+      this.lastStreamResult = null;
+      this.tradPlans = [];
+      this.streamPlans = [];
+      this.slotSwapHistory.clear();
+      this.excludedSwapIds.clear();
+      this.openSwapPickerSlot = null;
+      this.deps.onStateChange?.();
+      void this.renderDrawer();
+    });
+    body.querySelectorAll('[data-plan-id]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const pid = (btn as HTMLElement).dataset.planId as SBCPlanId;
+        if (pid) void this.handleSelectPlan(pid);
+      });
+    });
+    body.querySelectorAll('[data-swap-slot]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const idx = Number((btn as HTMLElement).dataset.swapSlot);
+        if (Number.isInteger(idx)) void this.handleSwapTraditionalSlot(idx);
+      });
+    });
+    body.querySelectorAll('[data-exclude-slot]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const idx = Number((btn as HTMLElement).dataset.excludeSlot);
+        if (Number.isInteger(idx)) void this.handleExcludeAndResolveTraditional(idx);
+      });
+    });
+    body.querySelectorAll('[data-pick-slot]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const idx = Number((btn as HTMLElement).dataset.pickSlot);
+        if (!Number.isInteger(idx)) return;
+        if (this.openSwapPickerSlot === idx) {
+          this.openSwapPickerSlot = null;
+          void this.renderDrawer();
+          return;
+        }
+        if (this.lastSolvePool.length === 0) {
+          const [inv, activeIds] = await Promise.all([
+            this.deps.bridge.getAllInventory(this.handleInventoryProgress),
+            this.deps.bridge.getActiveSquadPlayerIds(),
+          ]);
+          this.lastSolvePool = inv.slice();
+          this.lastSolveActiveIds = new Set(activeIds);
+        }
+        this.openSwapPickerSlot = idx;
+        void this.renderDrawer();
+      });
+    });
+    body.querySelectorAll('[data-pick-trad-id]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const el = btn as HTMLElement;
+        const slotIdx = Number(el.dataset.pickTradSlot);
+        const playerId = Number(el.dataset.pickTradId);
+        if (Number.isInteger(slotIdx) && Number.isFinite(playerId)) {
+          void this.handleSwapTraditionalSlot(slotIdx, playerId);
+        }
+      });
+    });
+    body.querySelectorAll('[data-swap-stream]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const idx = Number((btn as HTMLElement).dataset.swapStream);
+        if (Number.isInteger(idx)) void this.handleSwapStreamlinedItem(idx);
+      });
+    });
+    body.querySelectorAll('[data-pick-stream]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const idx = Number((btn as HTMLElement).dataset.pickStream);
+        if (!Number.isInteger(idx)) return;
+        if (this.openSwapPickerSlot === idx) {
+          this.openSwapPickerSlot = null;
+          void this.renderDrawer();
+          return;
+        }
+        if (this.lastSolvePool.length === 0) {
+          const [inv, activeIds] = await Promise.all([
+            this.deps.bridge.getAllInventory(this.handleInventoryProgress),
+            this.deps.bridge.getActiveSquadPlayerIds(),
+          ]);
+          this.lastSolvePool = inv.slice();
+          this.lastSolveActiveIds = new Set(activeIds);
+        }
+        this.openSwapPickerSlot = idx;
+        void this.renderDrawer();
+      });
+    });
+    body.querySelectorAll('[data-pick-stream-id]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const el = btn as HTMLElement;
+        const itemIdx = Number(el.dataset.pickStreamIdx);
+        const playerId = Number(el.dataset.pickStreamId);
+        if (Number.isInteger(itemIdx) && Number.isFinite(playerId)) {
+          void this.handleSwapStreamlinedItem(itemIdx, playerId);
+        }
+      });
+    });
+    body.querySelectorAll('[data-close-picker]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.openSwapPickerSlot = null;
+        void this.renderDrawer();
+      });
+    });
+    body.querySelector('[data-el="btn-solve"]')?.addEventListener('click', () => {
+      void this.handleSolveCurrent('complete');
+    });
+    body.querySelector('[data-el="btn-solve-dups"]')?.addEventListener('click', () => {
+      void this.handleSolveCurrent('duplicates_only');
+    });
+    body.querySelector('[data-el="btn-clear"]')?.addEventListener('click', () => {
+      void this.handleClearCurrent();
+    });
+    body.querySelector('[data-el="btn-refresh-pool"]')?.addEventListener('click', () => {
+      void this.handleManualRefreshPool();
+    });
+    body.querySelector('[data-el="btn-submit-stream"]')?.addEventListener('click', () => {
+      void this.handleSubmitStreamlined();
+    });
+  }
+
+  private renderTemplatesTab(body: HTMLDivElement): void {
+    const templates = this.deps.templateStore.getAll();
+    body.innerHTML = `
+      <div class="fc27e-card">
+        <div class="fc27e-card-title"><span>預設與自訂 SBC 模板</span></div>
+        ${templates
+          .map(
+            (t) => `
+          <div class="fc27e-player-row" style="align-items:flex-start;flex-direction:column;gap:5px;margin-bottom:6px;">
+            <div style="display:flex;width:100%;justify-content:space-between;align-items:center;gap:6px;">
+              <strong>${t.name}</strong>
+              <span class="fc27e-chip">${t.targetMode === 'streamlined' ? '分數制' : '11 人'}</span>
+            </div>
+            <div style="font-size:11px;color:#94a3b8;">${t.description}</div>
+            <div class="fc27e-row">
+              <button type="button" class="fc27e-btn fc27e-btn-primary fc27e-btn-sm" data-tpl-apply="${t.id}">套用模板</button>
+              ${
+                !t.isPreset
+                  ? `<button type="button" class="fc27e-btn fc27e-btn-danger fc27e-btn-sm" data-tpl-del="${t.id}">刪除</button>`
+                  : ''
+              }
+            </div>
+          </div>`
+          )
+          .join('')}
+      </div>
+      <div class="fc27e-card">
+        <div class="fc27e-card-title"><span>新增自訂模板</span></div>
+        <div style="display:flex;flex-direction:column;gap:6px;">
+          <input class="fc27e-input" data-el="tpl-name" placeholder="模板名稱，例如：82-84 倉儲清倉" />
+          <div class="fc27e-grid-2">
+            <input class="fc27e-input" data-el="tpl-min" type="number" min="45" max="99" placeholder="最低 OVR" value="81" />
+            <input class="fc27e-input" data-el="tpl-max" type="number" min="45" max="99" placeholder="最高 OVR" value="84" />
+          </div>
+          <label class="fc27e-toggle-row">
+            <span>只用不可交易卡</span>
+            <input type="checkbox" data-el="tpl-ut" checked />
+          </label>
+          <button type="button" class="fc27e-btn fc27e-btn-success" data-el="tpl-create">＋ 儲存模板</button>
+        </div>
+      </div>
+      <div class="fc27e-card">
+        <div class="fc27e-card-title"><span>匯入 / 匯出 JSON</span></div>
+        <textarea class="fc27e-textarea" rows="3" data-el="tpl-json" placeholder="貼上模板 JSON 陣列..."></textarea>
+        <div class="fc27e-row" style="margin-top:6px;">
+          <button type="button" class="fc27e-btn fc27e-btn-sm" data-el="tpl-export">匯出到文字框</button>
+          <button type="button" class="fc27e-btn fc27e-btn-sm" data-el="tpl-import">匯入 JSON</button>
+        </div>
+      </div>
+    `;
+
+    body.querySelectorAll('[data-tpl-apply]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const id = (btn as HTMLElement).dataset.tplApply;
+        const tpl = templates.find((t) => t.id === id);
+        if (tpl) void this.handleApplyTemplate(tpl);
+      });
+    });
+    body.querySelectorAll('[data-tpl-del]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const id = (btn as HTMLElement).dataset.tplDel;
+        if (id) {
+          this.deps.templateStore.deleteTemplate(id);
+          void this.renderDrawer();
+        }
+      });
+    });
+    body.querySelector('[data-el="tpl-create"]')?.addEventListener('click', () => {
+      const name = (body.querySelector('[data-el="tpl-name"]') as HTMLInputElement).value.trim();
+      const minR = Number((body.querySelector('[data-el="tpl-min"]') as HTMLInputElement).value) || undefined;
+      const maxR = Number((body.querySelector('[data-el="tpl-max"]') as HTMLInputElement).value) || undefined;
+      const ut = (body.querySelector('[data-el="tpl-ut"]') as HTMLInputElement).checked;
+      if (!name) {
+        this.showToast('請輸入模板名稱', 'warning');
+        return;
+      }
+      this.deps.templateStore.saveTemplate({
+        id: `custom-${Date.now()}`,
+        name,
+        description: `自訂 ${minR ?? 45}–${maxR ?? 99} OVR ${ut ? '不可交易' : '全部'} 模板`,
+        targetMode: 'traditional',
+        includeScopes: ['storage', 'unassigned', 'club'],
+        minRating: minR,
+        maxRating: maxR,
+        untradeableOnly: ut,
+        duplicatesFirst: true,
+        ignorePosition: true,
+        sortOrder: 'rating_asc',
+        maxCards: 11,
+      });
+      this.showToast(`已新增模板「${name}」`, 'success');
+      void this.renderDrawer();
+    });
+    body.querySelector('[data-el="tpl-export"]')?.addEventListener('click', () => {
+      (body.querySelector('[data-el="tpl-json"]') as HTMLTextAreaElement).value =
+        this.deps.templateStore.exportJson();
+      this.showToast('已匯出自訂模板 JSON', 'info');
+    });
+    body.querySelector('[data-el="tpl-import"]')?.addEventListener('click', () => {
+      const txt = (body.querySelector('[data-el="tpl-json"]') as HTMLTextAreaElement).value;
+      const res = this.deps.templateStore.importJson(txt);
+      if (res.error) this.showToast(res.error, 'error');
+      else {
+        this.showToast(`已成功匯入 ${res.imported} 個模板`, 'success');
+        void this.renderDrawer();
+      }
+    });
+  }
+
+  private async renderLocksTab(body: HTMLDivElement): Promise<void> {
+    if (!body.querySelector('[data-el="lock-search"]')) {
+      body.innerHTML = `<div class="fc27e-card"><div class="fc27e-live-status-main"><span class="fc27e-spinner"></span><span>正在讀取球會與倉庫卡池...</span></div></div>`;
+    }
+    const [inventory, activeIds] = await Promise.all([
+      this.deps.bridge.getAllInventory(this.handleInventoryProgress),
+      this.deps.bridge.getActiveSquadPlayerIds(),
+    ]);
+    const p = this.deps.settings.protection;
+    const query = this.lockSearch.trim().toLowerCase();
+    const filtered = inventory
+      .filter((it) => !query || it.name.toLowerCase().includes(query) || String(it.rating).includes(query))
+      .sort((a, b) => b.rating - a.rating)
+      .slice(0, 35);
+
+    body.innerHTML = `
+      <div class="fc27e-card">
+        <div class="fc27e-card-title"><span>防呆保護規則</span></div>
+        <label class="fc27e-toggle-row"><span>保護現役主力陣容</span><input type="checkbox" data-p="protectActiveSquad" ${p.protectActiveSquad ? 'checked' : ''} /></label>
+        <label class="fc27e-toggle-row"><span>保護 FC 27 Holographic 閃卡</span><input type="checkbox" data-p="protectHolographic" ${p.protectHolographic ? 'checked' : ''} /></label>
+        <label class="fc27e-toggle-row"><span>保護 Evolution 進化卡</span><input type="checkbox" data-p="protectEvo" ${p.protectEvo ? 'checked' : ''} /></label>
+        <label class="fc27e-toggle-row"><span>保護 SBC / OBJ / SP 獎勵卡</span><input type="checkbox" data-p="protectRewardCards" ${p.protectRewardCards ? 'checked' : ''} /></label>
+        <label class="fc27e-toggle-row"><span>允許使用不可交易重複特殊卡</span><input type="checkbox" data-p="allowDuplicateSpecial" ${p.allowDuplicateSpecial ? 'checked' : ''} /></label>
+        <label class="fc27e-toggle-row"><span>僅用不可交易卡（保護金幣卡）</span><input type="checkbox" data-p="untradeableOnly" ${p.untradeableOnly ? 'checked' : ''} /></label>
+        <div class="fc27e-toggle-row">
+          <span>高價保護上限（Coins）</span>
+          <input type="number" class="fc27e-input" style="width:120px;" data-p="maxCardPrice" value="${p.maxCardPrice}" min="0" step="1000" />
+        </div>
+      </div>
+      <div class="fc27e-card">
+        <div class="fc27e-card-title">
+          <span>手動鎖定名單 (${this.deps.lockManager.getStats().itemCount})</span>
+          <button type="button" class="fc27e-btn fc27e-btn-sm" data-el="clear-locks">清空鎖定</button>
+        </div>
+        <input class="fc27e-input" data-el="lock-search" placeholder="搜尋球員名稱或 OVR..." value="${this.lockSearch}" style="margin-bottom:8px;" />
+        ${filtered
+          .map((item) => {
+            const locked = this.deps.lockManager.isLocked(item);
+            const reason = getProtectionReason(item, p, this.deps.lockManager, activeIds);
+            const meta = computeMetaBadge(item);
+            const rb = getNonCommonRarityBadge(item);
+            const rarityHtml = rb
+              ? `<span class="fc27e-rarity-badge is-inline is-${rb.variant}" title="${rb.title.replace(/"/g, '&quot;')}">${rb.label}</span>`
+              : '';
+            const price = this.deps.priceService.getDisplayPrice(item);
+            return `<div class="fc27e-player-row">
+              <div style="min-width:0;">
+                <div style="font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
+                  [${meta.tier}] ${item.name} (${item.rating}) ${item.preferredPosition}
+                </div>
+                <div style="font-size:10px;color:${reason ? '#fca5a5' : '#34d399'};display:flex;align-items:center;gap:4px;flex-wrap:wrap;">
+                  ${rarityHtml}
+                  <span class="fc27e-ut-badge ${item.isTradeable ? 'is-trd' : 'is-ut'}">${item.isTradeable ? 'TRD' : '⊘UT'}</span>
+                  <span>${item.sourceTag} · ${formatCompactPrice(price.price)} · ${reason ?? '可用作 SBC'}</span>
+                </div>
+              </div>
+              <button type="button" class="fc27e-btn fc27e-btn-sm ${locked ? 'fc27e-btn-danger' : ''}" data-lock-id="${item.id}">
+                ${locked ? '🔒 已鎖' : '🔓 鎖定'}
+              </button>
+            </div>`;
+          })
+          .join('')}
+      </div>
+    `;
+
+    body.querySelectorAll('[data-p]').forEach((input) => {
+      input.addEventListener('change', () => {
+        const key = (input as HTMLElement).dataset.p as keyof PluginSettings['protection'];
+        if (key === 'maxCardPrice') {
+          this.deps.settings.protection.maxCardPrice = Math.max(0, Number((input as HTMLInputElement).value) || 0);
+          this.redecorateVisibleCards();
+        } else {
+          this.deps.settings.protection[key] = (input as HTMLInputElement).checked;
+        }
+        this.persistSettings();
+        void this.renderDrawer();
+      });
+    });
+    body.querySelector('[data-el="clear-locks"]')?.addEventListener('click', () => {
+      this.deps.lockManager.clearAll();
+      this.showToast('已清空手動鎖定名單', 'info');
+    });
+    const searchInput = body.querySelector('[data-el="lock-search"]') as HTMLInputElement | null;
+    searchInput?.addEventListener('input', () => {
+      this.lockSearch = searchInput.value;
+      void this.renderLocksTab(body);
+    });
+    body.querySelectorAll('[data-lock-id]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const id = Number((btn as HTMLElement).dataset.lockId);
+        const item = inventory.find((it) => it.id === id);
+        if (item) {
+          this.deps.lockManager.toggleLock(item);
+          this.deps.onStateChange?.();
+        }
+      });
+    });
+  }
+
+  private async renderFodderTab(body: HTMLDivElement): Promise<void> {
+    body.innerHTML = `<div class="fc27e-card"><div class="fc27e-live-status-main"><span class="fc27e-spinner"></span><span>正在讀取卡池並統計各 OVR 肥料庫存...</span></div></div>`;
+    const [inventory, activeIds] = await Promise.all([
+      this.deps.bridge.getAllInventory(this.handleInventoryProgress),
+      this.deps.bridge.getActiveSquadPlayerIds(),
+    ]);
+
+    const renderReport = () => {
+      const mode = this.fodderRarityFilter;
+      const report = analyzeFodderInventory(
+        inventory,
+        this.deps.lockManager,
+        this.deps.settings,
+        activeIds,
+        { rarityFilter: mode }
+      );
+      const excludedParts: string[] = [];
+      if (report.excludedNonMatchingRarity > 0) {
+        excludedParts.push(
+          mode === 'common_only'
+            ? `非Common ${report.excludedNonMatchingRarity}`
+            : `特殊卡 ${report.excludedNonMatchingRarity}`
+        );
+      }
+      if (report.excludedLoans > 0) {
+        excludedParts.push(`租借 ${report.excludedLoans}`);
+      }
+      const excludedChipText =
+        excludedParts.length > 0
+          ? `已剔除 ${excludedParts.join(' · ')}`
+          : mode === 'common_only'
+          ? '只計純 Common 普金銀銅'
+          : '已剔除特殊卡／租借';
+
+      const nonEmptyBuckets = report.buckets.filter((b) => b.total > 0);
+
+      body.innerHTML = `
+        <div class="fc27e-card">
+          <div class="fc27e-card-title">
+            <span>球會肥料總覽</span>
+            <span class="fc27e-chip">${excludedChipText}</span>
+          </div>
+          <div class="fc27e-seg-toggle" role="tablist" aria-label="Fodder 稀有度篩選">
+            <button type="button" class="fc27e-seg-btn ${
+              mode === 'standard_gsb' ? 'is-active' : ''
+            }" data-fodder-mode="standard_gsb" title="標準金銀銅（Common + Rare 閃卡），剔除 TOTW / Icon / Hero / 活動卡 / EVO / 閃光卡">
+              🥇 標準金銀銅 (含Rare)
+            </button>
+            <button type="button" class="fc27e-seg-btn ${
+              mode === 'common_only' ? 'is-active' : ''
+            }" data-fodder-mode="common_only" title="嚴格只計純 Common 普金／普銀／普銅（rarityId = 0），剔除 Rare 與所有特殊卡">
+              ⚪ 純 Common 普金銀銅
+            </button>
+          </div>
+          <div class="fc27e-grid-3">
+            <div class="fc27e-stat"><div class="fc27e-stat-val">${report.totalUnlocked}</div><div class="fc27e-stat-lbl">可用肥料</div></div>
+            <div class="fc27e-stat"><div class="fc27e-stat-val">${report.totalStorage}</div><div class="fc27e-stat-lbl">SBC 倉庫</div></div>
+            <div class="fc27e-stat"><div class="fc27e-stat-val">${report.totalDuplicates}</div><div class="fc27e-stat-lbl">重複卡</div></div>
+          </div>
+          <div style="font-size:11px;color:#94a3b8;margin-top:8px;">
+            符合總卡數：${report.totalCards}（保護鎖定 ${report.totalProtected}、未分配 ${report.totalUnassigned}${
+              excludedParts.length > 0 ? `；已剔除 ${excludedParts.join('、')}` : ''
+            }）· 估算總值：${formatCompactPrice(report.totalEstimatedValue)}
+          </div>
+        </div>
+        <div class="fc27e-card">
+          <div class="fc27e-card-title"><span>可組 SBC 陣容估算（解鎖肥料）</span></div>
+          <div style="display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:5px;">
+            ${report.squadReadiness
+              .map(
+                (r) => `<div class="fc27e-stat">
+                  <div class="fc27e-stat-val">${r.possibleSquads}</div>
+                  <div class="fc27e-stat-lbl">${r.targetRating} 隊</div>
+                </div>`
+              )
+              .join('')}
+          </div>
+        </div>
+        <div class="fc27e-card">
+          <div class="fc27e-card-title"><span>評分段明細</span></div>
+          <table class="fc27e-table">
+            <thead><tr><th>OVR</th><th>可用</th><th>鎖定</th><th>倉庫</th><th>重複</th><th>估值</th></tr></thead>
+            <tbody>
+              ${
+                nonEmptyBuckets.length > 0
+                  ? nonEmptyBuckets
+                      .map(
+                        (b) => `<tr>
+                          <td><strong>${b.bucket}</strong></td>
+                          <td style="color:#34d399;">${b.unlocked}</td>
+                          <td style="color:#fca5a5;">${b.lockedOrProtected}</td>
+                          <td>${b.storage}</td>
+                          <td>${b.duplicates}</td>
+                          <td>${formatCompactPrice(b.estimatedValue)}</td>
+                        </tr>`
+                      )
+                      .join('')
+                  : '<tr><td colspan="6" style="text-align:center;color:#94a3b8;padding:10px;">目前篩選範圍下無符合嘅肥料卡</td></tr>'
+              }
+            </tbody>
+          </table>
+        </div>
+      `;
+
+      body.querySelectorAll<HTMLButtonElement>('[data-fodder-mode]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const next = btn.dataset.fodderMode as FodderRarityFilter | undefined;
+          if (next && next !== this.fodderRarityFilter) {
+            this.fodderRarityFilter = next;
+            renderReport();
+          }
+        });
+      });
+    };
+
+    renderReport();
+  }
+
+  private async renderPackAndSettingsTab(body: HTMLDivElement): Promise<void> {
+    const [unassigned, cap] = await Promise.all([
+      this.deps.bridge.getUnassignedPlayers(),
+      this.deps.bridge.getStorageCapacity(),
+    ]);
+    const s = this.deps.settings;
+
+    body.innerHTML = `
+      <div class="fc27e-card">
+        <div class="fc27e-card-title">
+          <span>開包重複卡 & 未分配整理</span>
+          <span class="fc27e-chip">倉庫 ${cap.used}/${cap.max}</span>
+        </div>
+        <div style="font-size:12px;color:#cbd5e1;margin-bottom:8px;">
+          未分配球員：<strong>${unassigned.length}</strong> 張（重複卡 ${unassigned.filter((i) => i.isDuplicate).length} 張）
+        </div>
+        <div class="fc27e-row" style="margin-bottom:6px;">
+          <button type="button" class="fc27e-btn fc27e-btn-primary" data-el="btn-dup-storage">📦 重複卡送入 SBC 倉庫</button>
+          <button type="button" class="fc27e-btn" data-el="btn-smart-org">🧹 一鍵整理未分配</button>
+          ${this.deps.actionQueue.isRunning() ? `<button type="button" class="fc27e-btn fc27e-btn-danger fc27e-btn-sm" data-el="btn-abort">停止</button>` : ''}
+        </div>
+        <div class="fc27e-queue-status" style="font-size:11px;color:#38bdf8;">${this.statusText}</div>
+      </div>
+      <div class="fc27e-card">
+        <div class="fc27e-card-title"><span>顯示與安全設定（防 Softban）</span></div>
+        <label class="fc27e-toggle-row"><span>SBC 提交／開包後自動刷新卡池</span><input type="checkbox" data-s="autoRefreshPool" ${s.autoRefreshPool ? 'checked' : ''} /></label>
+        <label class="fc27e-toggle-row"><span>顯示卡面徽章 / 價格及 SBC 評級標籤</span><input type="checkbox" data-s="showCardBadges" ${s.showCardBadges ? 'checked' : ''} /></label>
+        <label class="fc27e-toggle-row"><span>優先消耗重複卡與 SBC 倉庫</span><input type="checkbox" data-s="preferStorageAndDuplicates" ${s.preferStorageAndDuplicates ? 'checked' : ''} /></label>
+        <label class="fc27e-toggle-row"><span>啟用鍵盤快捷鍵（Alt+S / T / D / P）</span><input type="checkbox" data-s="enableKeyboardShortcuts" ${s.enableKeyboardShortcuts ? 'checked' : ''} /></label>
+        <div class="fc27e-toggle-row">
+          <span>每分鐘操作上限（防 Softban）</span>
+          <input type="number" class="fc27e-input" style="width:90px;" data-s="rateLimitMaxPerMinute" value="${s.rateLimitMaxPerMinute}" min="10" max="60" />
+        </div>
+        <div class="fc27e-grid-2" style="margin-top:6px;">
+          <div>
+            <div style="font-size:10px;color:#94a3b8;margin-bottom:2px;">最小延遲 (ms)</div>
+            <input type="number" class="fc27e-input" data-s="rateLimitMinDelayMs" value="${s.rateLimitMinDelayMs}" min="100" max="3000" />
+          </div>
+          <div>
+            <div style="font-size:10px;color:#94a3b8;margin-bottom:2px;">最大延遲 (ms)</div>
+            <input type="number" class="fc27e-input" data-s="rateLimitMaxDelayMs" value="${s.rateLimitMaxDelayMs}" min="100" max="5000" />
+          </div>
+        </div>
+      </div>
+      <div class="fc27e-card">
+        <div class="fc27e-card-title">
+          <span>🔄 版本與自動更新</span>
+          <span class="fc27e-version-tag">v${PLUGIN_VERSION}</span>
+        </div>
+        <div style="font-size:11px;color:#cbd5e1;line-height:1.45;margin-bottom:8px;">
+          Tampermonkey / Violentmonkey 會自動經 GitHub 檢查新版本；如果想即時手動拉取最新更新，直接按下方按鈕（會彈出擴充套件更新視窗）：
+        </div>
+        <div class="fc27e-row">
+          <a class="fc27e-btn fc27e-btn-primary fc27e-btn-sm" style="text-decoration:none;" href="${USERSCRIPT_DOWNLOAD_URL}" target="_blank" rel="noopener noreferrer" data-el="btn-check-update">🔄 一鍵檢查／更新至最新版</a>
+          <a class="fc27e-btn fc27e-btn-sm" style="text-decoration:none;" href="${REPO_HOMEPAGE_URL}" target="_blank" rel="noopener noreferrer" data-el="btn-github-repo">📦 GitHub</a>
+        </div>
+      </div>
+      <div class="fc27e-card">
+        <div style="font-size:11px;color:#94a3b8;line-height:1.5;">
+          ⚠️ <strong>安全聲明</strong>：本插件只輔助你已登入嘅 Companion / Web App 操作，不含任何自動搶卡（Sniping）或驗證碼繞過功能。所有批量移動會經由速率限制佇列執行。
+        </div>
+      </div>
+    `;
+
+    body.querySelector('[data-el="btn-dup-storage"]')?.addEventListener('click', () => {
+      void this.handleOrganizeUnassigned('duplicates_to_storage');
+    });
+    body.querySelector('[data-el="btn-smart-org"]')?.addEventListener('click', () => {
+      void this.handleOrganizeUnassigned('smart_organize');
+    });
+    body.querySelector('[data-el="btn-abort"]')?.addEventListener('click', () => {
+      this.deps.actionQueue.abort();
+    });
+    body.querySelectorAll('[data-s]').forEach((input) => {
+      input.addEventListener('change', () => {
+        const key = (input as HTMLElement).dataset.s as keyof PluginSettings;
+        if (
+          key === 'rateLimitMaxPerMinute' ||
+          key === 'rateLimitMinDelayMs' ||
+          key === 'rateLimitMaxDelayMs'
+        ) {
+          this.deps.settings[key] = Math.max(0, Number((input as HTMLInputElement).value) || 0);
+        } else {
+          (this.deps.settings as unknown as Record<string, unknown>)[key] = (
+            input as HTMLInputElement
+          ).checked;
+          if (key === 'showCardBadges') {
+            this.redecorateVisibleCards();
+          }
+        }
+        this.persistSettings();
+      });
+    });
+  }
+}

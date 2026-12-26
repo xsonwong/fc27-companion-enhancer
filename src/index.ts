@@ -1,0 +1,194 @@
+import { installEAPrototypeHooks, RealEABridge } from './bridge/eaBridge';
+import { MockEABridge } from './bridge/mockBridge';
+import { PriceService } from './core/cardEnhancer';
+import { LockManager } from './core/protection';
+import { TemplateStore } from './core/templateEngine';
+import {
+  DEFAULT_SETTINGS,
+  PLUGIN_VERSION,
+  type CompanionBridge,
+  type PluginSettings,
+} from './types';
+import { AppUI } from './ui/appUI';
+import { PLUGIN_CSS } from './ui/styles';
+import {
+  ActionQueue,
+  getPageWindow,
+  injectStyles,
+  safeLocalStorageGet,
+} from './utils/env';
+
+const SETTINGS_LS_KEY = 'fc27_enhancer_settings_v1';
+const STYLE_ID = 'fc27e-styles';
+
+function loadSettings(): PluginSettings {
+  const merged: PluginSettings = {
+    ...DEFAULT_SETTINGS,
+    protection: { ...DEFAULT_SETTINGS.protection },
+  };
+  const raw = safeLocalStorageGet(SETTINGS_LS_KEY);
+  if (!raw) return merged;
+  try {
+    const parsed = JSON.parse(raw) as Partial<PluginSettings>;
+    if (parsed.protection && typeof parsed.protection === 'object') {
+      merged.protection = { ...merged.protection, ...parsed.protection };
+    }
+    if (typeof parsed.showCardBadges === 'boolean') merged.showCardBadges = parsed.showCardBadges;
+    if (typeof parsed.enableKeyboardShortcuts === 'boolean') {
+      merged.enableKeyboardShortcuts = parsed.enableKeyboardShortcuts;
+    }
+    if (typeof parsed.autoRefreshPool === 'boolean') {
+      merged.autoRefreshPool = parsed.autoRefreshPool;
+    }
+    if (typeof parsed.preferStorageAndDuplicates === 'boolean') {
+      merged.preferStorageAndDuplicates = parsed.preferStorageAndDuplicates;
+    }
+    if (typeof parsed.rateLimitMinDelayMs === 'number') {
+      merged.rateLimitMinDelayMs = parsed.rateLimitMinDelayMs;
+    }
+    if (typeof parsed.rateLimitMaxDelayMs === 'number') {
+      merged.rateLimitMaxDelayMs = parsed.rateLimitMaxDelayMs;
+    }
+    if (typeof parsed.rateLimitMaxPerMinute === 'number') {
+      merged.rateLimitMaxPerMinute = parsed.rateLimitMaxPerMinute;
+    }
+  } catch {
+    // Keep defaults on corrupted JSON.
+  }
+  return merged;
+}
+
+export interface EnhancerInstance {
+  version: string;
+  bridge: CompanionBridge;
+  lockManager: LockManager;
+  priceService: PriceService;
+  templateStore: TemplateStore;
+  actionQueue: ActionQueue;
+  settings: PluginSettings;
+  ui: AppUI;
+  unmount: () => void;
+  reload: () => EnhancerInstance;
+}
+
+export function bootstrapEnhancer(options: { forceMock?: boolean; customBridge?: CompanionBridge } = {}): EnhancerInstance {
+  const pw = getPageWindow();
+
+  // Idempotent teardown if clicked multiple times via Bookmarklet or hot-reloaded
+  if (pw.__FC27_ENHANCER__?.unmount) {
+    try {
+      pw.__FC27_ENHANCER__.unmount();
+    } catch {
+      // ignore teardown errors
+    }
+  }
+
+  injectStyles(STYLE_ID, PLUGIN_CSS);
+
+  const settings = loadSettings();
+  const lockManager = new LockManager(true);
+  const priceService = new PriceService();
+  void priceService.init();
+  const templateStore = new TemplateStore(true);
+  const actionQueue = new ActionQueue({
+    minDelayMs: settings.rateLimitMinDelayMs,
+    maxDelayMs: settings.rateLimitMaxDelayMs,
+    maxPerMinute: settings.rateLimitMaxPerMinute,
+  });
+
+  const useMock = Boolean(options.forceMock || pw.__FC27_FORCE_MOCK__ || !pw.services?.Club);
+  const bridge: CompanionBridge =
+    options.customBridge ?? (useMock ? new MockEABridge() : new RealEABridge());
+
+  const ui = new AppUI({
+    bridge,
+    lockManager,
+    priceService,
+    templateStore,
+    actionQueue,
+    settings,
+    onHotReload: () => {
+      const next = bootstrapEnhancer(options);
+      next.ui.openDrawer();
+    },
+    onStateChange: () => {
+      try {
+        pw.__FC27_ENHANCER_ON_CHANGE__?.();
+      } catch {
+        // ignore
+      }
+    },
+  });
+
+  ui.mount();
+
+  let hookRetryTimer: ReturnType<typeof setInterval> | null = null;
+  if (!bridge.isMock) {
+    const handlersRef = {
+      current: {
+        onRenderCard: (rootEl: HTMLElement, item: import('./types').NormalizedPlayerItem) =>
+          ui.decorateCard(rootEl, item),
+        onSBCPanelReady: (containerEl: HTMLElement) => ui.injectInlineSBCBar(containerEl),
+        onRenderSBCTile: (rootEl: HTMLElement, setSummary: import('./types').SBCSetSummary) =>
+          ui.decorateSBCTile(rootEl, setSummary),
+        onPoolMutated: (ev: import('./types').PoolMutationEvent) => ui.handlePoolMutated(ev),
+      },
+    };
+    installEAPrototypeHooks(handlersRef);
+
+    // Re-apply idempotent hooks briefly in case Store/Pack/SBC views finish lazy-loading
+    let attempts = 0;
+    hookRetryTimer = setInterval(() => {
+      attempts += 1;
+      installEAPrototypeHooks(handlersRef);
+      const allReady = Boolean(
+        pw.services?.SBC &&
+          pw.services?.Item &&
+          pw.UTSBCSetTileView?.prototype &&
+          (pw.services?.Store || pw.UTStorePackEntity?.prototype)
+      );
+      if (allReady || attempts >= 8) {
+        if (hookRetryTimer) clearInterval(hookRetryTimer);
+        hookRetryTimer = null;
+      }
+    }, 2500);
+  }
+
+  const instance: EnhancerInstance = {
+    version: PLUGIN_VERSION,
+    bridge,
+    lockManager,
+    priceService,
+    templateStore,
+    actionQueue,
+    settings,
+    ui,
+    unmount: () => {
+      if (hookRetryTimer) {
+        clearInterval(hookRetryTimer);
+        hookRetryTimer = null;
+      }
+      actionQueue.abort();
+      ui.unmount();
+    },
+    reload: () => bootstrapEnhancer(options),
+  };
+
+  pw.__FC27_ENHANCER__ = instance;
+  return instance;
+}
+
+// Auto-mount when loaded directly in browser (Userscript / Bookmarklet / Sandbox)
+if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+  const start = () => {
+    const pw = getPageWindow();
+    if (!pw.__FC27_DISABLE_AUTO_MOUNT__) {
+      bootstrapEnhancer();
+    }
+  };
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', start, { once: true });
+  } else {
+    start();
+  }
+}

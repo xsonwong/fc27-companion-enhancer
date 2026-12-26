@@ -1,0 +1,9478 @@
+// ==UserScript==
+// @name         FC 27 Companion Enhancer (SBC 一鍵填陣 / fut.to 卡面增強)
+// @namespace    https://github.com/xsonwong/fc27-companion-enhancer
+// @version      1.3.0
+// @description  EA SPORTS FC 27 Web App / Companion 插件：支援傳統 11 人及 FC 27 Streamlined 分數制一鍵 SBC、SBC 性價比「值唔值得做」評級與 FUT.GG/FUTBIN 快速查評、條件模板、卡面價格/Meta 徽章、Holographic/主力防呆鎖定、Fodder 庫存分析及重複卡整理。
+// @author       FC 27 Community
+// @license      MIT
+// @homepageURL  https://github.com/xsonwong/fc27-companion-enhancer
+// @supportURL   https://github.com/xsonwong/fc27-companion-enhancer/issues
+// @updateURL    https://raw.githubusercontent.com/xsonwong/fc27-companion-enhancer/main/dist/fc27-companion-enhancer.meta.js
+// @downloadURL  https://raw.githubusercontent.com/xsonwong/fc27-companion-enhancer/main/dist/fc27-companion-enhancer.user.js
+// @match        https://www.ea.com/ea-sports-fc/ultimate-team/web-app/*
+// @match        https://www.ea.com/*/ea-sports-fc/ultimate-team/web-app/*
+// @match        https://www.easports.com/ea-sports-fc/ultimate-team/web-app/*
+// @match        https://www.easports.com/*/ea-sports-fc/ultimate-team/web-app/*
+// @grant        unsafeWindow
+// @grant        GM_xmlhttpRequest
+// @grant        GM_addStyle
+// @connect      fut.gg
+// @connect      api.fut.gg
+// @run-at       document-idle
+// ==/UserScript==
+
+"use strict";
+(() => {
+  var __defProp = Object.defineProperty;
+  var __defNormalProp = (obj, key, value) => key in obj ? __defProp(obj, key, { enumerable: true, configurable: true, writable: true, value }) : obj[key] = value;
+  var __publicField = (obj, key, value) => __defNormalProp(obj, typeof key !== "symbol" ? key + "" : key, value);
+
+  // src/core/eaMath.ts
+  function calcSquadRating(ratings) {
+    const padded = new Array(11).fill(0);
+    for (let i = 0; i < Math.min(11, ratings.length); i++) {
+      const r = Number(ratings[i]);
+      padded[i] = Number.isFinite(r) && r > 0 ? r : 0;
+    }
+    const total = padded.reduce((acc, r) => acc + r, 0);
+    const avg = Math.min(total / 11, 99);
+    const excess = padded.reduce((acc, r) => acc + (r > avg ? r - avg : 0), 0);
+    const rating = Math.floor(Math.round(total + excess) / 11);
+    return Math.min(99, Math.max(0, rating));
+  }
+  var CLUB_THRESHOLDS = [
+    [2, 1],
+    [4, 2],
+    [7, 3]
+  ];
+  var LEAGUE_THRESHOLDS = [
+    [3, 1],
+    [5, 2],
+    [8, 3]
+  ];
+  var NATION_THRESHOLDS = [
+    [2, 1],
+    [5, 2],
+    [8, 3]
+  ];
+  function bucketPoints(count, thresholds) {
+    let pts = 0;
+    for (const [minCount, value] of thresholds) {
+      if (count >= minCount) pts = value;
+    }
+    return pts;
+  }
+  function isPlayerInPosition(player, slotPosition) {
+    if (!slotPosition || slotPosition === "ANY") return true;
+    if (slotPosition === "BRICK") return false;
+    const normSlot = slotPosition.toUpperCase();
+    if (player.preferredPosition?.toUpperCase() === normSlot) return true;
+    return player.possiblePositions.some((p) => p.toUpperCase() === normSlot);
+  }
+  function calcChemistry(squad, formation) {
+    const clubCounts = /* @__PURE__ */ new Map();
+    const leagueCounts = /* @__PURE__ */ new Map();
+    const nationCounts = /* @__PURE__ */ new Map();
+    for (let i = 0; i < 11; i++) {
+      const player = squad[i];
+      const slotPos = formation[i] ?? "ANY";
+      if (!player || slotPos === "BRICK") continue;
+      if (!isPlayerInPosition(player, slotPos)) continue;
+      if (player.isIcon) {
+        if (player.nationId > 0) {
+          nationCounts.set(player.nationId, (nationCounts.get(player.nationId) ?? 0) + 2);
+        }
+        if (player.leagueId > 0) {
+          leagueCounts.set(player.leagueId, (leagueCounts.get(player.leagueId) ?? 0) + 1);
+        }
+      } else if (player.isHero) {
+        if (player.leagueId > 0) {
+          leagueCounts.set(player.leagueId, (leagueCounts.get(player.leagueId) ?? 0) + 2);
+        }
+        if (player.nationId > 0) {
+          nationCounts.set(player.nationId, (nationCounts.get(player.nationId) ?? 0) + 1);
+        }
+      } else {
+        const clubKey = player.normalizedClubId || player.teamId;
+        if (clubKey > 0) {
+          clubCounts.set(clubKey, (clubCounts.get(clubKey) ?? 0) + 1);
+        }
+        if (player.leagueId > 0) {
+          leagueCounts.set(player.leagueId, (leagueCounts.get(player.leagueId) ?? 0) + 1);
+        }
+        if (player.nationId > 0) {
+          nationCounts.set(player.nationId, (nationCounts.get(player.nationId) ?? 0) + 1);
+        }
+      }
+    }
+    const playerChems = [];
+    let totalChem = 0;
+    for (let i = 0; i < 11; i++) {
+      const player = squad[i];
+      const slotPos = formation[i] ?? "ANY";
+      if (!player || slotPos === "BRICK") {
+        playerChems.push(0);
+        continue;
+      }
+      if (!isPlayerInPosition(player, slotPos)) {
+        playerChems.push(0);
+        continue;
+      }
+      if (player.isIcon || player.isHero) {
+        playerChems.push(3);
+        totalChem += 3;
+        continue;
+      }
+      const clubKey = player.normalizedClubId || player.teamId;
+      const cPts = bucketPoints(clubCounts.get(clubKey) ?? 0, CLUB_THRESHOLDS);
+      const lPts = bucketPoints(leagueCounts.get(player.leagueId) ?? 0, LEAGUE_THRESHOLDS);
+      const nPts = bucketPoints(nationCounts.get(player.nationId) ?? 0, NATION_THRESHOLDS);
+      const chem = Math.min(3, cPts + lPts + nPts);
+      playerChems.push(chem);
+      totalChem += chem;
+    }
+    return { totalChem, playerChems };
+  }
+  var STREAMLINED_BASE_SCORES = {
+    75: 12,
+    76: 14,
+    77: 17,
+    78: 21,
+    79: 26,
+    80: 32,
+    81: 42,
+    82: 56,
+    83: 78,
+    84: 115,
+    85: 185,
+    86: 290,
+    87: 440,
+    88: 660,
+    89: 980,
+    90: 1420,
+    91: 2050,
+    92: 2900,
+    93: 4050,
+    94: 5600
+  };
+  function calcStreamlinedItemScore(item) {
+    if (typeof item.eaStreamlinedScore === "number" && Number.isFinite(item.eaStreamlinedScore) && item.eaStreamlinedScore > 0) {
+      return Math.round(item.eaStreamlinedScore);
+    }
+    const ovr = Math.min(99, Math.max(45, Math.round(item.rating)));
+    let base;
+    if (ovr < 75) {
+      base = ovr >= 65 ? Math.max(4, Math.round((ovr - 60) * 0.7)) : Math.max(1, Math.round((ovr - 44) * 0.2));
+    } else if (ovr <= 94) {
+      base = STREAMLINED_BASE_SCORES[ovr] ?? 10;
+    } else {
+      base = Math.round(5600 * Math.pow(1.32, ovr - 94));
+    }
+    let multiplier = 1;
+    if (item.isSpecial) multiplier *= 1.15;
+    if (item.holographic === "regular") multiplier *= 1.1;
+    if (item.holographic === "pristine") multiplier *= 1.2;
+    return Math.max(1, Math.round(base * multiplier));
+  }
+  var POSITION_CODES = {
+    0: "GK",
+    1: "SW",
+    2: "RWB",
+    3: "RB",
+    4: "RCB",
+    5: "CB",
+    6: "LCB",
+    7: "LB",
+    8: "LWB",
+    9: "RDM",
+    10: "CDM",
+    11: "LDM",
+    12: "RM",
+    13: "RCM",
+    14: "CM",
+    15: "LCM",
+    16: "LM",
+    17: "RAM",
+    18: "CAM",
+    19: "LAM",
+    20: "RF",
+    21: "CF",
+    22: "LF",
+    23: "RW",
+    24: "RS",
+    25: "ST",
+    26: "LS",
+    27: "LW"
+  };
+  function normalizePositionCode(raw) {
+    if (typeof raw === "number") {
+      if (raw === -1) return "BRICK";
+      return POSITION_CODES[raw] ?? "CM";
+    }
+    if (typeof raw === "string") {
+      const upper = raw.trim().toUpperCase();
+      if (upper === "BRICK") return "BRICK";
+      if (upper === "RCB" || upper === "LCB") return "CB";
+      if (upper === "RCM" || upper === "LCM") return "CM";
+      if (upper === "RDM" || upper === "LDM") return "CDM";
+      if (upper === "RAM" || upper === "LAM") return "CAM";
+      if (upper === "RS" || upper === "LS") return "ST";
+      return upper || "CM";
+    }
+    return "CM";
+  }
+
+  // src/utils/env.ts
+  function getPageWindow() {
+    try {
+      if (typeof unsafeWindow !== "undefined" && unsafeWindow) {
+        return unsafeWindow;
+      }
+    } catch {
+    }
+    return window;
+  }
+  function injectStyles(id, css) {
+    const existing = document.getElementById(id);
+    if (existing) {
+      existing.textContent = css;
+      return existing;
+    }
+    const style = document.createElement("style");
+    style.id = id;
+    style.textContent = css;
+    (document.head || document.documentElement).appendChild(style);
+    return style;
+  }
+  async function httpGetJson(url, timeoutMs = 6e3) {
+    try {
+      if (typeof GM_xmlhttpRequest === "function") {
+        return await new Promise((resolve) => {
+          try {
+            GM_xmlhttpRequest({
+              method: "GET",
+              url,
+              timeout: timeoutMs,
+              headers: { Accept: "application/json" },
+              onload: (res) => {
+                if (res.status >= 200 && res.status < 300) {
+                  try {
+                    resolve(JSON.parse(res.responseText));
+                  } catch {
+                    resolve(null);
+                  }
+                } else {
+                  resolve(null);
+                }
+              },
+              onerror: () => resolve(null),
+              ontimeout: () => resolve(null)
+            });
+          } catch {
+            resolve(null);
+          }
+        });
+      }
+      if (typeof fetch !== "function") return null;
+      const controller = typeof AbortController !== "undefined" ? new AbortController() : void 0;
+      const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : void 0;
+      try {
+        const res = await fetch(url, {
+          method: "GET",
+          headers: { Accept: "application/json" },
+          signal: controller?.signal
+        });
+        if (!res.ok) return null;
+        return await res.json();
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    } catch {
+      return null;
+    }
+  }
+  var sleep = (ms) => ms <= 0 ? Promise.resolve() : new Promise((r) => setTimeout(r, ms));
+  var ActionQueue = class {
+    constructor(options = {}) {
+      __publicField(this, "minDelayMs");
+      __publicField(this, "maxDelayMs");
+      __publicField(this, "maxPerMinute");
+      __publicField(this, "timestamps", []);
+      __publicField(this, "aborted", false);
+      __publicField(this, "running", false);
+      this.minDelayMs = options.minDelayMs ?? 380;
+      this.maxDelayMs = options.maxDelayMs ?? 760;
+      this.maxPerMinute = options.maxPerMinute ?? 45;
+    }
+    updateOptions(options) {
+      if (options.minDelayMs !== void 0) this.minDelayMs = Math.max(0, options.minDelayMs);
+      if (options.maxDelayMs !== void 0)
+        this.maxDelayMs = Math.max(this.minDelayMs, options.maxDelayMs);
+      if (options.maxPerMinute !== void 0)
+        this.maxPerMinute = Math.max(1, options.maxPerMinute);
+    }
+    isRunning() {
+      return this.running;
+    }
+    abort() {
+      this.aborted = true;
+    }
+    async runBatch(tasks, onProgress) {
+      this.aborted = false;
+      this.running = true;
+      const results = [];
+      const total = tasks.length;
+      try {
+        for (let i = 0; i < total; i++) {
+          if (this.aborted) {
+            onProgress?.({
+              done: i,
+              total,
+              currentLabel: "\u5DF2\u53D6\u6D88\u57F7\u884C",
+              aborted: true
+            });
+            return { results, completed: i, aborted: true };
+          }
+          const task = tasks[i];
+          const now = Date.now();
+          this.timestamps = this.timestamps.filter((t) => now - t < 6e4);
+          if (this.timestamps.length >= this.maxPerMinute) {
+            const oldest = this.timestamps[0];
+            const waitMs = Math.max(0, 6e4 - (now - oldest) + 250);
+            onProgress?.({
+              done: i,
+              total,
+              currentLabel: `\u9632 Softban \u51B7\u537B\u4E2D (${Math.ceil(waitMs / 1e3)}s)...`,
+              rateLimitedWaitMs: waitMs
+            });
+            await sleep(waitMs);
+            if (this.aborted) {
+              return { results, completed: i, aborted: true };
+            }
+          }
+          if (i > 0 && this.maxDelayMs > 0) {
+            const delay = this.minDelayMs + Math.floor(Math.random() * Math.max(1, this.maxDelayMs - this.minDelayMs + 1));
+            await sleep(delay);
+            if (this.aborted) {
+              return { results, completed: i, aborted: true };
+            }
+          }
+          onProgress?.({ done: i, total, currentLabel: task.label });
+          this.timestamps.push(Date.now());
+          const res = await task.run();
+          results.push(res);
+        }
+        onProgress?.({ done: total, total, currentLabel: "\u5B8C\u6210" });
+        return { results, completed: total, aborted: false };
+      } finally {
+        this.running = false;
+      }
+    }
+  };
+  function safeLocalStorageGet(key) {
+    try {
+      return typeof localStorage !== "undefined" ? localStorage.getItem(key) : null;
+    } catch {
+      return null;
+    }
+  }
+  function safeLocalStorageSet(key, value) {
+    try {
+      if (typeof localStorage !== "undefined") {
+        localStorage.setItem(key, value);
+      }
+    } catch {
+    }
+  }
+
+  // src/bridge/eaBridge.ts
+  var BATCH_SIZE = 91;
+  var INVENTORY_CACHE_TTL_MS = 12e4;
+  var STOP_STATUS_CODES = /* @__PURE__ */ new Set([401, 426, 429, 458, 512, 521]);
+  var sleep2 = (ms) => ms <= 0 ? Promise.resolve() : new Promise((r) => setTimeout(r, ms));
+  var randomPagePause = () => 250 + Math.floor(Math.random() * 200);
+  var EA_ELIGIBILITY_KEYS = {
+    TEAM_STAR_RATING: 0,
+    PLAYER_COUNT: 2,
+    PLAYER_QUALITY: 3,
+    SAME_NATION_COUNT: 4,
+    SAME_LEAGUE_COUNT: 5,
+    SAME_CLUB_COUNT: 6,
+    NATION_COUNT: 7,
+    LEAGUE_COUNT: 8,
+    CLUB_COUNT: 9,
+    NATION_ID: 10,
+    LEAGUE_ID: 11,
+    CLUB_ID: 12,
+    LEGEND_COUNT: 15,
+    PLAYER_LEVEL: 17,
+    PLAYER_RARITY: 18,
+    TEAM_RATING: 19,
+    PLAYER_RARITY_GROUP: 25,
+    PLAYER_MIN_OVR: 26,
+    PLAYER_EXACT_OVR: 27,
+    PLAYER_MAX_OVR: 28,
+    FIRST_OWNER_PLAYERS_COUNT: 30,
+    PLAYER_TRADABILITY: 33,
+    CHEMISTRY_POINTS: 35,
+    ALL_PLAYERS_CHEMISTRY_POINTS: 36
+  };
+  function safeCall(target, method, ...args) {
+    try {
+      return target && typeof target[method] === "function" ? target[method](...args) : void 0;
+    } catch {
+      return void 0;
+    }
+  }
+  function buildKeyIdToNameMap(liveKeys) {
+    const nameToId = { ...EA_ELIGIBILITY_KEYS };
+    if (liveKeys && typeof liveKeys === "object") {
+      for (const [k, v] of Object.entries(liveKeys)) {
+        if (typeof v === "number" && Number.isFinite(v) && Number.isNaN(Number(k))) {
+          nameToId[k] = v;
+        }
+      }
+    }
+    const map = /* @__PURE__ */ new Map();
+    for (const [name, id] of Object.entries(nameToId)) {
+      map.set(id, name);
+    }
+    if (liveKeys && typeof liveKeys === "object") {
+      for (const [k, v] of Object.entries(liveKeys)) {
+        const numKey = Number(k);
+        if (Number.isFinite(numKey) && typeof v === "string") {
+          map.set(numKey, v);
+        }
+      }
+    }
+    return map;
+  }
+  function resolveScopeValue(rawScope, liveScopeEnum) {
+    if (typeof rawScope === "string") {
+      const upper = rawScope.toUpperCase();
+      if (upper === "GREATER" || upper === "LOWER" || upper === "EXACT") return upper;
+    }
+    const num = Number(rawScope);
+    if (liveScopeEnum && typeof liveScopeEnum === "object" && Number.isFinite(num)) {
+      const rev = liveScopeEnum[num];
+      if (typeof rev === "string") {
+        const u = rev.toUpperCase();
+        if (u === "GREATER" || u === "LOWER" || u === "EXACT") return u;
+      }
+      if (liveScopeEnum.GREATER === num) return "GREATER";
+      if (liveScopeEnum.LOWER === num) return "LOWER";
+      if (liveScopeEnum.EXACT === num) return "EXACT";
+    }
+    if (num === 0) return "GREATER";
+    if (num === 1) return "LOWER";
+    if (num === 2) return "EXACT";
+    return "GREATER";
+  }
+  function toNumericValues(val) {
+    const list = val == null ? [] : Array.isArray(val) ? val : typeof val === "object" && typeof val.length === "number" ? Array.from(val) : [val];
+    return list.map((entry) => typeof entry === "boolean" ? entry ? 1 : 0 : Number(entry)).filter((n) => Number.isFinite(n) && n !== -1);
+  }
+  function parseEAEligibilityRequirement(el, liveKeys, liveScopes, normalizeClub) {
+    if (!el) return null;
+    const idToName = buildKeyIdToNameMap(liveKeys);
+    let rawKeys = [];
+    const dtoKeys = safeCall(el, "keys");
+    if (dtoKeys && typeof dtoKeys.length === "number") {
+      rawKeys = Array.from(dtoKeys);
+    } else {
+      const kvKeys = safeCall(el?.kvPairs, "keys");
+      if (kvKeys && typeof kvKeys.length === "number") {
+        rawKeys = Array.from(kvKeys);
+      } else if (el?.kvPairs?._collection && typeof el.kvPairs._collection === "object") {
+        rawKeys = Object.keys(el.kvPairs._collection);
+      }
+    }
+    const terms = [];
+    for (const rk of rawKeys) {
+      const numId = Number(rk);
+      const keyName = Number.isFinite(numId) ? idToName.get(numId) ?? String(rk) : String(rk);
+      let rawVal = safeCall(el, "getValue", Number.isFinite(numId) ? numId : rk);
+      if (rawVal == null) rawVal = safeCall(el?.kvPairs, "getValue", Number.isFinite(numId) ? numId : rk);
+      if (rawVal == null) rawVal = safeCall(el?.kvPairs, "get", Number.isFinite(numId) ? numId : rk);
+      if (rawVal == null && el?.kvPairs?._collection) {
+        rawVal = el.kvPairs._collection[String(rk)];
+      }
+      let vals = toNumericValues(rawVal);
+      if (keyName === "CLUB_ID" && normalizeClub && vals.length > 0) {
+        const expanded = new Set(vals);
+        for (const v of vals) {
+          const linked = normalizeClub(v);
+          if (linked && linked !== v) expanded.add(linked);
+        }
+        vals = Array.from(expanded);
+      }
+      terms.push({
+        requirementKey: keyName,
+        eligibilityValues: vals
+      });
+    }
+    if (terms.length === 0) return null;
+    const first = terms[0];
+    const scope = resolveScopeValue(el.scope, liveScopes);
+    const rawCount = Number(el.count);
+    const count = Number.isFinite(rawCount) ? rawCount : -1;
+    const rawLabel = safeCall(el, "buildString");
+    const label = typeof rawLabel === "string" && rawLabel.trim() && rawLabel.trim()[0] !== "*" ? rawLabel.trim() : void 0;
+    return {
+      requirementKey: first.requirementKey,
+      scope,
+      count,
+      eligibilityValues: first.eligibilityValues,
+      terms: terms.length > 1 ? terms : void 0,
+      label
+    };
+  }
+  function detectQuality(raw) {
+    try {
+      if (typeof raw?.isSpecial === "function" && raw.isSpecial()) return "special";
+    } catch {
+    }
+    const rating = Number(raw?.rating ?? raw?._rating ?? 0);
+    if (raw?.isSpecialCard || typeof raw?.rareflag === "number" && raw.rareflag > 1) return "special";
+    if (rating >= 75) return "gold";
+    if (rating >= 65) return "silver";
+    return "bronze";
+  }
+  function detectHolographic(raw) {
+    try {
+      const holo = raw?.holographicTier ?? raw?._metaData?.holographicTier ?? raw?.foilType ?? raw?.getHolographicTier?.();
+      if (typeof holo === "string") {
+        const low = holo.toLowerCase();
+        if (low.includes("pristine")) return "pristine";
+        if (low.includes("holo") || low.includes("regular") || low.includes("foil")) return "regular";
+      }
+      if (raw?.isPristineHolographic === true || raw?.isPristine === true) return "pristine";
+      if (raw?.isHolographic === true || raw?.isHolo === true) return "regular";
+    } catch {
+    }
+    return "none";
+  }
+  function detectSourceTag(raw, opts) {
+    if (opts.isStorage) return "STO";
+    if (opts.isDuplicate) return "DUP";
+    if (opts.holographic !== "none") return "HOLO";
+    if (safeCall(raw, "isEvolutionPlayer") === true || Boolean(raw?.upgrades) || raw?.isEvolution === true || raw?.isEvo === true || raw?._metaData?.isEvolution === true || typeof raw?.evolutionId === "number" && raw.evolutionId > 0) {
+      return "EVO";
+    }
+    const sourceStr = String(raw?.source ?? raw?._source ?? "").toUpperCase();
+    if (sourceStr.includes("SBC")) return "SBC";
+    if (sourceStr.includes("OBJ")) return "OBJ";
+    if (sourceStr.includes("SEASON") || sourceStr === "SP") return "SP";
+    return opts.isTradeable ? "TRD" : "UT";
+  }
+  function normalizeEAItem(raw, scopeFlags = {}) {
+    const pw = getPageWindow();
+    let chemUtil = null;
+    try {
+      if (pw.UTSquadChemCalculatorUtils && pw.services?.Chemistry) {
+        chemUtil = new pw.UTSquadChemCalculatorUtils();
+        chemUtil.chemService = pw.services.Chemistry;
+        chemUtil.teamConfigRepo = pw.repositories?.TeamConfig;
+      }
+    } catch {
+      chemUtil = null;
+    }
+    const meta = raw?._metaData ?? {};
+    const id = Number(raw?.id ?? meta?.id ?? 0);
+    const definitionId = Number(raw?.definitionId ?? raw?.resourceId ?? id);
+    const baseId = Number(raw?.databaseId ?? meta?.databaseId ?? raw?.baseId ?? meta?.baseId) || definitionId & 16777215 || definitionId;
+    const rating = Number(raw?.rating ?? raw?._rating ?? 75);
+    let ratingTier = rating <= 64 ? 1 : rating <= 74 ? 2 : 3;
+    const eaTier = safeCall(raw, "getTier");
+    if (typeof eaTier === "number" && eaTier >= 1 && eaTier <= 3) {
+      ratingTier = eaTier;
+    }
+    const name = raw?._staticData?.name || raw?._staticData?.knownAs || meta?.name || raw?.name || `Player #${definitionId}`;
+    const rawPos = raw?.preferredPosition ?? meta?.preferredPosition ?? raw?.position ?? raw?.possiblePositions?.[0] ?? "CM";
+    const preferredPosition = normalizePositionCode(rawPos);
+    const possiblePositionsRaw = Array.isArray(raw?.possiblePositions) ? raw.possiblePositions : Array.isArray(meta?.possiblePositions) ? meta.possiblePositions : [preferredPosition];
+    const possiblePositions = Array.from(
+      /* @__PURE__ */ new Set([preferredPosition, ...possiblePositionsRaw.map(normalizePositionCode)])
+    );
+    const teamId = Number(raw?.teamId ?? meta?.teamId ?? 0);
+    let normalizedClubId = teamId;
+    try {
+      const linked = safeCall(pw.repositories?.TeamConfig, "getLinkedTeam", teamId) ?? safeCall(chemUtil, "normalizeClubId", teamId);
+      if (typeof linked === "number" && Number.isFinite(linked) && linked > 0) {
+        normalizedClubId = linked;
+      }
+    } catch {
+      normalizedClubId = teamId;
+    }
+    const leagueId = Number(raw?.leagueId ?? meta?.leagueId ?? 0);
+    const nationId = Number(raw?.nationId ?? meta?.nationId ?? 0);
+    const rarityId = Number(raw?.rareflag ?? meta?.rareflag ?? 0);
+    let rarityName;
+    try {
+      const locKey = `item.raretype${rarityId}`;
+      const localized = safeCall(pw.services?.Localization, "localize", locKey);
+      if (typeof localized === "string" && localized.trim() && !localized.startsWith("*") && localized !== locKey) {
+        rarityName = localized.trim();
+      }
+    } catch {
+      rarityName = void 0;
+    }
+    const groups = Array.isArray(raw?.groups) && raw.groups.length > 0 ? raw.groups.map(Number) : [0];
+    const maxChem = Number(raw?.maxChem ?? (leagueId === 2118 ? 3 : 0));
+    const isIcon = safeCall(raw, "isLegend") === true || leagueId === 2118 || normalizedClubId === 0 && maxChem === 3;
+    const isHero = !isIcon && (safeCall(raw, "isLeagueHeroItem") === true || maxChem === 3 && (groups.includes(72) || rarityId === 72));
+    let isTradeable = true;
+    if (raw?.untradeable === true || safeCall(raw, "isUntradeable") === true || raw?.tradable === false || safeCall(raw, "isTradeable") === false) {
+      isTradeable = false;
+    } else if (typeof raw?.tradable === "boolean") {
+      isTradeable = raw.tradable;
+    } else if (typeof raw?.isTradeable === "function") {
+      isTradeable = Boolean(safeCall(raw, "isTradeable"));
+    } else if (typeof raw?.untradeable === "boolean") {
+      isTradeable = !raw.untradeable;
+    }
+    const isDuplicate = typeof raw?.isDuplicate === "function" ? Boolean(safeCall(raw, "isDuplicate")) : Boolean((Number(raw?.duplicateId) || 0) > 0 || raw?.isDuplicate === true);
+    const isStorage = Boolean(scopeFlags.isStorage || raw?.isStorage === true || raw?.pile === 11);
+    if (isStorage) isTradeable = false;
+    const isUnassigned = Boolean(scopeFlags.isUnassigned || raw?.isUnassigned === true || raw?.pile === 6);
+    const isLimitedUse = safeCall(raw, "isLimitedUse") === true;
+    const isTimeLimited = safeCall(raw, "isTimeLimited") === true;
+    const isLoanedFlag = safeCall(raw, "isLoaned") === true || raw?.isLoan === true || typeof raw?.loan === "number" && raw.loan >= 0;
+    const rawLoans = typeof raw?.loans === "number" ? raw.loans : -1;
+    const loans = rawLoans >= 0 ? rawLoans : isLimitedUse || isLoanedFlag ? 1 : -1;
+    const isAcademy = safeCall(raw, "isEnrolledInAcademy") === true;
+    const isFirstOwner = Number(raw?.owners) === 1;
+    const concept = Boolean(raw?.concept);
+    const holographic = detectHolographic(raw);
+    const quality = detectQuality(raw);
+    const isSpecial = quality === "special";
+    const sourceTag = detectSourceTag(raw, { isTradeable, isDuplicate, isStorage, holographic });
+    const attrs = Array.isArray(raw?.attributes) ? raw.attributes.map((a) => Number(a?.value ?? a ?? 70)) : Array.isArray(meta?.attributes) ? meta.attributes.map((a) => Number(a ?? 70)) : [rating, rating, rating, rating, rating, rating];
+    const playStylesPlusCount = Array.isArray(raw?.playStylePlus) ? raw.playStylePlus.length : Number(meta?.playStylesPlusCount ?? 0);
+    const sbsScore = typeof raw?.sbsScore === "number" ? raw.sbsScore : typeof raw?.sbcScore === "number" ? raw.sbcScore : typeof raw?.streamlinedScore === "number" ? raw.streamlinedScore : void 0;
+    return {
+      id,
+      definitionId,
+      baseId,
+      name,
+      rating,
+      ratingTier,
+      quality,
+      rarityId,
+      rarityName,
+      groups,
+      isSpecial,
+      holographic,
+      preferredPosition,
+      possiblePositions,
+      teamId,
+      normalizedClubId,
+      leagueId,
+      nationId,
+      isIcon,
+      isHero,
+      isTradeable,
+      isFirstOwner,
+      isDuplicate,
+      isStorage,
+      isUnassigned,
+      isAcademy,
+      concept,
+      loans,
+      isTimeLimited,
+      sourceTag,
+      marketPrice: typeof raw?.marketPrice === "number" ? raw.marketPrice : null,
+      eaStreamlinedScore: sbsScore,
+      stats: {
+        pace: attrs[0] ?? rating,
+        shooting: attrs[1] ?? rating,
+        passing: attrs[2] ?? rating,
+        dribbling: attrs[3] ?? rating,
+        defending: attrs[4] ?? rating,
+        physicality: attrs[5] ?? rating,
+        skillMoves: Number(raw?.skillMoves ?? meta?.skillMoves ?? 3),
+        weakFoot: Number(raw?.weakFoot ?? meta?.weakFoot ?? 3),
+        playStylesPlusCount
+      },
+      rawRef: raw
+    };
+  }
+  function tryLocalizeKey(pw, key) {
+    if (!key) return void 0;
+    try {
+      const val = safeCall(pw?.services?.Localization, "localize", key);
+      if (typeof val === "string") {
+        const trimmed = val.trim();
+        if (trimmed && !trimmed.startsWith("*") && trimmed !== key) {
+          return trimmed;
+        }
+      }
+    } catch {
+    }
+    return void 0;
+  }
+  function extractEAAwards(rawAwards, pw = getPageWindow(), defaultGroupReward = false) {
+    const list = Array.isArray(rawAwards) ? rawAwards : Array.isArray(rawAwards?.awards) ? rawAwards.awards : [];
+    if (list.length === 0) return [];
+    const out = [];
+    for (const aw of list) {
+      if (!aw || typeof aw !== "object") continue;
+      const isGroupReward = Boolean(aw.isGroupReward ?? defaultGroupReward);
+      const rawItem = safeCall(aw, "getItem") ?? aw.item ?? aw._item;
+      const isUntradeable = Boolean(
+        aw.isUntradable === true || aw.isUntradeable === true || aw.untradable === true || aw.untradeable === true || rawItem?.untradeable === true || safeCall(rawItem, "isUntradeable") === true
+      );
+      const isTradeable = aw.isTradeable === true || aw.tradable === true ? true : !isUntradeable;
+      if (rawItem && Number(rawItem.definitionId ?? rawItem.resourceId ?? rawItem.id ?? 0) > 0 && (typeof rawItem.isPlayer !== "function" || safeCall(rawItem, "isPlayer") !== false)) {
+        const rewardPlayer = normalizeEAItem(rawItem);
+        out.push({
+          kind: "player",
+          label: `${rewardPlayer.name} (${rewardPlayer.rating})`,
+          isTradeable,
+          isGroupReward,
+          rewardPlayer,
+          minRating: rewardPlayer.rating,
+          playerCount: 1
+        });
+        continue;
+      }
+      const typeStr = String(aw.type ?? aw.awardType ?? "").toLowerCase();
+      const numericVal = Number(aw.value ?? aw.packId ?? aw.count ?? 0);
+      if (typeStr.includes("coin") && Number.isFinite(numericVal) && numericVal > 0) {
+        out.push({
+          kind: "coins",
+          label: `${numericVal} Coins`,
+          isTradeable: true,
+          isGroupReward,
+          estimatedValue: numericVal
+        });
+        continue;
+      }
+      let label = typeof aw.packName === "string" && aw.packName.trim() || typeof aw.name === "string" && aw.name.trim() || typeof aw.title === "string" && aw.title.trim() || typeof aw.description === "string" && aw.description.trim() || typeof aw._packName === "string" && aw._packName.trim() || typeof aw.pack?.packName === "string" && aw.pack.packName.trim() || typeof aw.pack?.name === "string" && aw.pack.name.trim() || "";
+      if (!label && Number.isFinite(numericVal) && numericVal > 0) {
+        label = tryLocalizeKey(pw, `pack.name.${numericVal}`) || tryLocalizeKey(pw, `store.pack.${numericVal}.name`) || tryLocalizeKey(pw, `pack.${numericVal}`) || "";
+      }
+      const kind = /pick|選/i.test(label) || typeStr.includes("pick") ? "pick" : typeStr.includes("pack") || aw.pack || aw.packName || label ? "pack" : "unknown";
+      out.push({
+        kind,
+        label: label || "\u734E\u52F5\u5305",
+        isTradeable,
+        isGroupReward
+      });
+    }
+    return out;
+  }
+  function normalizeEASBCSet(rawSet, pw = getPageWindow()) {
+    const rawChallenges = safeCall(rawSet, "getChallenges") ?? rawSet?.challenges;
+    const challengeList = Array.isArray(rawChallenges) ? rawChallenges : [];
+    const challengesCount = Math.max(
+      1,
+      Number(rawSet?.challengesCount ?? (challengeList.length || 1))
+    );
+    const challengesCompletedCount = Math.max(
+      0,
+      Number(rawSet?.challengesCompletedCount ?? 0)
+    );
+    const repeatabilityMode = rawSet?.repeatabilityMode;
+    const repeatable = Boolean(
+      rawSet?.repeatable || typeof repeatabilityMode === "string" && repeatabilityMode.toUpperCase() !== "NON_REPEATABLE" && repeatabilityMode.toUpperCase() !== "NONE" || typeof repeatabilityMode === "number" && repeatabilityMode > 0
+    );
+    const timesCompleted = Math.max(0, Number(rawSet?.timesCompleted ?? 0));
+    const endTimeNum = Number(rawSet?.endTime ?? 0);
+    const endTime = Number.isFinite(endTimeNum) && endTimeNum > 0 ? endTimeNum : void 0;
+    const isCompleted = Boolean(
+      safeCall(rawSet, "isCompleted") ?? rawSet?.completed ?? (challengesCompletedCount >= challengesCount && !repeatable)
+    );
+    let requiresTotw = false;
+    for (const ch of challengeList) {
+      const reqs = ch?.eligibilityRequirements;
+      if (!Array.isArray(reqs)) continue;
+      for (const el of reqs) {
+        const parsed = parseEAEligibilityRequirement(el, pw?.SBCEligibilityKey, pw?.SBCEligibilityScope);
+        if (!parsed) continue;
+        if (parsed.requirementKey === "PLAYER_RARITY" && parsed.eligibilityValues.some((v) => Number(v) === 3) || parsed.terms?.some(
+          (t) => t.requirementKey === "PLAYER_RARITY" && t.eligibilityValues.some((v) => Number(v) === 3)
+        ) || parsed.label && /\b(totw|team of the week|in-?form)\b|週黑|每週最佳/i.test(parsed.label)) {
+          requiresTotw = true;
+          break;
+        }
+      }
+      if (requiresTotw) break;
+    }
+    const awards = extractEAAwards(safeCall(rawSet, "getAwards") ?? rawSet?.awards, pw, true);
+    const estCostNum = Number(rawSet?.estimatedTotalCost);
+    return {
+      id: String(rawSet?.id ?? rawSet?.setId ?? ""),
+      name: String(rawSet?.name ?? rawSet?.title ?? "").trim() || "SBC",
+      description: typeof rawSet?.description === "string" && rawSet.description.trim() ? rawSet.description.trim() : void 0,
+      challengesCount,
+      challengesCompletedCount,
+      repeatable,
+      timesCompleted,
+      endTime,
+      isCompleted,
+      requiresTotw: requiresTotw || void 0,
+      awards,
+      estimatedTotalCost: Number.isFinite(estCostNum) && estCostNum > 0 ? estCostNum : void 0
+    };
+  }
+  function observeAsPromise(observable) {
+    return new Promise((resolve) => {
+      try {
+        const token = {};
+        observable.observe(token, (_sender, response) => {
+          try {
+            observable.unobserve?.(token);
+          } catch {
+          }
+          resolve(response);
+        });
+      } catch {
+        resolve({ success: false });
+      }
+    });
+  }
+  var RealEABridge = class {
+    constructor() {
+      __publicField(this, "isMock", false);
+      __publicField(this, "clubCache", null);
+      __publicField(this, "storageCache", null);
+      __publicField(this, "consumedItemIds", /* @__PURE__ */ new Set());
+      __publicField(this, "cacheGeneration", 0);
+      __publicField(this, "inFlightInventory", null);
+    }
+    invalidateCache() {
+      this.cacheGeneration += 1;
+      this.clubCache = null;
+      this.storageCache = null;
+      this.inFlightInventory = null;
+    }
+    removeItemsFromCache(ids) {
+      if (!ids || ids.length === 0) return;
+      const idSet = new Set(ids.filter((n) => Number.isFinite(n) && n > 0));
+      if (idSet.size === 0) return;
+      for (const id of idSet) {
+        this.consumedItemIds.add(id);
+      }
+      if (this.clubCache) {
+        this.clubCache = {
+          ...this.clubCache,
+          items: this.clubCache.items.filter((p) => !idSet.has(p.id))
+        };
+      }
+      if (this.storageCache) {
+        this.storageCache = {
+          ...this.storageCache,
+          items: this.storageCache.items.filter((p) => !idSet.has(p.id))
+        };
+      }
+    }
+    async getClubPlayers(forceRefresh = false, onProgress) {
+      if (!forceRefresh && this.clubCache && Date.now() - this.clubCache.fetchedAt < INVENTORY_CACHE_TTL_MS) {
+        const liveCached = this.clubCache.items.filter((p) => !this.consumedItemIds.has(p.id));
+        onProgress?.({
+          phase: "club",
+          fetchedCount: liveCached.length,
+          fromCache: true,
+          message: `\u4F7F\u7528\u7403\u6703\u5FEB\u53D6\uFF08${liveCached.length} \u5F35\uFF09`
+        });
+        return liveCached;
+      }
+      const pw = getPageWindow();
+      if (!pw.services?.Club?.search) return [];
+      const testCriteria = createPlayerSearchCriteria(pw, 0, false);
+      if (!testCriteria) return [];
+      markEAItemPilesDirty(pw, ["CLUB"]);
+      const startGen = this.cacheGeneration;
+      try {
+        pw.services.Club.clubDao?.resetStatsCache?.();
+        pw.services.Club.getStats?.();
+      } catch {
+      }
+      const gathered = [];
+      const seenIds = /* @__PURE__ */ new Set();
+      let offset = 0;
+      const maxPages = 45;
+      for (let page = 0; page < maxPages; page++) {
+        onProgress?.({
+          phase: "club",
+          page: page + 1,
+          fetchedCount: gathered.length,
+          message: `\u6B63\u5728\u8B80\u53D6\u7403\u6703\u5361\u6C60\uFF08\u7B2C ${page + 1} \u9801\uFF0C\u5DF2\u8B80\u53D6 ${gathered.length} \u5F35\uFF09...`
+        });
+        if (page > 0) await sleep2(randomPagePause());
+        const criteria = page === 0 ? testCriteria : createPlayerSearchCriteria(pw, offset, false);
+        if (!criteria) break;
+        const res = await observeAsPromise(pw.services.Club.search(criteria));
+        if (STOP_STATUS_CODES.has(Number(res?.status))) {
+          onProgress?.({
+            phase: "stopped",
+            page: page + 1,
+            fetchedCount: gathered.length,
+            message: `\u26A0\uFE0F EA \u8FD4\u56DE\u72C0\u614B\u78BC ${res?.status}\uFF0C\u5DF2\u5B89\u5168\u66AB\u505C\u8B80\u53D6\uFF08\u5DF2\u53D6\u5F97 ${gathered.length} \u5F35\uFF09`
+          });
+          break;
+        }
+        const items = res?.response?.items ?? [];
+        let newRawCount = 0;
+        for (const raw of items) {
+          const rawId = Number(raw?.id ?? raw?._metaData?.id ?? 0);
+          if (rawId > 0) {
+            if (seenIds.has(rawId)) continue;
+            seenIds.add(rawId);
+          }
+          newRawCount += 1;
+          if (rawId > 0 && this.consumedItemIds.has(rawId)) continue;
+          if (typeof raw?.isPlayer === "function" && !raw.isPlayer()) continue;
+          gathered.push(normalizeEAItem(raw));
+        }
+        if (!res?.success || res?.status === 400 || res?.response?.retrievedAll || res?.response?.endOfList || items.length === 0 || newRawCount === 0) {
+          break;
+        }
+        offset += items.length;
+      }
+      if (this.cacheGeneration === startGen) {
+        this.clubCache = { items: gathered, fetchedAt: Date.now() };
+      }
+      onProgress?.({
+        phase: "club",
+        fetchedCount: gathered.length,
+        message: `\u7403\u6703\u5361\u6C60\u8B80\u53D6\u5B8C\u6210\uFF08${gathered.length} \u5F35\uFF09`
+      });
+      return gathered.slice();
+    }
+    async getStoragePlayers(forceRefresh = false, onProgress) {
+      if (!forceRefresh && this.storageCache && Date.now() - this.storageCache.fetchedAt < INVENTORY_CACHE_TTL_MS) {
+        const liveCached = this.storageCache.items.filter((p) => !this.consumedItemIds.has(p.id));
+        onProgress?.({
+          phase: "storage",
+          fetchedCount: liveCached.length,
+          fromCache: true,
+          message: `\u4F7F\u7528 SBC \u5009\u5EAB\u5FEB\u53D6\uFF08${liveCached.length} \u5F35\uFF09`
+        });
+        return liveCached;
+      }
+      const pw = getPageWindow();
+      if (!pw.services?.Item?.searchStorageItems) return [];
+      const testCriteria = createPlayerSearchCriteria(pw, 0, true);
+      if (!testCriteria) return [];
+      markEAItemPilesDirty(pw, ["STORAGE"]);
+      const startGen = this.cacheGeneration;
+      const gathered = [];
+      const seenIds = /* @__PURE__ */ new Set();
+      let offset = 0;
+      for (let page = 0; page < 10; page++) {
+        onProgress?.({
+          phase: "storage",
+          page: page + 1,
+          fetchedCount: gathered.length,
+          message: `\u6B63\u5728\u8B80\u53D6 SBC \u5009\u5EAB\uFF08\u7B2C ${page + 1} \u9801\uFF0C\u5DF2\u8B80\u53D6 ${gathered.length} \u5F35\uFF09...`
+        });
+        if (page > 0) await sleep2(randomPagePause());
+        const criteria = page === 0 ? testCriteria : createPlayerSearchCriteria(pw, offset, true);
+        if (!criteria) break;
+        const res = await observeAsPromise(pw.services.Item.searchStorageItems(criteria));
+        if (STOP_STATUS_CODES.has(Number(res?.status))) {
+          onProgress?.({
+            phase: "stopped",
+            page: page + 1,
+            fetchedCount: gathered.length,
+            message: `\u26A0\uFE0F EA \u8FD4\u56DE\u72C0\u614B\u78BC ${res?.status}\uFF0C\u5DF2\u5B89\u5168\u66AB\u505C\u8B80\u53D6\u5009\u5EAB`
+          });
+          break;
+        }
+        const items = res?.response?.items ?? [];
+        let newRawCount = 0;
+        for (const raw of items) {
+          const rawId = Number(raw?.id ?? raw?._metaData?.id ?? 0);
+          if (rawId > 0) {
+            if (seenIds.has(rawId)) continue;
+            seenIds.add(rawId);
+          }
+          newRawCount += 1;
+          if (rawId > 0 && this.consumedItemIds.has(rawId)) continue;
+          if (typeof raw?.isPlayer === "function" && !raw.isPlayer()) continue;
+          gathered.push(normalizeEAItem(raw, { isStorage: true }));
+        }
+        if (!res?.success || res?.status === 400 || res?.response?.retrievedAll || res?.response?.endOfList || items.length === 0 || newRawCount === 0) {
+          break;
+        }
+        offset += items.length;
+      }
+      if (this.cacheGeneration === startGen) {
+        this.storageCache = { items: gathered, fetchedAt: Date.now() };
+      }
+      onProgress?.({
+        phase: "storage",
+        fetchedCount: gathered.length,
+        message: `SBC \u5009\u5EAB\u8B80\u53D6\u5B8C\u6210\uFF08${gathered.length} \u5F35\uFF09`
+      });
+      return gathered.slice();
+    }
+    async getUnassignedPlayers(onProgress) {
+      const pw = getPageWindow();
+      if (!pw.services?.Item?.requestUnassignedItems) return [];
+      markEAItemPilesDirty(pw, ["PURCHASED", "INBOX"]);
+      onProgress?.({
+        phase: "unassigned",
+        fetchedCount: 0,
+        message: "\u6B63\u5728\u8B80\u53D6\u672A\u5206\u914D\u5340..."
+      });
+      const res = await observeAsPromise(pw.services.Item.requestUnassignedItems());
+      const items = res?.response?.items ?? [];
+      const normalized = items.filter((r) => typeof r?.isPlayer === "function" ? r.isPlayer() : true).map((r) => normalizeEAItem(r, { isUnassigned: true })).filter((item) => !this.consumedItemIds.has(item.id));
+      onProgress?.({
+        phase: "unassigned",
+        fetchedCount: normalized.length,
+        message: `\u672A\u5206\u914D\u5340\u8B80\u53D6\u5B8C\u6210\uFF08${normalized.length} \u5F35\uFF09`
+      });
+      return normalized;
+    }
+    async getTransferPlayers() {
+      const pw = getPageWindow();
+      if (!pw.services?.Item?.requestTransferItems) return [];
+      const res = await observeAsPromise(pw.services.Item.requestTransferItems());
+      const items = res?.response?.items ?? [];
+      return items.filter((r) => typeof r?.isPlayer === "function" ? r.isPlayer() : true).map((r) => normalizeEAItem(r));
+    }
+    async getAllInventory(onProgress, forceRefresh = false) {
+      if (forceRefresh) {
+        this.invalidateCache();
+      }
+      const existing = this.inFlightInventory;
+      if (existing && existing.generation === this.cacheGeneration) {
+        if (onProgress) existing.listeners.add(onProgress);
+        try {
+          return (await existing.promise).filter((p) => !this.consumedItemIds.has(p.id));
+        } finally {
+          if (onProgress) existing.listeners.delete(onProgress);
+        }
+      }
+      const gen = this.cacheGeneration;
+      const listeners = /* @__PURE__ */ new Set();
+      if (onProgress) listeners.add(onProgress);
+      const emit = (progress) => {
+        for (const cb of Array.from(listeners)) {
+          try {
+            cb(progress);
+          } catch {
+          }
+        }
+      };
+      const run = (async () => {
+        const storage = await this.getStoragePlayers(forceRefresh, emit);
+        const unassigned = await this.getUnassignedPlayers(emit);
+        const club = await this.getClubPlayers(forceRefresh, emit);
+        const seen = /* @__PURE__ */ new Set();
+        const all = [];
+        for (const item of [...storage, ...unassigned, ...club]) {
+          if (item.id > 0) {
+            if (this.consumedItemIds.has(item.id)) continue;
+            if (seen.has(item.id)) continue;
+            seen.add(item.id);
+          }
+          all.push(item);
+        }
+        emit({
+          phase: "done",
+          fetchedCount: all.length,
+          message: `\u5361\u6C60\u8B80\u53D6\u5B8C\u6210\uFF1A\u5171 ${all.length} \u5F35\uFF08\u7403\u6703 ${club.length} \xB7 \u5009\u5EAB ${storage.length} \xB7 \u672A\u5206\u914D ${unassigned.length}\uFF09`
+        });
+        return all;
+      })();
+      const entry = { generation: gen, promise: run, listeners };
+      this.inFlightInventory = entry;
+      try {
+        return (await run).slice();
+      } finally {
+        if (this.inFlightInventory === entry) {
+          this.inFlightInventory = null;
+        }
+      }
+    }
+    async getActiveSquadPlayerIds() {
+      const ids = /* @__PURE__ */ new Set();
+      const pw = getPageWindow();
+      try {
+        const persona = pw.services?.User?.getUser?.()?.getSelectedPersona?.();
+        const activeSquad = pw.repositories?.Squad?.squads?.get?.(persona)?.get?.(pw.services?.Squad?.activeSquad);
+        activeSquad?.getPlayers?.()?.forEach((slot) => {
+          const id = Number(slot?.item?.id ?? slot?._item?.id ?? 0);
+          if (id > 0) ids.add(id);
+        });
+      } catch {
+      }
+      return ids;
+    }
+    async getStorageCapacity() {
+      const storage = await this.getStoragePlayers();
+      return { used: storage.length, max: 100 };
+    }
+    resolveCurrentRawChallenge() {
+      const pw = getPageWindow();
+      try {
+        const root = pw._appMain?._rootViewController ?? safeCall(pw.getAppMain?.(), "getRootViewController");
+        if (!root) return null;
+        const stack = [root];
+        const seen = /* @__PURE__ */ new Set();
+        let foundSet = null;
+        for (let steps = 0; stack.length && steps < 400; steps++) {
+          const ctrl = stack.pop();
+          if (!ctrl || seen.has(ctrl)) continue;
+          seen.add(ctrl);
+          const ctrlSet = ctrl._sbcSet ?? ctrl.sbcSet ?? ctrl._set ?? ctrl.set;
+          if (ctrlSet && typeof ctrlSet === "object" && (ctrlSet.awards || ctrlSet.challengesCount || ctrlSet.name)) {
+            foundSet = ctrlSet;
+          }
+          const vm = safeCall(ctrl, "getViewModel") ?? ctrl._viewModel;
+          const isOneClick = vm && typeof vm.selectItem === "function" && typeof vm.getSelectionLimit === "function";
+          if (isOneClick && safeCall(ctrl, "isViewDisplayed") !== false) {
+            const ch2 = ctrl._challenge ?? ctrl.challenge ?? vm.challenge ?? vm._challenge;
+            if (ch2) return { challenge: ch2, workAreaCtrl: ctrl, sbcSet: ctrlSet ?? foundSet };
+          }
+          const ch = ctrl._challenge ?? ctrl.challenge ?? vm?.challenge;
+          if (ch && (ch.eligibilityRequirements || typeof ch.scoreRequirement === "number")) {
+            return { challenge: ch, sbcSet: ctrlSet ?? foundSet };
+          }
+          for (const next of [
+            ctrl.currentController,
+            ctrl.rightController,
+            ctrl.leftController,
+            ctrl.presentedViewController,
+            ...Array.isArray(ctrl.childViewControllers) ? ctrl.childViewControllers : []
+          ]) {
+            if (next && !seen.has(next)) stack.push(next);
+          }
+        }
+      } catch {
+      }
+      return null;
+    }
+    async getCurrentChallenge() {
+      const pw = getPageWindow();
+      const resolved = this.resolveCurrentRawChallenge();
+      if (!resolved?.challenge) return null;
+      const raw = resolved.challenge;
+      const matchesSet = (candidateSet2) => {
+        if (!candidateSet2 || typeof candidateSet2 !== "object") return false;
+        const rawSetId = raw.setId ?? raw.sbcSetId;
+        if (rawSetId !== void 0 && candidateSet2.id !== void 0) {
+          return String(rawSetId) === String(candidateSet2.id);
+        }
+        const chList = safeCall(candidateSet2, "getChallenges") ?? candidateSet2.challenges;
+        if (Array.isArray(chList) && chList.length > 0 && raw.id !== void 0) {
+          return chList.some((c) => String(c?.id ?? "") === String(raw.id));
+        }
+        return true;
+      };
+      const candidateSet = resolved.sbcSet ?? raw.sbcSet ?? raw.set ?? (matchesSet(pw.__FC27E_CURRENT_SBC_SET__) ? pw.__FC27E_CURRENT_SBC_SET__ : null);
+      const parentSet = candidateSet && matchesSet(candidateSet) ? candidateSet : null;
+      const setSummary = parentSet ? normalizeEASBCSet(parentSet, pw) : null;
+      const challengeAwards = extractEAAwards(safeCall(raw, "getAwards") ?? raw.awards, pw, false);
+      const mergedAwards = setSummary && setSummary.awards.length > 0 ? setSummary.awards : challengeAwards;
+      const sharedMeta = {
+        setName: setSummary?.name ?? (typeof raw.setName === "string" && raw.setName.trim() ? raw.setName.trim() : void 0),
+        description: (typeof raw.description === "string" && raw.description.trim() ? raw.description.trim() : void 0) ?? setSummary?.description,
+        awards: mergedAwards.length > 0 ? mergedAwards : void 0,
+        repeatable: setSummary?.repeatable ?? (typeof raw.repeatable === "boolean" ? raw.repeatable : void 0),
+        timesCompleted: setSummary?.timesCompleted ?? (typeof raw.timesCompleted === "number" ? raw.timesCompleted : void 0),
+        challengesCount: setSummary?.challengesCount,
+        endTime: (typeof raw.endTime === "number" && raw.endTime > 0 ? raw.endTime : void 0) ?? setSummary?.endTime
+      };
+      const targetScoreNum = Number(raw.scoreRequirement ?? raw.targetScore);
+      if (raw.isStreamlined || raw.challengeType === "STREAMLINED" || resolved.workAreaCtrl || Number.isFinite(targetScoreNum) && targetScoreNum > 0) {
+        const vm = safeCall(resolved.workAreaCtrl, "getViewModel") ?? resolved.workAreaCtrl?._viewModel;
+        const limit = Number(
+          safeCall(vm, "getSelectionLimit") ?? raw.maxSubmitBatch ?? 15
+        );
+        const streamlined = {
+          kind: "streamlined",
+          id: String(raw.id ?? raw.challengeId ?? "streamlined-current"),
+          name: String(raw.name ?? "Streamlined SBC"),
+          ...sharedMeta,
+          targetScore: Number.isFinite(targetScoreNum) && targetScoreNum > 0 ? targetScoreNum : 1e3,
+          currentScore: Number(raw.submittedScore ?? raw.currentScore ?? raw.progressScore ?? 0),
+          minRating: typeof raw.minRating === "number" ? raw.minRating : void 0,
+          maxRating: typeof raw.maxRating === "number" ? raw.maxRating : void 0,
+          maxSubmitBatch: Number.isFinite(limit) && limit > 0 ? limit : 15,
+          rawChallenge: { raw, workAreaCtrl: resolved.workAreaCtrl }
+        };
+        return streamlined;
+      }
+      const rawPlayers = Array.isArray(safeCall(raw.squad, "getPlayers")) ? safeCall(raw.squad, "getPlayers").slice(0, 11) : Array.isArray(raw.squad?._players) ? raw.squad._players.slice(0, 11) : [];
+      const brickSet = new Set(
+        Array.isArray(raw.squad?.simpleBrickIndices) ? raw.squad.simpleBrickIndices.map(Number).filter((n) => Number.isFinite(n) && n >= 0 && n < 11) : []
+      );
+      rawPlayers.forEach((slot, idx) => {
+        if (safeCall(slot, "isBrick") === true || slot?.isBrick === true || slot?.requirement && pw.SBCPlayerRequirementType?.DEFAULT !== void 0 && slot.requirement.playerType !== void 0 && slot.requirement.playerType !== pw.SBCPlayerRequirementType.DEFAULT) {
+          brickSet.add(idx);
+        }
+      });
+      const brickIndices = Array.from(brickSet).sort((a, b) => a - b);
+      const generalPositions = Array.isArray(raw.squad?._formation?.generalPositions) ? raw.squad._formation.generalPositions : [];
+      const formation = generalPositions.map(
+        (pos, idx) => brickSet.has(idx) ? "BRICK" : normalizePositionCode(pos)
+      );
+      while (formation.length < 11) formation.push("CM");
+      const existingPlayers = rawPlayers.map((slot) => {
+        const it = safeCall(slot, "getItem") ?? slot?._item ?? slot?.item;
+        return it && Number(it.id ?? 0) > 0 ? normalizeEAItem(it) : null;
+      });
+      while (existingPlayers.length < 11) existingPlayers.push(null);
+      const normalizeClub = (clubId) => {
+        const linked = safeCall(pw.repositories?.TeamConfig, "getLinkedTeam", clubId);
+        return typeof linked === "number" && Number.isFinite(linked) && linked > 0 ? linked : clubId;
+      };
+      const constraints = [];
+      for (const el of raw.eligibilityRequirements ?? []) {
+        const parsed = parseEAEligibilityRequirement(
+          el,
+          pw.SBCEligibilityKey,
+          pw.SBCEligibilityScope,
+          normalizeClub
+        );
+        if (parsed) constraints.push(parsed);
+      }
+      const opRaw = String(raw.eligibilityOperation ?? "AND").toUpperCase();
+      const eligibilityOperation = opRaw === "OR" || opRaw === "1" ? "OR" : "AND";
+      const trad = {
+        kind: "traditional",
+        id: String(raw.id ?? raw.challengeId ?? "traditional-current"),
+        name: String(raw.name ?? "SBC Challenge"),
+        ...sharedMeta,
+        formationName: String(raw.squad?._formation?.name ?? "4-3-3"),
+        formation,
+        brickIndices,
+        existingPlayers,
+        constraints,
+        eligibilityOperation,
+        rawChallenge: raw
+      };
+      return trad;
+    }
+    syncSBCSquadViews(pw, rawChallenge) {
+      try {
+        const controllers = collectMountedControllers(pw);
+        for (const ctrl of controllers) {
+          const clsName = String(ctrl?.className ?? ctrl?.constructor?.name ?? "");
+          const isSbcView = pw.UTSBCSquadSplitViewController && ctrl instanceof pw.UTSBCSquadSplitViewController || pw.UTSBCSquadOverviewViewController && ctrl instanceof pw.UTSBCSquadOverviewViewController || pw.UTSBCSquadDetailPanelViewController && ctrl instanceof pw.UTSBCSquadDetailPanelViewController || /SBCSquad/i.test(clsName);
+          if (!isSbcView) continue;
+          if (typeof ctrl.updateSquad === "function") {
+            safeCall(ctrl, "updateSquad", rawChallenge?.squad);
+          }
+          if (typeof ctrl.updateView === "function") {
+            safeCall(ctrl, "updateView");
+          } else if (typeof ctrl.renderView === "function") {
+            safeCall(ctrl, "renderView");
+          } else if (typeof ctrl.refresh === "function") {
+            safeCall(ctrl, "refresh");
+          }
+          const view = safeCall(ctrl, "getView") ?? ctrl._view;
+          if (view && typeof view.render === "function" && /DetailPanel/i.test(clsName)) {
+            safeCall(view, "render", rawChallenge);
+          }
+        }
+      } catch {
+      }
+    }
+    async saveTraditionalSquad(challenge, squad) {
+      const pw = getPageWindow();
+      const raw = challenge.rawChallenge;
+      if (!raw?.squad || !pw.services?.SBC?.saveChallenge) {
+        return { success: false, message: "\u627E\u4E0D\u5230 EA SBC \u670D\u52D9\u5BE6\u4F8B" };
+      }
+      try {
+        const rawItems = squad.map((p) => p ? p.rawRef ?? null : null);
+        raw.squad.removeAllItems?.();
+        raw.squad.setPlayers?.(rawItems, true);
+        const saveRes = await observeAsPromise(pw.services.SBC.saveChallenge(raw));
+        if (!saveRes?.success) {
+          return { success: false, message: "EA \u5132\u5B58 SBC \u9663\u5BB9\u5931\u6557" };
+        }
+        const savedIds = squad.filter((p) => Boolean(p && p.id > 0)).map((p) => p.id);
+        recordSavedSBCSquad(pw, challenge.id, savedIds);
+        let reloadedSquad = raw.squad;
+        if (pw.services.SBC.loadChallengeData) {
+          const reloadRes = await observeAsPromise(pw.services.SBC.loadChallengeData(raw));
+          if (reloadRes?.response?.squad) {
+            reloadedSquad = reloadRes.response.squad;
+          }
+        }
+        safeCall(raw.onDataChange, "notify", { squad: reloadedSquad });
+        safeCall(raw.squad?.onDataChange, "notify", reloadedSquad);
+        this.syncSBCSquadViews(pw, raw);
+        return { success: true, message: "\u5DF2\u6210\u529F\u586B\u5165\u4E26\u5132\u5B58 SBC \u9663\u5BB9\uFF08\u8ACB\u65BC\u539F\u756B\u9762\u624B\u52D5\u6309 Submit \u63D0\u4EA4\uFF09" };
+      } catch (err) {
+        return { success: false, message: `\u5132\u5B58\u932F\u8AA4\uFF1A${String(err)}` };
+      }
+    }
+    async submitStreamlinedItems(challenge, items) {
+      const pw = getPageWindow();
+      const wrapped = challenge.rawChallenge;
+      const raw = wrapped?.raw ?? wrapped;
+      const workAreaCtrl = wrapped?.workAreaCtrl;
+      try {
+        const vm = safeCall(workAreaCtrl, "getViewModel") ?? workAreaCtrl?._viewModel;
+        if (vm && typeof vm.selectItem === "function") {
+          if (typeof vm.clearSelection === "function") safeCall(vm, "clearSelection");
+          else if (typeof vm.deselectAll === "function") safeCall(vm, "deselectAll");
+          else if (typeof vm.resetSelection === "function") safeCall(vm, "resetSelection");
+          const selectedIds = [];
+          for (const it of items) {
+            if (it.rawRef) {
+              safeCall(vm, "selectItem", it.rawRef);
+              if (it.id > 0) selectedIds.push(it.id);
+            }
+          }
+          recordSavedSBCSquad(pw, challenge.id, selectedIds);
+          safeCall(workAreaCtrl, "refresh");
+          safeCall(workAreaCtrl, "updateView");
+          safeCall(workAreaCtrl, "renderView");
+          return {
+            success: true,
+            newScore: challenge.currentScore,
+            message: `\u5DF2\u55BA EA \u756B\u9762\u52FE\u9078 ${selectedIds.length} \u4F4D\u7403\u54E1\uFF0C\u8ACB\u81EA\u884C\u6AA2\u67E5\u5F8C\u6309\u63D0\u4EA4`
+          };
+        }
+        if (pw.services?.SBC?.submitStreamlinedChallenge && raw) {
+          const itemIds = items.map((i) => i.id);
+          const res = await observeAsPromise(
+            pw.services.SBC.submitStreamlinedChallenge(raw, itemIds)
+          );
+          if (res?.success) {
+            this.removeItemsFromCache(itemIds);
+            this.invalidateCache();
+            safeCall(workAreaCtrl, "refresh");
+            safeCall(workAreaCtrl, "updateView");
+            await this.syncMainView({ movedDestinations: ["storage", "club"], movedIds: itemIds });
+            const newScore = Number(res?.response?.currentScore ?? challenge.currentScore);
+            return { success: true, newScore, message: "Streamlined SBC \u5DF2\u63D0\u4EA4\u9032\u5EA6\u4E26\u540C\u6B65\u4E3B\u4ECB\u9762" };
+          }
+        }
+        return {
+          success: false,
+          newScore: challenge.currentScore,
+          message: "\u8ACB\u55BA EA \u539F\u751F Streamlined \u756B\u9762\u78BA\u8A8D\u5DF2\u9078\u7403\u54E1\u5F8C\u624B\u52D5\u63D0\u4EA4"
+        };
+      } catch (err) {
+        return {
+          success: false,
+          newScore: challenge.currentScore,
+          message: `\u64CD\u4F5C\u932F\u8AA4\uFF1A${String(err)}`
+        };
+      }
+    }
+    async moveItem(item, destination) {
+      const pw = getPageWindow();
+      if (!pw.services?.Item?.move || !item.rawRef) {
+        return { success: false, message: "\u627E\u4E0D\u5230 EA Item.move \u670D\u52D9" };
+      }
+      const ItemPile = pw.ItemPile ?? { CLUB: 7, TRANSFER: 5, STORAGE: 11 };
+      const pile = destination === "storage" ? ItemPile.STORAGE ?? 11 : destination === "transfer" ? ItemPile.TRANSFER ?? 5 : ItemPile.CLUB ?? 7;
+      try {
+        pw.__FC27E_INTERNAL_MOVE_DEPTH__ = (Number(pw.__FC27E_INTERNAL_MOVE_DEPTH__) || 0) + 1;
+        let moveObservable;
+        try {
+          moveObservable = pw.services.Item.move(item.rawRef, pile);
+        } finally {
+          pw.__FC27E_INTERNAL_MOVE_DEPTH__ = Math.max(
+            0,
+            (Number(pw.__FC27E_INTERNAL_MOVE_DEPTH__) || 1) - 1
+          );
+        }
+        const res = await observeAsPromise(moveObservable);
+        if (res?.success) {
+          this.invalidateCache();
+          const destPile = destination === "storage" ? "STORAGE" : destination === "transfer" ? "TRANSFER" : "CLUB";
+          markEAItemPilesDirty(pw, ["PURCHASED", "INBOX", destPile], true);
+        }
+        return {
+          success: Boolean(res?.success),
+          message: res?.success ? "\u5DF2\u79FB\u52D5" : "\u79FB\u52D5\u5931\u6557"
+        };
+      } catch (err) {
+        return { success: false, message: String(err) };
+      }
+    }
+    /**
+     * Moves multiple items to the same destination in one native EA `services.Item.move(items[], pile)`
+     * request (matching EA's own "Send All to Club / Storage" call), falling back per-item if EA
+     * rejects the batch so partial progress still succeeds cleanly.
+     */
+    async moveItemsBatch(items, destination) {
+      const valid = items.filter((it) => Boolean(it.rawRef));
+      if (valid.length === 0) {
+        return { success: false, movedIds: [], message: "\u627E\u4E0D\u5230\u53EF\u79FB\u52D5\u7684 EA \u5361\u7247\u53C3\u7167" };
+      }
+      if (valid.length === 1) {
+        const single = await this.moveItem(valid[0], destination);
+        return {
+          success: single.success,
+          movedIds: single.success ? [valid[0].id] : [],
+          message: single.message
+        };
+      }
+      const pw = getPageWindow();
+      if (!pw.services?.Item?.move) {
+        return { success: false, movedIds: [], message: "\u627E\u4E0D\u5230 EA Item.move \u670D\u52D9" };
+      }
+      const ItemPile = pw.ItemPile ?? { CLUB: 7, TRANSFER: 5, STORAGE: 11 };
+      const pile = destination === "storage" ? ItemPile.STORAGE ?? 11 : destination === "transfer" ? ItemPile.TRANSFER ?? 5 : ItemPile.CLUB ?? 7;
+      try {
+        pw.__FC27E_INTERNAL_MOVE_DEPTH__ = (Number(pw.__FC27E_INTERNAL_MOVE_DEPTH__) || 0) + 1;
+        let moveObservable;
+        try {
+          moveObservable = pw.services.Item.move(
+            valid.map((it) => it.rawRef),
+            pile
+          );
+        } finally {
+          pw.__FC27E_INTERNAL_MOVE_DEPTH__ = Math.max(
+            0,
+            (Number(pw.__FC27E_INTERNAL_MOVE_DEPTH__) || 1) - 1
+          );
+        }
+        const res = await observeAsPromise(moveObservable);
+        if (res?.success) {
+          this.invalidateCache();
+          const destPile = destination === "storage" ? "STORAGE" : destination === "transfer" ? "TRANSFER" : "CLUB";
+          markEAItemPilesDirty(pw, ["PURCHASED", "INBOX", destPile], true);
+          return {
+            success: true,
+            movedIds: valid.map((it) => it.id),
+            message: `\u5DF2\u6279\u6B21\u79FB\u52D5 ${valid.length} \u5F35\u5361`
+          };
+        }
+      } catch {
+      }
+      const movedIds = [];
+      for (const it of valid) {
+        const r = await this.moveItem(it, destination);
+        if (r.success) movedIds.push(it.id);
+      }
+      return {
+        success: movedIds.length > 0,
+        movedIds,
+        message: movedIds.length > 0 ? `\u5DF2\u79FB\u52D5 ${movedIds.length}/${valid.length} \u5F35\u5361` : "\u6279\u6B21\u8207\u55AE\u5F35\u79FB\u52D5\u5747\u5931\u6557"
+      };
+    }
+    /**
+     * Synchronizes EA Companion Web App's native main view (Unassigned / Pack Reveal,
+     * Detail panel, Transfer List, SBC Storage / Club, Home Unassigned Tile) after plugin
+     * item moves so moved cards disappear immediately from EA's UI without manually leaving
+     * and re-entering the screen.
+     */
+    async syncMainView(options = {}) {
+      const pw = getPageWindow();
+      markEAItemPilesDirty(pw, ["PURCHASED", "INBOX", "STORAGE", "CLUB", "TRANSFER"], true);
+      await sleep2(80);
+      const controllers = collectMountedControllers(pw);
+      const dests = new Set(options.movedDestinations ?? ["storage", "club", "transfer"]);
+      const movedIdSet = new Set(options.movedIds ?? []);
+      const refreshedCtrls = /* @__PURE__ */ new Set();
+      let refreshedUnassigned = false;
+      for (const ctrl of controllers) {
+        if (refreshedCtrls.has(ctrl)) continue;
+        const clsName = String(ctrl?.className ?? ctrl?.constructor?.name ?? "");
+        const isDetailCtrl = pw.UTItemDetailsViewController && ctrl instanceof pw.UTItemDetailsViewController || /ItemDetails/i.test(clsName);
+        if (isDetailCtrl && movedIdSet.size > 0) {
+          try {
+            const shownItem = safeCall(ctrl, "getItem") ?? ctrl._item ?? ctrl.item;
+            const shownId = Number(shownItem?.id ?? 0);
+            if (shownId > 0 && movedIdSet.has(shownId)) {
+              if (typeof ctrl.clear === "function") ctrl.clear();
+              else if (typeof ctrl.reset === "function") ctrl.reset();
+              else if (typeof ctrl.setItem === "function") ctrl.setItem(null);
+              refreshedCtrls.add(ctrl);
+            }
+          } catch {
+          }
+          continue;
+        }
+        const isUnassignedSplit = pw.UTUnassignedItemsSplitViewController && ctrl instanceof pw.UTUnassignedItemsSplitViewController || /Unassigned.*Split/i.test(clsName);
+        const targetCtrl = isUnassignedSplit && (ctrl.listViewController || ctrl._listViewController) ? ctrl.listViewController || ctrl._listViewController : ctrl;
+        if (refreshedCtrls.has(targetCtrl)) continue;
+        const targetClsName = String(targetCtrl?.className ?? targetCtrl?.constructor?.name ?? "");
+        const isUnassignedCtrl = pw.UTUnassignedItemsViewController && targetCtrl instanceof pw.UTUnassignedItemsViewController || typeof targetCtrl.getUnassignedItems === "function" || typeof targetCtrl._getUnassignedItems === "function" || /Unassigned|StoreReveal|PackReveal/i.test(targetClsName);
+        if (isUnassignedCtrl && !/Split/i.test(targetClsName)) {
+          refreshedUnassigned = true;
+          refreshedCtrls.add(targetCtrl);
+          try {
+            if (typeof targetCtrl.getUnassignedItems === "function") {
+              targetCtrl.getUnassignedItems();
+            } else if (typeof targetCtrl._getUnassignedItems === "function") {
+              targetCtrl._getUnassignedItems();
+            } else if (typeof targetCtrl.viewmodel?.requestUnassignedItems === "function") {
+              const res = await observeAsPromise(targetCtrl.viewmodel.requestUnassignedItems());
+              const view = safeCall(targetCtrl, "getView") ?? targetCtrl._view;
+              if (view) {
+                safeCall(view, "setInteractionState", true);
+                if (res?.success !== false) {
+                  safeCall(targetCtrl, "renderView");
+                  safeCall(targetCtrl.onDataChange, "notify");
+                }
+              }
+            } else if (typeof targetCtrl.refreshList === "function") {
+              targetCtrl.refreshList();
+            }
+          } catch {
+          }
+          continue;
+        }
+        const isTransferCtrl = pw.UTTransferListViewController && ctrl instanceof pw.UTTransferListViewController || /TransferList/i.test(clsName) && typeof ctrl.refreshList === "function";
+        if (isTransferCtrl && dests.has("transfer")) {
+          refreshedCtrls.add(ctrl);
+          try {
+            ctrl.refreshList?.();
+          } catch {
+          }
+          continue;
+        }
+        const isStorageOrClubCtrl = pw.UTClubSearchResultsViewController && ctrl instanceof pw.UTClubSearchResultsViewController || /Storage|ClubSearch|ClubItems/i.test(clsName);
+        if (isStorageOrClubCtrl && (dests.has("storage") || dests.has("club"))) {
+          refreshedCtrls.add(ctrl);
+          try {
+            if (typeof ctrl.refreshList === "function") ctrl.refreshList();
+            else if (typeof ctrl.reloadItems === "function") ctrl.reloadItems();
+            else if (typeof ctrl._requestItems === "function") ctrl._requestItems();
+          } catch {
+          }
+        }
+      }
+      if (!refreshedUnassigned && pw.services?.Item?.requestUnassignedItems) {
+        try {
+          const res = await observeAsPromise(pw.services.Item.requestUnassignedItems());
+          const remaining = Array.isArray(res?.response?.items) ? res.response.items.length : null;
+          if (remaining !== null) {
+            for (const ctrl of controllers) {
+              const view = safeCall(ctrl, "getView") ?? ctrl._view;
+              const tile = view?._unassignedTile ?? view?.unassignedTile ?? ctrl?._unassignedTile;
+              if (tile && typeof tile.setNumberOfItems === "function") {
+                safeCall(tile, "setNumberOfItems", remaining);
+              }
+            }
+          }
+        } catch {
+        }
+      }
+    }
+    notify(message, type = "info") {
+      const pw = getPageWindow();
+      try {
+        if (pw.services?.Notification?.queue && pw.UINotificationType) {
+          const map = {
+            info: pw.UINotificationType.NEUTRAL,
+            success: pw.UINotificationType.POSITIVE,
+            warning: pw.UINotificationType.NEUTRAL,
+            error: pw.UINotificationType.NEGATIVE
+          };
+          pw.services.Notification.queue([message, map[type]]);
+        }
+      } catch {
+      }
+    }
+  };
+  function createPlayerSearchCriteria(pw, offset, forStorage) {
+    let criteria = null;
+    try {
+      if (forStorage) {
+        criteria = pw?.UTSearchCriteriaDTO ? new pw.UTSearchCriteriaDTO() : pw?.UTItemSearchViewModel ? new pw.UTItemSearchViewModel().searchCriteria : pw?.UTBucketedItemSearchViewModel ? new pw.UTBucketedItemSearchViewModel().searchCriteria : null;
+      } else {
+        criteria = pw?.UTItemSearchViewModel ? new pw.UTItemSearchViewModel().searchCriteria : pw?.UTBucketedItemSearchViewModel ? new pw.UTBucketedItemSearchViewModel().searchCriteria : pw?.UTSearchCriteriaDTO ? new pw.UTSearchCriteriaDTO() : null;
+      }
+    } catch {
+      criteria = null;
+    }
+    if (!criteria) return null;
+    criteria.count = BATCH_SIZE;
+    criteria.offset = offset;
+    if (!forStorage) {
+      if (pw?.SearchType?.PLAYER !== void 0) {
+        criteria.type = pw.SearchType.PLAYER;
+      } else if (!criteria.type) {
+        criteria.type = "player";
+      }
+      if (pw?.SearchSortType?.RATING !== void 0 && !criteria.sortBy) {
+        criteria.sortBy = pw.SearchSortType.RATING;
+      }
+      if (pw?.SearchSortOrder?.ASCENDING !== void 0 && !criteria.sort) {
+        criteria.sort = pw.SearchSortOrder.ASCENDING;
+      }
+    }
+    return criteria;
+  }
+  function markEAItemPilesDirty(pw, piles, resetUnassignedRepo = false) {
+    const fallbackCodes = {
+      TRANSFER: 5,
+      PURCHASED: 6,
+      CLUB: 7,
+      STORAGE: 11
+    };
+    const repo = pw?.repositories?.Item;
+    if (repo && typeof repo.setDirty === "function") {
+      for (const key of piles) {
+        const code = pw?.ItemPile?.[key] ?? fallbackCodes[key];
+        if (code !== void 0) {
+          try {
+            repo.setDirty(code);
+          } catch {
+          }
+        }
+      }
+    }
+    if (resetUnassignedRepo) {
+      try {
+        pw?.services?.Item?.itemDao?.itemRepo?.unassigned?.reset?.();
+      } catch {
+      }
+    }
+  }
+  function collectMountedControllers(pw) {
+    const mounted = [];
+    const seen = /* @__PURE__ */ new Set();
+    const pushNext = (stack, ctrl) => {
+      if (ctrl && typeof ctrl === "object" && !seen.has(ctrl)) {
+        stack.push(ctrl);
+      }
+    };
+    const traverse = (start) => {
+      if (!start) return;
+      const stack = [start];
+      for (let steps = 0; stack.length && steps < 400; steps++) {
+        const ctrl = stack.pop();
+        if (!ctrl || seen.has(ctrl)) continue;
+        seen.add(ctrl);
+        const view = safeCall(ctrl, "getView") ?? ctrl._view;
+        if (view) {
+          const rootEl = safeCall(view, "getRootElement") ?? view.__root;
+          if (!rootEl || rootEl.isConnected !== false) {
+            mounted.push(ctrl);
+          }
+        }
+        pushNext(stack, safeCall(ctrl, "getPresentedViewController"));
+        pushNext(stack, ctrl.presentedViewController);
+        pushNext(stack, ctrl._presentedViewController);
+        pushNext(stack, safeCall(ctrl, "getCurrentViewController"));
+        pushNext(stack, ctrl.currentViewController);
+        pushNext(stack, ctrl._currentViewController);
+        pushNext(stack, safeCall(ctrl, "getCurrentController"));
+        pushNext(stack, ctrl.currentController);
+        pushNext(stack, ctrl._currentController);
+        pushNext(stack, ctrl.listViewController);
+        pushNext(stack, ctrl._listViewController);
+        pushNext(stack, ctrl.leftController);
+        pushNext(stack, ctrl._leftController);
+        pushNext(stack, ctrl.rightController);
+        pushNext(stack, ctrl._rightController);
+        pushNext(stack, ctrl.detailViewController);
+        pushNext(stack, ctrl._detailViewController);
+        const children = (Array.isArray(ctrl.childViewControllers) ? ctrl.childViewControllers : null) ?? (Array.isArray(ctrl._childViewControllers) ? ctrl._childViewControllers : null);
+        if (children) {
+          for (const ch of children) pushNext(stack, ch);
+        }
+      }
+    };
+    try {
+      const root = safeCall(pw?.getAppMain?.(), "getRootViewController") ?? pw?._appMain?._rootViewController;
+      const presented = safeCall(root, "getPresentedViewController") ?? root?.presentedViewController;
+      const currentView = safeCall(presented, "getCurrentViewController") ?? presented?.currentViewController;
+      const active = safeCall(currentView, "getCurrentController") ?? currentView?.currentController;
+      if (active) traverse(active);
+      if (root) traverse(root);
+    } catch {
+    }
+    return mounted;
+  }
+  function findMethodOwner(rootObj, method) {
+    let cur = rootObj;
+    let depth = 0;
+    while (cur && cur !== Object.prototype && depth < 6) {
+      if (Object.prototype.hasOwnProperty.call(cur, method)) {
+        try {
+          const desc = Object.getOwnPropertyDescriptor(cur, method);
+          if (desc && typeof desc.value === "function") return cur;
+        } catch {
+          return null;
+        }
+      }
+      cur = Object.getPrototypeOf(cur);
+      depth += 1;
+    }
+    return null;
+  }
+  function discoverMethodNames(rootObj, pattern) {
+    const names = /* @__PURE__ */ new Set();
+    let cur = rootObj;
+    let depth = 0;
+    while (cur && cur !== Object.prototype && depth < 6) {
+      for (const key of Object.getOwnPropertyNames(cur)) {
+        if (key === "constructor" || key.startsWith("__fc27eHooked_")) continue;
+        if (!pattern.test(key)) continue;
+        try {
+          const desc = Object.getOwnPropertyDescriptor(cur, key);
+          if (desc && typeof desc.value === "function") {
+            names.add(key);
+          }
+        } catch {
+        }
+      }
+      cur = Object.getPrototypeOf(cur);
+      depth += 1;
+    }
+    return Array.from(names);
+  }
+  function extractItemIdsFromArg(arg) {
+    const ids = /* @__PURE__ */ new Set();
+    const addId = (val) => {
+      const n = Number(val);
+      if (Number.isFinite(n) && n > 0) ids.add(n);
+    };
+    const visit = (entry) => {
+      if (entry == null) return;
+      if (typeof entry === "number") {
+        addId(entry);
+        return;
+      }
+      if (Array.isArray(entry)) {
+        for (const el of entry) visit(el);
+        return;
+      }
+      if (typeof entry === "object") {
+        addId(entry._item?.id ?? entry.item?.id ?? entry.id);
+      }
+    };
+    visit(arg);
+    return Array.from(ids);
+  }
+  function recordSavedSBCSquad(pw, challengeId, ids) {
+    const cleanIds = Array.from(new Set(ids.filter((n) => Number.isFinite(n) && n > 0)));
+    if (!pw.__FC27E_SAVED_SBC_SQUADS__) {
+      pw.__FC27E_SAVED_SBC_SQUADS__ = /* @__PURE__ */ new Map();
+    }
+    const store = pw.__FC27E_SAVED_SBC_SQUADS__;
+    const key = challengeId !== void 0 && challengeId !== null ? String(challengeId) : "";
+    if (cleanIds.length === 0) {
+      if (key) store.delete(key);
+      return;
+    }
+    if (key) store.set(key, cleanIds);
+    store.set("__last__", cleanIds);
+  }
+  function getSavedSBCSquadIds(pw, challengeId) {
+    const store = pw?.__FC27E_SAVED_SBC_SQUADS__;
+    if (!store) return [];
+    const key = challengeId !== void 0 && challengeId !== null ? String(challengeId) : "";
+    if (key && store.has(key)) return (store.get(key) ?? []).slice();
+    return (store.get("__last__") ?? []).slice();
+  }
+  function clearSavedSBCSquad(pw, challengeId) {
+    const store = pw?.__FC27E_SAVED_SBC_SQUADS__;
+    if (!store) return;
+    const key = challengeId !== void 0 && challengeId !== null ? String(challengeId) : "";
+    if (key) store.delete(key);
+    store.delete("__last__");
+  }
+  function extractItemIdsFromPayload(payload) {
+    const ids = /* @__PURE__ */ new Set();
+    const addId = (val) => {
+      const n = Number(val);
+      if (Number.isFinite(n) && n > 0) ids.add(n);
+    };
+    let parsed = payload;
+    if (typeof payload === "string") {
+      const trimmed = payload.trim();
+      if (!trimmed || trimmed[0] !== "{" && trimmed[0] !== "[") return [];
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch {
+        return [];
+      }
+    }
+    const visit = (node, depth) => {
+      if (!node || depth > 5) return;
+      if (Array.isArray(node)) {
+        for (const el of node) visit(el, depth + 1);
+        return;
+      }
+      if (typeof node !== "object") return;
+      if (node.itemData && typeof node.itemData === "object") {
+        addId(node.itemData.id);
+      }
+      if (Array.isArray(node.itemIds)) {
+        for (const id of node.itemIds) addId(id);
+      }
+      if (Array.isArray(node.players)) {
+        for (const p of node.players) {
+          if (typeof p === "number") addId(p);
+          else visit(p, depth + 1);
+        }
+      }
+      if (Array.isArray(node.squad)) {
+        visit(node.squad, depth + 1);
+      }
+      if (Array.isArray(node.items)) {
+        for (const it of node.items) {
+          if (typeof it === "number") addId(it);
+          else if (it && typeof it === "object") addId(it.id ?? it.itemData?.id);
+        }
+      }
+      if (Array.isArray(node.removedItems)) {
+        for (const it of node.removedItems) {
+          if (typeof it === "number") addId(it);
+          else if (it && typeof it === "object") addId(it.id ?? it.itemData?.id);
+        }
+      }
+      if (Array.isArray(node.selectedItems)) {
+        for (const it of node.selectedItems) {
+          if (typeof it === "number") addId(it);
+          else if (it && typeof it === "object") addId(it.id ?? it.itemData?.id);
+        }
+      }
+    };
+    visit(parsed, 0);
+    return Array.from(ids);
+  }
+  function extractSubmittedPlayerIds(args, pw) {
+    const ids = /* @__PURE__ */ new Set();
+    let challengeId;
+    const addId = (val) => {
+      const n = Number(val);
+      if (Number.isFinite(n) && n > 0) ids.add(n);
+    };
+    for (const arg of args) {
+      if (arg == null) continue;
+      if (Array.isArray(arg)) {
+        for (const id of extractItemIdsFromArg(arg)) ids.add(id);
+        continue;
+      }
+      if (typeof arg === "object") {
+        if (challengeId === void 0 && (arg.id !== void 0 || arg.challengeId !== void 0)) {
+          challengeId = String(arg.id ?? arg.challengeId);
+        }
+        if (arg.squad) {
+          const slotSources = [
+            safeCall(arg.squad, "getNonBrickSlots"),
+            safeCall(arg.squad, "getPlayers"),
+            safeCall(arg.squad, "getFieldPlayers"),
+            arg.squad._players
+          ];
+          for (const slots of slotSources) {
+            if (!Array.isArray(slots)) continue;
+            for (const slot of slots) {
+              const slotItem = safeCall(slot, "getItem") ?? slot?._item ?? slot?.item;
+              addId(slotItem?.id);
+            }
+          }
+        }
+        if (Array.isArray(arg.selectedItems)) {
+          for (const id of extractItemIdsFromArg(arg.selectedItems)) ids.add(id);
+        }
+        if (Array.isArray(arg._selectedItems)) {
+          for (const id of extractItemIdsFromArg(arg._selectedItems)) ids.add(id);
+        }
+        if (Array.isArray(arg.itemIds)) {
+          for (const id of arg.itemIds) addId(id);
+        }
+      }
+    }
+    if (ids.size === 0 && pw) {
+      for (const id of getSavedSBCSquadIds(pw, challengeId)) ids.add(id);
+    }
+    return Array.from(ids);
+  }
+  function containsAnyPlayerOrUnknown(arg) {
+    if (arg == null) return true;
+    const list = Array.isArray(arg) ? arg : [arg];
+    if (list.length === 0) return false;
+    return list.some((entry) => {
+      const item = entry?._item ?? entry?.item ?? entry;
+      if (!item || typeof item !== "object") return true;
+      if (typeof item.isPlayer === "function") {
+        return Boolean(safeCall(item, "isPlayer"));
+      }
+      return true;
+    });
+  }
+  function attachSuccessObserver(result, onSuccess) {
+    if (!result) return;
+    if (typeof result.observe === "function") {
+      let fired = false;
+      const token = {};
+      try {
+        result.observe(token, (_sender, response) => {
+          try {
+            result.unobserve?.(token);
+          } catch {
+          }
+          if (fired) return;
+          fired = true;
+          if (response?.success === true) {
+            onSuccess(response);
+          }
+        });
+      } catch {
+      }
+      return;
+    }
+    if (typeof result.then === "function") {
+      result.then(
+        (response) => {
+          if (!response || response.success !== false) {
+            onSuccess(response);
+          }
+        },
+        () => {
+        }
+      );
+    }
+  }
+  function installEAPrototypeHooks(handlersRef) {
+    const pw = getPageWindow();
+    pw.__FC27E_HOOK_HANDLERS__ = handlersRef;
+    const hookOnce = (target, method, factory) => {
+      const owner = findMethodOwner(target, method);
+      if (!owner) return;
+      const guardKey = `__fc27eHooked_${method}`;
+      if (Object.prototype.hasOwnProperty.call(owner, guardKey)) return;
+      Object.defineProperty(owner, guardKey, {
+        value: true,
+        enumerable: false,
+        configurable: true
+      });
+      const orig = owner[method];
+      owner[method] = factory(orig);
+    };
+    if (pw.UTPlayerItemView?.prototype) {
+      hookOnce(pw.UTPlayerItemView.prototype, "renderItem", (orig) => function(item, ...rest) {
+        const res = orig.call(this, item, ...rest);
+        try {
+          const root = this.__mainViewDiv || this.__root || this.getRootElement?.();
+          if (root && item && Number(item.definitionId ?? item.id ?? 0) > 0) {
+            pw.__FC27E_HOOK_HANDLERS__?.current?.onRenderCard(root, normalizeEAItem(item));
+          }
+        } catch {
+        }
+        return res;
+      });
+    }
+    if (pw.UTSquadPitchView?.prototype) {
+      hookOnce(pw.UTSquadPitchView.prototype, "setSlots", (orig) => function(slots, ...rest) {
+        const res = orig.call(this, slots, ...rest);
+        try {
+          const views = this.getSlotViews?.() ?? [];
+          views.forEach((sv, idx) => {
+            const slot = slots?.[idx];
+            const item = safeCall(slot, "getItem") ?? slot?._item ?? slot?.item ?? slot;
+            const slotEl = sv?.getRootElement?.();
+            const cardEl = sv?._itemView?.__mainViewDiv || sv?._itemView?.__root || slotEl?.querySelector?.(".ut-item-view, .item.player") || slotEl;
+            if (cardEl && item && Number(item.id ?? 0) > 0 && Number(item.definitionId ?? 0) > 0) {
+              pw.__FC27E_HOOK_HANDLERS__?.current?.onRenderCard(cardEl, normalizeEAItem(item));
+            }
+          });
+        } catch {
+        }
+        return res;
+      });
+    }
+    if (pw.UTSBCSquadDetailPanelView?.prototype) {
+      hookOnce(pw.UTSBCSquadDetailPanelView.prototype, "init", (orig) => function(...args) {
+        const res = orig.call(this, ...args);
+        try {
+          const root = this.getRootElement?.() || this.__root;
+          if (root) {
+            setTimeout(() => {
+              pw.__FC27E_HOOK_HANDLERS__?.current?.onSBCPanelReady(root);
+            }, 50);
+          }
+        } catch {
+        }
+        return res;
+      });
+    }
+    for (const CtrlCtor of [pw.UTSBCSquadSplitViewController, pw.UTSBCChallengesViewController]) {
+      if (CtrlCtor?.prototype) {
+        hookOnce(CtrlCtor.prototype, "initWithSBCSet", (orig) => function(...args) {
+          try {
+            if (args[0] && typeof args[0] === "object") {
+              pw.__FC27E_CURRENT_SBC_SET__ = args[0];
+            }
+          } catch {
+          }
+          return orig.apply(this, args);
+        });
+      }
+    }
+    if (pw.UTSBCSetTileView?.prototype) {
+      hookOnce(pw.UTSBCSetTileView.prototype, "render", (orig) => function(...args) {
+        const res = orig.apply(this, args);
+        try {
+          const root = this.getRootElement?.() || this.__root;
+          const rawSet = this.data ?? this._data ?? args[0];
+          if (root && rawSet && typeof rawSet === "object") {
+            const summary = normalizeEASBCSet(rawSet, pw);
+            pw.__FC27E_HOOK_HANDLERS__?.current?.onRenderSBCTile?.(root, summary);
+          }
+        } catch {
+        }
+        return res;
+      });
+    }
+    const sbcTargets = [pw.UTSBCService?.prototype, pw.services?.SBC].filter(Boolean);
+    for (const target of sbcTargets) {
+      const methods = /* @__PURE__ */ new Set([
+        "submitChallenge",
+        "submitStreamlinedChallenge",
+        "submitOneClickChallenge",
+        "submitOneClickSBC",
+        "completeChallenge",
+        ...discoverMethodNames(target, /^(submit|complete|exchange)/i)
+      ]);
+      for (const method of methods) {
+        hookOnce(target, method, (orig) => function(...args) {
+          let removedIds = [];
+          let challengeId;
+          try {
+            removedIds = extractSubmittedPlayerIds(args, pw);
+            const first = args[0];
+            if (first && typeof first === "object") {
+              challengeId = String(first.id ?? first.challengeId ?? "");
+            }
+          } catch {
+            removedIds = [];
+          }
+          const res = orig.apply(this, args);
+          attachSuccessObserver(res, () => {
+            try {
+              markEAItemPilesDirty(pw, ["CLUB", "STORAGE", "PURCHASED", "INBOX"], true);
+              pw.services?.Club?.clubDao?.resetStatsCache?.();
+              clearSavedSBCSquad(pw, challengeId);
+              pw.__FC27E_LAST_PROTO_MUTATION__ = {
+                reason: "sbc_submit",
+                at: Date.now(),
+                ids: new Set(removedIds)
+              };
+              pw.__FC27E_HOOK_HANDLERS__?.current?.onPoolMutated?.({
+                reason: "sbc_submit",
+                removedIds,
+                label: removedIds.length > 0 ? `SBC \u5DF2\u63D0\u4EA4\uFF08\u6D88\u8017 ${removedIds.length} \u5F35\u5361\uFF09\uFF0C\u6B63\u5728\u81EA\u52D5\u5237\u65B0\u5361\u6C60...` : "SBC \u5DF2\u63D0\u4EA4\uFF0C\u6B63\u5728\u81EA\u52D5\u5237\u65B0\u5361\u6C60..."
+              });
+            } catch {
+            }
+          });
+          return res;
+        });
+      }
+    }
+    const packEntityProtos = [pw.UTStorePackEntity?.prototype, pw.UTPackEntity?.prototype].filter(Boolean);
+    for (const proto of packEntityProtos) {
+      const methods = /* @__PURE__ */ new Set([
+        "open",
+        "openPack",
+        "purchase",
+        "purchasePack",
+        ...discoverMethodNames(proto, /^(open|purchase)/i)
+      ]);
+      for (const method of methods) {
+        hookOnce(proto, method, (orig) => function(...args) {
+          const res = orig.apply(this, args);
+          attachSuccessObserver(res, () => {
+            try {
+              pw.__FC27E_HOOK_HANDLERS__?.current?.onPoolMutated?.({
+                reason: "pack_open",
+                label: "\u958B\u5305\u5B8C\u6210\uFF0C\u6B63\u5728\u81EA\u52D5\u5237\u65B0\u5361\u6C60..."
+              });
+            } catch {
+            }
+          });
+          return res;
+        });
+      }
+    }
+    const storeTargets = [pw.UTStoreService?.prototype, pw.services?.Store].filter(Boolean);
+    for (const target of storeTargets) {
+      const methods = /* @__PURE__ */ new Set([
+        "openPack",
+        "openMyPack",
+        "openPreviewPack",
+        "purchasePack",
+        "purchase",
+        "buyPack",
+        "redeemPack",
+        "claimPack",
+        ...discoverMethodNames(target, /^(open.*pack|purchase|buy.*pack|redeem.*pack|claim.*pack)/i)
+      ]);
+      for (const method of methods) {
+        hookOnce(target, method, (orig) => function(...args) {
+          const res = orig.apply(this, args);
+          attachSuccessObserver(res, () => {
+            try {
+              pw.__FC27E_HOOK_HANDLERS__?.current?.onPoolMutated?.({
+                reason: "pack_open",
+                label: "\u958B\u5305\u5B8C\u6210\uFF0C\u6B63\u5728\u81EA\u52D5\u5237\u65B0\u5361\u6C60..."
+              });
+            } catch {
+            }
+          });
+          return res;
+        });
+      }
+    }
+    const objectiveTargets = [pw.UTObjectivesService?.prototype, pw.services?.Objectives].filter(Boolean);
+    for (const target of objectiveTargets) {
+      const methods = discoverMethodNames(target, /^(claim|redeem)/i);
+      for (const method of methods) {
+        hookOnce(target, method, (orig) => function(...args) {
+          const res = orig.apply(this, args);
+          attachSuccessObserver(res, () => {
+            try {
+              pw.__FC27E_HOOK_HANDLERS__?.current?.onPoolMutated?.({
+                reason: "pack_open",
+                label: "\u734E\u52F5\u5DF2\u9818\u53D6\uFF0C\u6B63\u5728\u81EA\u52D5\u5237\u65B0\u5361\u6C60..."
+              });
+            } catch {
+            }
+          });
+          return res;
+        });
+      }
+    }
+    const itemTargets = [pw.UTItemService?.prototype, pw.services?.Item].filter(Boolean);
+    for (const target of itemTargets) {
+      const packLikeItemMethods = discoverMethodNames(
+        target,
+        /^(open.*pack|select.*pick|claim.*pick)/i
+      );
+      for (const method of packLikeItemMethods) {
+        hookOnce(target, method, (orig) => function(...args) {
+          const res = orig.apply(this, args);
+          attachSuccessObserver(res, () => {
+            try {
+              pw.__FC27E_HOOK_HANDLERS__?.current?.onPoolMutated?.({
+                reason: "pack_open",
+                label: "\u958B\u5305\uFF0F\u9078\u5361\u5B8C\u6210\uFF0C\u6B63\u5728\u81EA\u52D5\u5237\u65B0\u5361\u6C60..."
+              });
+            } catch {
+            }
+          });
+          return res;
+        });
+      }
+      for (const method of ["move", "swapDuplicateWithClub", "redeem"]) {
+        hookOnce(target, method, (orig) => function(...args) {
+          const isInternal = (Number(pw.__FC27E_INTERNAL_MOVE_DEPTH__) || 0) > 0;
+          const hasPlayer = containsAnyPlayerOrUnknown(args[0]);
+          const res = orig.apply(this, args);
+          if (!isInternal && hasPlayer) {
+            attachSuccessObserver(res, () => {
+              try {
+                markEAItemPilesDirty(pw, ["PURCHASED", "INBOX", "STORAGE", "CLUB", "TRANSFER"]);
+                pw.__FC27E_HOOK_HANDLERS__?.current?.onPoolMutated?.({
+                  reason: "item_move",
+                  label: "\u5361\u7247\u79FB\u52D5\u5B8C\u6210\uFF0C\u6B63\u5728\u81EA\u52D5\u5237\u65B0\u5361\u6C60..."
+                });
+              } catch {
+              }
+            });
+          }
+          return res;
+        });
+      }
+      for (const method of ["discard", "list"]) {
+        hookOnce(target, method, (orig) => function(...args) {
+          const hasPlayer = containsAnyPlayerOrUnknown(args[0]);
+          let removedIds = [];
+          try {
+            if (hasPlayer) removedIds = extractItemIdsFromArg(args[0]);
+          } catch {
+            removedIds = [];
+          }
+          const res = orig.apply(this, args);
+          if (hasPlayer) {
+            attachSuccessObserver(res, () => {
+              try {
+                pw.__FC27E_HOOK_HANDLERS__?.current?.onPoolMutated?.({
+                  reason: "item_discard",
+                  removedIds,
+                  label: "\u5361\u7247\u5DF2\u79FB\u9664\uFF0F\u4E0A\u67B6\uFF0C\u6B63\u5728\u81EA\u52D5\u5237\u65B0\u5361\u6C60..."
+                });
+              } catch {
+              }
+            });
+          }
+          return res;
+        });
+      }
+    }
+    if (pw.UTUnassignedItemsViewController?.prototype) {
+      hookOnce(
+        pw.UTUnassignedItemsViewController.prototype,
+        "_getUnassignedItems",
+        (orig) => function(...args) {
+          try {
+            markEAItemPilesDirty(pw, ["PURCHASED", "INBOX"]);
+          } catch {
+          }
+          return orig.apply(this, args);
+        }
+      );
+    }
+    const handleObservedHttpSuccess = (methodRaw, urlRaw, reqBody, resText) => {
+      const method = String(methodRaw || "GET").toUpperCase();
+      const url = String(urlRaw || "");
+      if (!url || method === "GET" || method === "HEAD" || method === "OPTIONS") return;
+      const squadSaveMatch = url.match(/(?:^|\/)(?:sbs|sbc)\/challenge\/(\d+)\/squad(?:$|\?)/i);
+      if (squadSaveMatch && (method === "PUT" || method === "POST")) {
+        const savedIds = extractItemIdsFromPayload(reqBody);
+        recordSavedSBCSquad(pw, squadSaveMatch[1], savedIds);
+        return;
+      }
+      const isSquadPath = /\/squad(?:\/|$|\?)/i.test(url);
+      const sbcChallengeMatch = !isSquadPath ? url.match(/(?:^|\/)(?:sbs|sbc)\/challenge\/(\d+)(?:\/submit)?(?:$|\?)/i) : null;
+      const isOtherSbcSubmit = !isSquadPath && /(?:^|\/)(?:sbs|sbc)\/(?:[^?#]*\/)?(?:submit|complete|oneclick|streamlined|exchange)(?:\/|$|\?)/i.test(
+        url
+      );
+      if ((sbcChallengeMatch || isOtherSbcSubmit) && (method === "PUT" || method === "POST")) {
+        const challengeId = sbcChallengeMatch?.[1];
+        const idSet = /* @__PURE__ */ new Set([
+          ...extractItemIdsFromPayload(reqBody),
+          ...extractItemIdsFromPayload(resText),
+          ...getSavedSBCSquadIds(pw, challengeId)
+        ]);
+        const removedIds = Array.from(idSet);
+        const lastProto = pw.__FC27E_LAST_PROTO_MUTATION__;
+        if (lastProto?.reason === "sbc_submit" && Date.now() - Number(lastProto.at || 0) < 2e3) {
+          const extraIds = removedIds.filter((id) => !lastProto.ids?.has?.(id));
+          if (extraIds.length === 0) return;
+          for (const id of extraIds) lastProto.ids?.add?.(id);
+          pw.__FC27E_HOOK_HANDLERS__?.current?.onPoolMutated?.({
+            reason: "sbc_submit",
+            removedIds: extraIds,
+            label: `SBC \u5DF2\u63D0\u4EA4\uFF08\u88DC\u540C\u6B65 ${extraIds.length} \u5F35\u6D88\u8017\u5361\uFF09\uFF0C\u6B63\u5728\u81EA\u52D5\u5237\u65B0\u5361\u6C60...`
+          });
+          return;
+        }
+        markEAItemPilesDirty(pw, ["CLUB", "STORAGE", "PURCHASED", "INBOX"], true);
+        try {
+          pw.services?.Club?.clubDao?.resetStatsCache?.();
+        } catch {
+        }
+        clearSavedSBCSquad(pw, challengeId);
+        pw.__FC27E_LAST_PROTO_MUTATION__ = {
+          reason: "sbc_submit",
+          at: Date.now(),
+          ids: new Set(removedIds)
+        };
+        pw.__FC27E_HOOK_HANDLERS__?.current?.onPoolMutated?.({
+          reason: "sbc_submit",
+          removedIds,
+          label: removedIds.length > 0 ? `SBC \u5DF2\u63D0\u4EA4\uFF08\u6D88\u8017 ${removedIds.length} \u5F35\u5361\uFF09\uFF0C\u6B63\u5728\u81EA\u52D5\u5237\u65B0\u5361\u6C60...` : "SBC \u5DF2\u63D0\u4EA4\uFF0C\u6B63\u5728\u81EA\u52D5\u5237\u65B0\u5361\u6C60..."
+        });
+        return;
+      }
+      if (method === "POST" && /(?:^|\/)(?:purchased\/items|store\/[^?#]*pack|packs?\/)/i.test(url)) {
+        const lastProto = pw.__FC27E_LAST_PROTO_MUTATION__;
+        if (lastProto?.reason === "pack_open" && Date.now() - Number(lastProto.at || 0) < 1500) {
+          return;
+        }
+        markEAItemPilesDirty(pw, ["PURCHASED", "INBOX"], true);
+        pw.__FC27E_LAST_PROTO_MUTATION__ = { reason: "pack_open", at: Date.now(), ids: /* @__PURE__ */ new Set() };
+        pw.__FC27E_HOOK_HANDLERS__?.current?.onPoolMutated?.({
+          reason: "pack_open",
+          label: "\u958B\u5305\u5B8C\u6210\uFF0C\u6B63\u5728\u81EA\u52D5\u5237\u65B0\u5361\u6C60..."
+        });
+        return;
+      }
+      if (method === "DELETE" && /(?:^|\/)item(?:\/|\?|$)/i.test(url)) {
+        const match = url.match(/(?:\/item\/|itemIds=)([\d,]+)/i);
+        const removedIds = match ? match[1].split(",").map(Number).filter((n) => Number.isFinite(n) && n > 0) : [];
+        const lastProto = pw.__FC27E_LAST_PROTO_MUTATION__;
+        if (lastProto?.reason === "item_discard" && Date.now() - Number(lastProto.at || 0) < 1500) {
+          return;
+        }
+        pw.__FC27E_LAST_PROTO_MUTATION__ = {
+          reason: "item_discard",
+          at: Date.now(),
+          ids: new Set(removedIds)
+        };
+        pw.__FC27E_HOOK_HANDLERS__?.current?.onPoolMutated?.({
+          reason: "item_discard",
+          removedIds,
+          label: "\u5361\u7247\u5DF2\u79FB\u9664\uFF0C\u6B63\u5728\u81EA\u52D5\u5237\u65B0\u5361\u6C60..."
+        });
+      }
+    };
+    if (pw.XMLHttpRequest?.prototype && !Object.prototype.hasOwnProperty.call(pw.XMLHttpRequest.prototype, "__fc27eHooked_xhr")) {
+      Object.defineProperty(pw.XMLHttpRequest.prototype, "__fc27eHooked_xhr", {
+        value: true,
+        enumerable: false,
+        configurable: true
+      });
+      const origOpen = pw.XMLHttpRequest.prototype.open;
+      const origSend = pw.XMLHttpRequest.prototype.send;
+      pw.XMLHttpRequest.prototype.open = function(...args) {
+        this.__fc27eMethod = args[0];
+        this.__fc27eUrl = typeof args[1] === "string" ? args[1] : String(args[1] ?? "");
+        return origOpen.apply(this, args);
+      };
+      pw.XMLHttpRequest.prototype.send = function(body) {
+        const method = this.__fc27eMethod;
+        const url = this.__fc27eUrl;
+        const reqBody = body;
+        if (typeof this.addEventListener === "function" && url) {
+          this.addEventListener(
+            "load",
+            () => {
+              try {
+                if (this.status >= 200 && this.status < 300) {
+                  const resText = typeof this.responseText === "string" ? this.responseText : void 0;
+                  handleObservedHttpSuccess(method, url, reqBody, resText);
+                }
+              } catch {
+              }
+            },
+            { once: true }
+          );
+        }
+        return origSend.call(this, body);
+      };
+    }
+    if (typeof pw.fetch === "function" && !Object.prototype.hasOwnProperty.call(pw, "__fc27eHooked_fetch")) {
+      Object.defineProperty(pw, "__fc27eHooked_fetch", {
+        value: true,
+        enumerable: false,
+        configurable: true
+      });
+      const origFetch = pw.fetch.bind(pw);
+      pw.fetch = function(input, init) {
+        const url = typeof input === "string" ? input : typeof input?.url === "string" ? input.url : String(input ?? "");
+        const method = String(init?.method ?? input?.method ?? "GET").toUpperCase();
+        const reqBody = init?.body;
+        const promise = origFetch(input, init);
+        if (promise && typeof promise.then === "function" && method !== "GET") {
+          promise.then(
+            (resp) => {
+              try {
+                if (resp && resp.ok) {
+                  const cloned = typeof resp.clone === "function" ? resp.clone() : null;
+                  if (cloned && typeof cloned.text === "function") {
+                    cloned.text().then(
+                      (txt) => handleObservedHttpSuccess(method, url, reqBody, txt),
+                      () => handleObservedHttpSuccess(method, url, reqBody)
+                    );
+                  } else {
+                    handleObservedHttpSuccess(method, url, reqBody);
+                  }
+                }
+              } catch {
+              }
+            },
+            () => {
+            }
+          );
+        }
+        return promise;
+      };
+    }
+  }
+
+  // src/bridge/mockBridge.ts
+  function makePlayer(p) {
+    const quality = p.quality ?? (p.rating >= 75 ? "gold" : p.rating >= 65 ? "silver" : "bronze");
+    const isSpecial = quality === "special";
+    const holographic = p.holographic ?? "none";
+    const isTradeable = p.isTradeable ?? false;
+    const isDuplicate = p.isDuplicate ?? false;
+    const isStorage = p.isStorage ?? false;
+    const isUnassigned = p.isUnassigned ?? false;
+    const sourceTag = p.sourceTag ?? (isStorage ? "STO" : isDuplicate ? "DUP" : holographic !== "none" ? "HOLO" : isTradeable ? "TRD" : "UT");
+    const rarityId = p.rarityId !== void 0 ? p.rarityId : p.isIcon ? 12 : p.isHero ? 72 : isSpecial ? 3 : p.rating >= 80 ? 1 : 0;
+    return {
+      id: p.id,
+      definitionId: p.defId,
+      baseId: p.defId,
+      name: p.name,
+      rating: p.rating,
+      quality,
+      rarityId,
+      rarityName: p.rarityName,
+      groups: isSpecial ? [1] : [0],
+      isSpecial,
+      holographic,
+      preferredPosition: p.pos,
+      possiblePositions: [p.pos, ...p.altPos ?? []],
+      teamId: p.teamId,
+      normalizedClubId: p.normClubId ?? p.teamId,
+      leagueId: p.leagueId,
+      nationId: p.nationId,
+      isIcon: Boolean(p.isIcon),
+      isHero: Boolean(p.isHero),
+      isTradeable,
+      isDuplicate,
+      isStorage,
+      isUnassigned,
+      loans: -1,
+      isTimeLimited: false,
+      sourceTag,
+      marketPrice: p.price ?? null,
+      stats: {
+        pace: p.pac ?? Math.max(45, p.rating - 4),
+        shooting: p.sho ?? Math.max(40, p.rating - 8),
+        passing: p.pas ?? Math.max(50, p.rating - 5),
+        dribbling: p.dri ?? Math.max(50, p.rating - 4),
+        defending: p.def ?? Math.max(35, p.rating - 14),
+        physicality: p.phy ?? Math.max(50, p.rating - 6),
+        skillMoves: p.sm ?? 3,
+        weakFoot: p.wf ?? 3,
+        playStylesPlusCount: p.psPlus ?? (isSpecial ? 2 : p.rating >= 88 ? 1 : 0)
+      }
+    };
+  }
+  var MockEABridge = class {
+    constructor() {
+      __publicField(this, "isMock", true);
+      __publicField(this, "clubPlayers", []);
+      __publicField(this, "storagePlayers", []);
+      __publicField(this, "unassignedPlayers", []);
+      __publicField(this, "transferPlayers", []);
+      __publicField(this, "activeSquadIds", /* @__PURE__ */ new Set());
+      __publicField(this, "challenges", []);
+      __publicField(this, "currentChallengeId", "trad-84-hybrid");
+      __publicField(this, "maxStorage", 100);
+      __publicField(this, "lastNotification", "");
+      __publicField(this, "syncMainViewCount", 0);
+      __publicField(this, "syncMainViewHistory", []);
+      this.resetData();
+    }
+    resetData() {
+      const active = [
+        makePlayer({ id: 1001, defId: 5001, name: "K. Mbapp\xE9", rating: 91, pos: "ST", altPos: ["LW"], teamId: 243, leagueId: 53, nationId: 18, price: 145e4, pac: 97, sho: 90, pas: 80, dri: 92, def: 36, phy: 78, sm: 5, wf: 4, psPlus: 2 }),
+        makePlayer({ id: 1002, defId: 5002, name: "A. Putellas", rating: 90, pos: "CM", altPos: ["CAM"], teamId: 116325, normClubId: 241, leagueId: 2222, nationId: 45, quality: "special", holographic: "pristine", price: 98e4, pac: 84, sho: 90, pas: 92, dri: 92, def: 72, phy: 78, sm: 5, wf: 5, psPlus: 3 }),
+        makePlayer({ id: 1003, defId: 5003, name: "R. Gullit", rating: 90, pos: "CAM", altPos: ["CM", "ST"], teamId: 0, leagueId: 2118, nationId: 34, quality: "special", isIcon: true, price: 32e5, pac: 86, sho: 88, pas: 89, dri: 88, def: 82, phy: 89, sm: 4, wf: 5, psPlus: 2 }),
+        makePlayer({ id: 1004, defId: 5004, name: "L. Yamal", rating: 88, pos: "RW", altPos: ["RM"], teamId: 241, leagueId: 53, nationId: 45, quality: "special", holographic: "regular", sourceTag: "EVO", price: 42e4, pac: 91, sho: 85, pas: 87, dri: 93, def: 42, phy: 66, sm: 5, wf: 4, psPlus: 2 })
+      ];
+      this.activeSquadIds = new Set(active.map((p) => p.id));
+      const club = [
+        ...active,
+        makePlayer({ id: 1010, defId: 5010, name: "J. Maddison", rating: 86, pos: "CAM", altPos: ["CM"], teamId: 18, leagueId: 13, nationId: 14, sourceTag: "SBC", price: 18500, pac: 79, sho: 84, pas: 88, dri: 88, def: 58, phy: 65, sm: 4, wf: 4 }),
+        makePlayer({ id: 1011, defId: 5011, name: "A. Mac Allister", rating: 86, pos: "CM", altPos: ["CDM"], teamId: 9, leagueId: 13, nationId: 52, sourceTag: "OBJ", price: 16200, pac: 72, sho: 82, pas: 86, dri: 85, def: 77, phy: 76, sm: 3, wf: 4 }),
+        makePlayer({ id: 1012, defId: 5012, name: "M. Terrier", rating: 85, pos: "LW", altPos: ["LM"], teamId: 32, leagueId: 19, nationId: 18, sourceTag: "SP", price: 11e3, pac: 83, sho: 84, pas: 80, dri: 85, def: 48, phy: 74 }),
+        // Premier League fodder
+        makePlayer({ id: 1101, defId: 6101, name: "G. Vicario", rating: 84, pos: "GK", teamId: 18, leagueId: 13, nationId: 27, price: 1700 }),
+        makePlayer({ id: 1102, defId: 6102, name: "N. Pope", rating: 83, pos: "GK", teamId: 13, leagueId: 13, nationId: 14, price: 950 }),
+        makePlayer({ id: 1103, defId: 6103, name: "A. Robertson", rating: 85, pos: "LB", altPos: ["LWB"], teamId: 9, leagueId: 13, nationId: 42, price: 4300 }),
+        makePlayer({ id: 1104, defId: 6104, name: "L. Shaw", rating: 82, pos: "LB", altPos: ["CB"], teamId: 11, leagueId: 13, nationId: 14, price: 750 }),
+        makePlayer({ id: 1105, defId: 6105, name: "J. Stones", rating: 85, pos: "CB", altPos: ["CDM"], teamId: 10, leagueId: 13, nationId: 14, price: 4200 }),
+        makePlayer({ id: 1106, defId: 6106, name: "L. Mart\xEDnez", rating: 84, pos: "CB", altPos: ["LB"], teamId: 11, leagueId: 13, nationId: 52, price: 1650 }),
+        makePlayer({ id: 1107, defId: 6107, name: "K. Trippier", rating: 83, pos: "RB", altPos: ["RM"], teamId: 13, leagueId: 13, nationId: 14, price: 900 }),
+        makePlayer({ id: 1108, defId: 6108, name: "B. White", rating: 84, pos: "RB", altPos: ["CB"], teamId: 1, leagueId: 13, nationId: 14, price: 1600 }),
+        makePlayer({ id: 1109, defId: 6109, name: "J. Palhinha", rating: 85, pos: "CDM", altPos: ["CM"], teamId: 144, leagueId: 13, nationId: 38, price: 4400 }),
+        makePlayer({ id: 1110, defId: 6110, name: "D. Rice", rating: 87, pos: "CDM", altPos: ["CM"], teamId: 1, leagueId: 13, nationId: 14, price: 11800, isTradeable: true }),
+        makePlayer({ id: 1111, defId: 6111, name: "B. Guimar\xE3es", rating: 85, pos: "CM", altPos: ["CDM"], teamId: 13, leagueId: 13, nationId: 54, price: 4500 }),
+        makePlayer({ id: 1112, defId: 6112, name: "M. Kova\u010Di\u0107", rating: 83, pos: "CM", altPos: ["CDM"], teamId: 10, leagueId: 13, nationId: 10, price: 950 }),
+        makePlayer({ id: 1113, defId: 6113, name: "J. Grealish", rating: 84, pos: "LW", altPos: ["LM"], teamId: 10, leagueId: 13, nationId: 14, price: 1650 }),
+        makePlayer({ id: 1114, defId: 6114, name: "J. Bowen", rating: 83, pos: "RW", altPos: ["RM", "ST"], teamId: 19, leagueId: 13, nationId: 14, price: 950 }),
+        makePlayer({ id: 1115, defId: 6115, name: "O. Watkins", rating: 85, pos: "ST", teamId: 2, leagueId: 13, nationId: 14, price: 4300 }),
+        makePlayer({ id: 1116, defId: 6116, name: "B. Silva", rating: 88, pos: "CM", altPos: ["RW", "CAM"], teamId: 10, leagueId: 13, nationId: 38, price: 16800 }),
+        makePlayer({ id: 1117, defId: 6117, name: "Alisson", rating: 89, pos: "GK", teamId: 9, leagueId: 13, nationId: 54, price: 24500 }),
+        makePlayer({ id: 1118, defId: 6118, name: "M. \xD8degaard", rating: 89, pos: "CAM", altPos: ["CM"], teamId: 1, leagueId: 13, nationId: 36, price: 24200 }),
+        makePlayer({ id: 1119, defId: 6119, name: "Saka", rating: 87, pos: "RW", altPos: ["RM"], teamId: 1, leagueId: 13, nationId: 14, price: 12500 }),
+        // LaLiga & Liga F (testing Men's/Women's normalized clubId)
+        makePlayer({ id: 1201, defId: 6201, name: "U. Sim\xF3n", rating: 83, pos: "GK", teamId: 448, leagueId: 53, nationId: 45, price: 950 }),
+        makePlayer({ id: 1202, defId: 6202, name: "I. Mart\xEDnez", rating: 83, pos: "CB", teamId: 241, leagueId: 53, nationId: 45, price: 950 }),
+        makePlayer({ id: 1203, defId: 6203, name: "A. Christensen", rating: 83, pos: "CB", altPos: ["CDM"], teamId: 241, leagueId: 53, nationId: 13, price: 900 }),
+        makePlayer({ id: 1204, defId: 6204, name: "M. Le\xF3n", rating: 88, pos: "CB", teamId: 116325, normClubId: 241, leagueId: 2222, nationId: 45, price: 16500 }),
+        makePlayer({ id: 1205, defId: 6205, name: "D. Carvajal", rating: 86, pos: "RB", altPos: ["RWB"], teamId: 243, leagueId: 53, nationId: 45, price: 7600 }),
+        makePlayer({ id: 1206, defId: 6206, name: "D. Parejo", rating: 85, pos: "CM", altPos: ["CDM"], teamId: 483, leagueId: 53, nationId: 45, price: 4200 }),
+        makePlayer({ id: 1207, defId: 6207, name: "Koke", rating: 83, pos: "CM", altPos: ["CDM"], teamId: 240, leagueId: 53, nationId: 45, price: 900 }),
+        makePlayer({ id: 1208, defId: 6208, name: "A. Morata", rating: 83, pos: "ST", teamId: 47, leagueId: 31, nationId: 45, price: 900 }),
+        makePlayer({ id: 1209, defId: 6209, name: "F. Torres", rating: 82, pos: "LW", altPos: ["RW", "ST"], teamId: 241, leagueId: 53, nationId: 45, price: 700 }),
+        makePlayer({ id: 1210, defId: 6210, name: "L. Modri\u0107", rating: 86, pos: "CM", teamId: 243, leagueId: 53, nationId: 10, price: 7500, isTradeable: true }),
+        // Low-rated & bronze/silver fodder for Daily Upgrade
+        makePlayer({ id: 1301, defId: 6301, name: "J. Ward", rating: 74, pos: "RB", teamId: 1799, leagueId: 13, nationId: 14, quality: "silver", price: 250 }),
+        makePlayer({ id: 1302, defId: 6302, name: "T. Cairney", rating: 73, pos: "CM", teamId: 144, leagueId: 13, nationId: 42, quality: "silver", price: 250 }),
+        makePlayer({ id: 1303, defId: 6303, name: "S. Longstaff", rating: 76, pos: "CM", teamId: 13, leagueId: 13, nationId: 14, quality: "gold", price: 400 }),
+        makePlayer({ id: 1304, defId: 6304, name: "H. Reed", rating: 77, pos: "CDM", teamId: 144, leagueId: 13, nationId: 14, quality: "gold", price: 400 }),
+        makePlayer({ id: 1305, defId: 6305, name: "A. Barnes", rating: 64, pos: "ST", teamId: 1792, leagueId: 14, nationId: 14, quality: "bronze", price: 200 }),
+        makePlayer({ id: 1306, defId: 6306, name: "L. Evans", rating: 63, pos: "CB", teamId: 1939, leagueId: 60, nationId: 50, quality: "bronze", price: 200 }),
+        makePlayer({ id: 1307, defId: 6307, name: "M. Kelly", rating: 62, pos: "GK", teamId: 1961, leagueId: 60, nationId: 14, quality: "bronze", price: 200 }),
+        makePlayer({ id: 1308, defId: 6308, name: "C. Gallagher", rating: 81, pos: "CM", altPos: ["CAM", "CDM"], teamId: 240, leagueId: 53, nationId: 14, quality: "gold", price: 550 }),
+        makePlayer({ id: 1309, defId: 6309, name: "D. Calvert-Lewin", rating: 81, pos: "ST", teamId: 7, leagueId: 13, nationId: 14, quality: "gold", price: 550 }),
+        makePlayer({ id: 1310, defId: 6310, name: "E. Konsa", rating: 82, pos: "CB", altPos: ["RB"], teamId: 2, leagueId: 13, nationId: 14, quality: "gold", price: 700 }),
+        makePlayer({ id: 1311, defId: 6311, name: "R. James", rating: 82, pos: "RB", teamId: 5, leagueId: 13, nationId: 14, quality: "gold", price: 750 }),
+        // Extra Serie A / Bundesliga for hybrid / chem testing
+        makePlayer({ id: 1401, defId: 6401, name: "A. Bastoni", rating: 87, pos: "CB", teamId: 44, leagueId: 31, nationId: 27, price: 11800 }),
+        makePlayer({ id: 1402, defId: 6402, name: "N. Barella", rating: 87, pos: "CM", teamId: 44, leagueId: 31, nationId: 27, price: 11900 }),
+        makePlayer({ id: 1403, defId: 6403, name: "L. Mart\xEDnez", rating: 89, pos: "ST", teamId: 44, leagueId: 31, nationId: 52, price: 24600 }),
+        makePlayer({ id: 1404, defId: 6404, name: "J. Tah", rating: 86, pos: "CB", teamId: 32, leagueId: 19, nationId: 21, price: 7500 }),
+        makePlayer({ id: 1405, defId: 6405, name: "M. Neuer", rating: 86, pos: "GK", teamId: 21, leagueId: 19, nationId: 21, price: 7600 })
+      ];
+      const storage = [
+        makePlayer({ id: 2001, defId: 6101, name: "G. Vicario", rating: 84, pos: "GK", teamId: 18, leagueId: 13, nationId: 27, isStorage: true, isDuplicate: true, price: 1700 }),
+        makePlayer({ id: 2002, defId: 6106, name: "L. Mart\xEDnez", rating: 84, pos: "CB", altPos: ["LB"], teamId: 11, leagueId: 13, nationId: 52, isStorage: true, isDuplicate: true, price: 1650 }),
+        makePlayer({ id: 2003, defId: 6108, name: "B. White", rating: 84, pos: "RB", altPos: ["CB"], teamId: 1, leagueId: 13, nationId: 14, isStorage: true, isDuplicate: true, price: 1600 }),
+        makePlayer({ id: 2004, defId: 6113, name: "J. Grealish", rating: 84, pos: "LW", altPos: ["LM"], teamId: 10, leagueId: 13, nationId: 14, isStorage: true, isDuplicate: true, price: 1650 }),
+        makePlayer({ id: 2005, defId: 6206, name: "D. Parejo", rating: 85, pos: "CM", altPos: ["CDM"], teamId: 483, leagueId: 53, nationId: 45, isStorage: true, isDuplicate: true, price: 4200 }),
+        makePlayer({ id: 2006, defId: 6206, name: "D. Parejo", rating: 85, pos: "CM", altPos: ["CDM"], teamId: 483, leagueId: 53, nationId: 45, isStorage: true, isDuplicate: true, price: 4200 })
+      ];
+      const unassigned = [
+        makePlayer({ id: 3001, defId: 6109, name: "J. Palhinha", rating: 85, pos: "CDM", altPos: ["CM"], teamId: 144, leagueId: 13, nationId: 38, isUnassigned: true, isDuplicate: true, isTradeable: false, price: 4400 }),
+        makePlayer({ id: 3002, defId: 6102, name: "N. Pope", rating: 83, pos: "GK", teamId: 13, leagueId: 13, nationId: 14, isUnassigned: true, isDuplicate: true, isTradeable: false, price: 950 }),
+        makePlayer({ id: 3003, defId: 6114, name: "J. Bowen", rating: 83, pos: "RW", altPos: ["RM", "ST"], teamId: 19, leagueId: 13, nationId: 14, isUnassigned: true, isDuplicate: true, isTradeable: true, price: 950 }),
+        makePlayer({ id: 3004, defId: 7999, name: "M. Merino", rating: 84, pos: "CM", teamId: 1, leagueId: 13, nationId: 45, isUnassigned: true, isDuplicate: false, isTradeable: false, price: 1800 })
+      ];
+      this.clubPlayers = club;
+      this.storagePlayers = storage;
+      this.unassignedPlayers = unassigned;
+      this.transferPlayers = [
+        makePlayer({ id: 4001, defId: 6210, name: "L. Modri\u0107", rating: 86, pos: "CM", teamId: 243, leagueId: 53, nationId: 10, isTradeable: true, price: 7500 })
+      ];
+      const trad84 = {
+        kind: "traditional",
+        id: "trad-84-hybrid",
+        name: "84+ \u82F1\u8D85\u6DF7\u5408\u5347\u7D1A\u6311\u6230",
+        setName: "84+ x5 Upgrade",
+        description: "\u63DB\u53D6 1 \u500B 84+ x5 \u7A00\u6709\u91D1\u5361\u7403\u54E1\u5305\uFF08\u4E0D\u53EF\u4EA4\u6613\uFF09",
+        repeatable: true,
+        timesCompleted: 0,
+        challengesCount: 1,
+        awards: [
+          {
+            kind: "pack",
+            label: "84+ x5 Rare Gold Players Pack",
+            isTradeable: false,
+            isGroupReward: true,
+            minRating: 84,
+            playerCount: 5
+          }
+        ],
+        formationName: "4-3-3",
+        formation: ["GK", "LB", "CB", "CB", "RB", "CDM", "CM", "CM", "LW", "ST", "RW"],
+        brickIndices: [],
+        existingPlayers: new Array(11).fill(null),
+        constraints: [
+          { requirementKey: "TEAM_RATING", scope: "GREATER", count: 0, eligibilityValues: [84], label: "\u7403\u968A\u8A55\u5206" },
+          { requirementKey: "CHEMISTRY_POINTS", scope: "GREATER", count: 0, eligibilityValues: [18], label: "\u7403\u968A\u5316\u5B78" },
+          { requirementKey: "LEAGUE_ID", scope: "GREATER", count: 5, eligibilityValues: [13], label: "\u82F1\u8D85\u7403\u54E1" }
+        ]
+      };
+      const tradPuzzle = {
+        kind: "traditional",
+        id: "trad-club-puzzle",
+        name: "\u570B\u5BB6\u7403\u6703\u62FC\u5716\u6311\u6230",
+        setName: "\u57FA\u790E\u9032\u968E\u6311\u6230",
+        description: "\u5B8C\u6210\u62FC\u5716\u5373\u53EF\u7372\u5F97 Rare Players Pack (\u53EF\u4EA4\u6613)",
+        repeatable: false,
+        timesCompleted: 0,
+        challengesCount: 1,
+        awards: [
+          {
+            kind: "pack",
+            label: "Rare Players Pack",
+            isTradeable: true,
+            isGroupReward: true
+          }
+        ],
+        formationName: "4-4-2",
+        formation: ["GK", "LB", "CB", "CB", "RB", "LM", "CM", "CM", "RM", "ST", "ST"],
+        brickIndices: [],
+        existingPlayers: new Array(11).fill(null),
+        constraints: [
+          { requirementKey: "TEAM_RATING", scope: "GREATER", count: 0, eligibilityValues: [83], label: "\u7403\u968A\u8A55\u5206" },
+          { requirementKey: "LEAGUE_COUNT", scope: "GREATER", count: 0, eligibilityValues: [2], label: "\u4E0D\u540C\u806F\u8CFD\u6578" },
+          { requirementKey: "SAME_CLUB_COUNT", scope: "LOWER", count: 0, eligibilityValues: [3], label: "\u540C\u7403\u6703\u6700\u591A" },
+          { requirementKey: "PLAYER_MIN_OVR", scope: "GREATER", count: 3, eligibilityValues: [85], label: "85+ \u7403\u54E1\u6578" }
+        ]
+      };
+      const potmReward = makePlayer({
+        id: 99001,
+        defId: 99001,
+        name: "B. Saka POTM",
+        rating: 90,
+        pos: "RW",
+        altPos: ["RM", "LW"],
+        teamId: 1,
+        leagueId: 13,
+        nationId: 14,
+        quality: "special",
+        rarityId: 42,
+        rarityName: "POTM",
+        pac: 91,
+        sho: 88,
+        pas: 89,
+        dri: 92,
+        def: 62,
+        phy: 79,
+        sm: 4,
+        wf: 4,
+        psPlus: 2
+      });
+      const streamlined = {
+        kind: "streamlined",
+        id: "streamlined-potm",
+        name: "\u672C\u6708\u6700\u4F73\u7403\u54E1 (FC 27 Streamlined)",
+        setName: "Premier League POTM Saka",
+        description: "\u7D2F\u7A4D Streamlined \u5206\u6578\u63DB\u53D6 90 OVR POTM Saka",
+        repeatable: false,
+        timesCompleted: 0,
+        challengesCount: 1,
+        awards: [
+          {
+            kind: "player",
+            label: "B. Saka POTM (90)",
+            isTradeable: false,
+            isGroupReward: true,
+            rewardPlayer: potmReward,
+            minRating: 90,
+            playerCount: 1
+          }
+        ],
+        targetScore: 1400,
+        currentScore: 320,
+        minRating: 75,
+        maxSubmitBatch: 15
+      };
+      this.challenges = [trad84, tradPuzzle, streamlined];
+      this.currentChallengeId = trad84.id;
+    }
+    async getClubPlayers(_forceRefresh = false, onProgress) {
+      onProgress?.({
+        phase: "club",
+        page: 1,
+        fetchedCount: this.clubPlayers.length,
+        message: `\u6B63\u5728\u8B80\u53D6\u7403\u6703\u5361\u6C60\uFF08${this.clubPlayers.length} \u5F35\uFF09...`
+      });
+      return this.clubPlayers.slice();
+    }
+    async getStoragePlayers(_forceRefresh = false, onProgress) {
+      onProgress?.({
+        phase: "storage",
+        page: 1,
+        fetchedCount: this.storagePlayers.length,
+        message: `\u6B63\u5728\u8B80\u53D6 SBC \u5009\u5EAB\uFF08${this.storagePlayers.length} \u5F35\uFF09...`
+      });
+      return this.storagePlayers.slice();
+    }
+    async getUnassignedPlayers(onProgress) {
+      onProgress?.({
+        phase: "unassigned",
+        fetchedCount: this.unassignedPlayers.length,
+        message: `\u6B63\u5728\u8B80\u53D6\u672A\u5206\u914D\u5340\uFF08${this.unassignedPlayers.length} \u5F35\uFF09...`
+      });
+      return this.unassignedPlayers.slice();
+    }
+    async getTransferPlayers() {
+      return this.transferPlayers.slice();
+    }
+    invalidateCache() {
+    }
+    removeItemsFromCache(ids) {
+      if (!ids || ids.length === 0) return;
+      const idSet = new Set(ids);
+      this.clubPlayers = this.clubPlayers.filter((p) => !idSet.has(p.id));
+      this.storagePlayers = this.storagePlayers.filter((p) => !idSet.has(p.id));
+      this.unassignedPlayers = this.unassignedPlayers.filter((p) => !idSet.has(p.id));
+    }
+    async getAllInventory(onProgress, _forceRefresh = false) {
+      const storage = await this.getStoragePlayers(false, onProgress);
+      const unassigned = await this.getUnassignedPlayers(onProgress);
+      const club = await this.getClubPlayers(false, onProgress);
+      const all = [...storage, ...unassigned, ...club];
+      onProgress?.({
+        phase: "done",
+        fetchedCount: all.length,
+        message: `\u5361\u6C60\u8B80\u53D6\u5B8C\u6210\uFF1A\u5171 ${all.length} \u5F35\uFF08\u7403\u6703 ${club.length} \xB7 \u5009\u5EAB ${storage.length} \xB7 \u672A\u5206\u914D ${unassigned.length}\uFF09`
+      });
+      return all;
+    }
+    async getActiveSquadPlayerIds() {
+      return new Set(this.activeSquadIds);
+    }
+    async getStorageCapacity() {
+      return { used: this.storagePlayers.length, max: this.maxStorage };
+    }
+    async listChallenges() {
+      return this.challenges.slice();
+    }
+    async selectChallenge(id) {
+      const found = this.challenges.find((c) => c.id === id);
+      if (found) this.currentChallengeId = found.id;
+      return found ?? null;
+    }
+    async getCurrentChallenge() {
+      return this.challenges.find((c) => c.id === this.currentChallengeId) ?? this.challenges[0] ?? null;
+    }
+    async saveTraditionalSquad(challenge, squad) {
+      const idx = this.challenges.findIndex((c) => c.id === challenge.id);
+      if (idx >= 0 && this.challenges[idx].kind === "traditional") {
+        this.challenges[idx].existingPlayers = squad.slice(0, 11);
+      }
+      return { success: true, message: `\u5DF2\u5C07 ${squad.filter(Boolean).length} \u4F4D\u7403\u54E1\u586B\u5165\u300C${challenge.name}\u300D` };
+    }
+    async submitStreamlinedItems(challenge, items) {
+      const added = items.reduce((s, p) => s + calcStreamlinedItemScore(p), 0);
+      const ids = new Set(items.map((p) => p.id));
+      this.storagePlayers = this.storagePlayers.filter((p) => !ids.has(p.id));
+      this.unassignedPlayers = this.unassignedPlayers.filter((p) => !ids.has(p.id));
+      this.clubPlayers = this.clubPlayers.filter((p) => !ids.has(p.id));
+      const newScore = challenge.currentScore + added;
+      const idx = this.challenges.findIndex((c) => c.id === challenge.id);
+      if (idx >= 0 && this.challenges[idx].kind === "streamlined") {
+        this.challenges[idx].currentScore = newScore;
+      }
+      return {
+        success: true,
+        newScore,
+        message: `\u5DF2\u63D0\u4EA4 ${items.length} \u4F4D\u7403\u54E1 (+${added} \u5206\uFF0C\u7E3D\u9032\u5EA6 ${newScore}/${challenge.targetScore})`
+      };
+    }
+    async moveItem(item, destination) {
+      const removeFrom = (arr) => arr.filter((p) => p.id !== item.id);
+      this.unassignedPlayers = removeFrom(this.unassignedPlayers);
+      this.storagePlayers = removeFrom(this.storagePlayers);
+      this.clubPlayers = removeFrom(this.clubPlayers);
+      this.transferPlayers = removeFrom(this.transferPlayers);
+      if (destination === "storage") {
+        if (this.storagePlayers.length >= this.maxStorage) {
+          return { success: false, message: "SBC \u5009\u5EAB\u5DF2\u6EFF" };
+        }
+        this.storagePlayers.push({ ...item, isStorage: true, isUnassigned: false, sourceTag: "STO" });
+        return { success: true, message: `${item.name} \u5DF2\u9001\u5165 SBC \u5009\u5EAB` };
+      }
+      if (destination === "transfer") {
+        this.transferPlayers.push({ ...item, isStorage: false, isUnassigned: false, sourceTag: "TRD" });
+        return { success: true, message: `${item.name} \u5DF2\u9001\u81F3\u8F49\u6703\u540D\u55AE` };
+      }
+      this.clubPlayers.push({
+        ...item,
+        isStorage: false,
+        isUnassigned: false,
+        isDuplicate: false,
+        sourceTag: item.isTradeable ? "TRD" : "UT"
+      });
+      return { success: true, message: `${item.name} \u5DF2\u6536\u5165\u7403\u6703` };
+    }
+    async moveItemsBatch(items, destination) {
+      const movedIds = [];
+      for (const item of items) {
+        const res = await this.moveItem(item, destination);
+        if (res.success) movedIds.push(item.id);
+      }
+      return {
+        success: movedIds.length > 0,
+        movedIds,
+        message: `\u5DF2\u6279\u6B21\u79FB\u52D5 ${movedIds.length}/${items.length} \u5F35\u5361`
+      };
+    }
+    async syncMainView(options = {}) {
+      this.syncMainViewCount += 1;
+      this.syncMainViewHistory.push(options);
+    }
+    notify(message) {
+      this.lastNotification = message;
+    }
+  };
+
+  // src/core/cardEnhancer.ts
+  function formatCompactPrice(price, isExtinct = false) {
+    if (isExtinct) return "EXT";
+    if (price === null || price === void 0 || !Number.isFinite(price) || price <= 0) {
+      return "--";
+    }
+    if (price >= 1e6) {
+      const m = price / 1e6;
+      return `${m >= 10 ? m.toFixed(1) : m.toFixed(2).replace(/\.?0+$/, "")}M`;
+    }
+    if (price >= 1e3) {
+      const k = price / 1e3;
+      if (k >= 100) return `${Math.round(k)}K`;
+      return `${k.toFixed(1).replace(/\.0$/, "")}K`;
+    }
+    return `${Math.round(price)}`;
+  }
+  function estimateFodderFloorPrice(rating, quality, isSpecial = false) {
+    const ovr = Math.round(rating);
+    let floor;
+    if (ovr <= 74) {
+      floor = quality === "silver" ? 250 : 200;
+    } else if (ovr <= 80) {
+      floor = 400;
+    } else if (ovr === 81) {
+      floor = 550;
+    } else if (ovr === 82) {
+      floor = 700;
+    } else if (ovr === 83) {
+      floor = 900;
+    } else if (ovr === 84) {
+      floor = 1600;
+    } else if (ovr === 85) {
+      floor = 4200;
+    } else if (ovr === 86) {
+      floor = 7500;
+    } else if (ovr === 87) {
+      floor = 11500;
+    } else if (ovr === 88) {
+      floor = 16500;
+    } else if (ovr === 89) {
+      floor = 24e3;
+    } else if (ovr === 90) {
+      floor = 36e3;
+    } else {
+      floor = 52e3 + (ovr - 91) * 18e3;
+    }
+    return isSpecial ? Math.max(floor, 1e4) : floor;
+  }
+  var PRICE_LS_KEY = "fc27_enhancer_prices_v1";
+  var PRICE_DB_NAME = "fc27EnhancerDB";
+  var PRICE_STORE_NAME = "prices";
+  var PRICE_TTL_MS = 30 * 60 * 1e3;
+  var PriceService = class {
+    constructor() {
+      __publicField(this, "memoryCache", /* @__PURE__ */ new Map());
+      __publicField(this, "dbPromise", null);
+      __publicField(this, "platform", "console");
+      __publicField(this, "initialized", false);
+    }
+    setPlatform(platform) {
+      this.platform = platform;
+    }
+    getPlatform() {
+      return this.platform;
+    }
+    async init() {
+      if (this.initialized) return;
+      this.initialized = true;
+      this.loadFromLocalStorage();
+      const db = await this.openDb();
+      if (!db) return;
+      await new Promise((resolve) => {
+        try {
+          const tx = db.transaction(PRICE_STORE_NAME, "readonly");
+          const store = tx.objectStore(PRICE_STORE_NAME);
+          const req = store.getAll();
+          req.onsuccess = () => {
+            const rows = Array.isArray(req.result) ? req.result : [];
+            for (const row of rows) {
+              if (row && typeof row.definitionId === "number" && typeof row.price === "number") {
+                this.memoryCache.set(row.definitionId, {
+                  price: row.price,
+                  isExtinct: Boolean(row.isExtinct),
+                  sourceTag: row.sourceTag,
+                  updatedAt: row.updatedAt || 0,
+                  platform: row.platform === "pc" ? "pc" : "console"
+                });
+              }
+            }
+            resolve();
+          };
+          req.onerror = () => resolve();
+        } catch {
+          resolve();
+        }
+      });
+    }
+    openDb() {
+      if (this.dbPromise) return this.dbPromise;
+      if (typeof indexedDB === "undefined") {
+        this.dbPromise = Promise.resolve(null);
+        return this.dbPromise;
+      }
+      this.dbPromise = new Promise((resolve) => {
+        try {
+          const req = indexedDB.open(PRICE_DB_NAME, 1);
+          req.onupgradeneeded = () => {
+            const db = req.result;
+            if (!db.objectStoreNames.contains(PRICE_STORE_NAME)) {
+              db.createObjectStore(PRICE_STORE_NAME, { keyPath: "definitionId" });
+            }
+          };
+          req.onsuccess = () => resolve(req.result);
+          req.onerror = () => resolve(null);
+        } catch {
+          resolve(null);
+        }
+      });
+      return this.dbPromise;
+    }
+    loadFromLocalStorage() {
+      const raw = safeLocalStorageGet(PRICE_LS_KEY);
+      if (!raw) return;
+      try {
+        const parsed = JSON.parse(raw);
+        for (const [defId, entry] of Object.entries(parsed)) {
+          if (entry && typeof entry.price === "number") {
+            this.memoryCache.set(Number(defId), entry);
+          }
+        }
+      } catch {
+      }
+    }
+    persistEntry(definitionId, entry) {
+      this.memoryCache.set(definitionId, entry);
+      try {
+        const serialized = {};
+        let count = 0;
+        for (const [k, v] of this.memoryCache.entries()) {
+          if (count++ >= 600) break;
+          serialized[String(k)] = v;
+        }
+        safeLocalStorageSet(PRICE_LS_KEY, JSON.stringify(serialized));
+      } catch {
+      }
+      this.openDb().then((db) => {
+        if (!db) return;
+        try {
+          const tx = db.transaction(PRICE_STORE_NAME, "readwrite");
+          tx.objectStore(PRICE_STORE_NAME).put({ definitionId, ...entry });
+        } catch {
+        }
+      });
+    }
+    getCachedPrice(definitionId) {
+      const entry = this.memoryCache.get(definitionId);
+      if (!entry) return null;
+      if (Date.now() - entry.updatedAt > PRICE_TTL_MS) return null;
+      return entry;
+    }
+    getDisplayPrice(item) {
+      const cached = this.getCachedPrice(item.definitionId);
+      if (cached) {
+        return {
+          price: cached.price,
+          isExtinct: Boolean(cached.isExtinct),
+          isEstimated: false
+        };
+      }
+      if (item.marketPrice !== null && item.marketPrice > 0) {
+        return {
+          price: item.marketPrice,
+          isExtinct: Boolean(item.isExtinct),
+          isEstimated: false
+        };
+      }
+      return {
+        price: estimateFodderFloorPrice(item.rating, item.quality, item.isSpecial),
+        isExtinct: Boolean(item.isExtinct),
+        isEstimated: true
+      };
+    }
+    /**
+     * Optional remote price lookup via GM_xmlhttpRequest (Tampermonkey) or fetch (if CORS allowed).
+     * Always gracefully falls back to local cache / fodder floor with zero thrown errors.
+     */
+    async fetchPriceIfNeeded(item, allowNetwork = true) {
+      const cached = this.getCachedPrice(item.definitionId);
+      if (cached) return cached;
+      if (!allowNetwork) return null;
+      const url = `https://www.fut.gg/api/fut/player-prices/27/?ids=${encodeURIComponent(
+        String(item.definitionId)
+      )}`;
+      const payload = await httpGetJson(url, 4500);
+      const row = payload?.data?.find((d) => Number(d.eaId) === item.definitionId);
+      if (!row) return null;
+      const rawPrice = this.platform === "pc" ? row.pcPrice ?? row.price : row.price;
+      if (!rawPrice || rawPrice <= 0) return null;
+      const entry = {
+        price: Math.round(rawPrice),
+        isExtinct: Boolean(row.isExtinct),
+        updatedAt: Date.now(),
+        platform: this.platform
+      };
+      this.persistEntry(item.definitionId, entry);
+      return entry;
+    }
+  };
+  function computeMetaBadge(item) {
+    const s = item.stats;
+    const pos = (item.preferredPosition || "CM").toUpperCase();
+    let weighted;
+    if (pos === "GK") {
+      weighted = s.pace * 0.1 + s.shooting * 0.05 + s.passing * 0.15 + s.dribbling * 0.1 + s.defending * 0.35 + s.physicality * 0.25;
+      weighted = Math.max(weighted, item.rating - 1);
+    } else if (pos === "ST" || pos === "CF" || pos === "LW" || pos === "RW") {
+      weighted = s.pace * 0.3 + s.shooting * 0.28 + s.passing * 0.1 + s.dribbling * 0.24 + s.defending * 0.02 + s.physicality * 0.06;
+    } else if (pos === "CAM" || pos === "LM" || pos === "RM") {
+      weighted = s.pace * 0.25 + s.shooting * 0.18 + s.passing * 0.23 + s.dribbling * 0.27 + s.defending * 0.02 + s.physicality * 0.05;
+    } else if (pos === "CM" || pos === "CDM") {
+      weighted = s.pace * 0.18 + s.shooting * 0.1 + s.passing * 0.24 + s.dribbling * 0.2 + s.defending * 0.16 + s.physicality * 0.12;
+    } else {
+      weighted = s.pace * 0.26 + s.shooting * 0.02 + s.passing * 0.1 + s.dribbling * 0.12 + s.defending * 0.3 + s.physicality * 0.2;
+    }
+    const psBonus = Math.min(3, s.playStylesPlusCount || 0) * 1.8;
+    const smWfBonus = (Math.max(0, (s.skillMoves || 3) - 3) + Math.max(0, (s.weakFoot || 3) - 3)) * (pos === "CB" || pos === "GK" ? 0.4 : 1);
+    const holoBonus = item.holographic === "pristine" ? 0.5 : 0;
+    const score = Math.min(99, Math.max(30, Math.round(weighted + psBonus + smWfBonus + holoBonus)));
+    let tier;
+    if (score >= 90) tier = "S";
+    else if (score >= 84) tier = "A";
+    else if (score >= 78) tier = "B";
+    else if (score >= 71) tier = "C";
+    else if (score >= 64) tier = "D";
+    else tier = "E";
+    return { tier, score };
+  }
+  var SOURCE_TAG_LABELS = {
+    UT: "UT",
+    TRD: "TRD",
+    SBC: "SBC",
+    OBJ: "OBJ",
+    SP: "SP",
+    EVO: "EVO",
+    DUP: "DUP",
+    STO: "STO",
+    HOLO: "HOLO"
+  };
+  var KNOWN_SPECIAL_RARITY_LABELS = {
+    3: { label: "TOTW", title: "\u9031\u9ED1 (TOTW)", variant: "totw" },
+    5: { label: "TOTY", title: "\u5E74\u5EA6\u6700\u4F73 (TOTY)", variant: "special" },
+    11: { label: "TOTS", title: "\u8CFD\u5B63\u6700\u4F73 (TOTS)", variant: "special" },
+    12: { label: "ICON", title: "Icon \u50B3\u5947", variant: "icon" },
+    16: { label: "FUTTIES", title: "FUTTIES", variant: "special" },
+    18: { label: "ICON", title: "Special Icon", variant: "icon" },
+    31: { label: "RTTK", title: "UWCL RTTK", variant: "special" },
+    32: { label: "RTTF", title: "UWCL RTTF", variant: "special" },
+    45: { label: "POTM", title: "UEL POTM", variant: "special" },
+    46: { label: "RTTK", title: "UEL RTTK", variant: "special" },
+    47: { label: "UCL", title: "UCL Common", variant: "special" },
+    48: { label: "UCL\u2605", title: "UCL Rare", variant: "special" },
+    49: { label: "POTM", title: "UCL POTM", variant: "special" },
+    57: { label: "SD", title: "Showdown", variant: "special" },
+    58: { label: "SD+", title: "Showdown Upgrade", variant: "special" },
+    62: { label: "SD", title: "Showdown", variant: "special" },
+    63: { label: "SD+", title: "Showdown Upgrade", variant: "special" },
+    72: { label: "HERO", title: "Hero \u82F1\u96C4", variant: "hero" },
+    87: { label: "FND", title: "Squad Foundations", variant: "special" },
+    90: { label: "MOM", title: "Moments", variant: "special" },
+    116: { label: "ICON", title: "Captains Icon", variant: "icon" },
+    124: { label: "RTTF", title: "UCL RTTF", variant: "special" },
+    125: { label: "RTTF", title: "UEL RTTF", variant: "special" },
+    126: { label: "RTTF", title: "UECL RTTF", variant: "special" },
+    130: { label: "HERO", title: "Greats of the Game Hero", variant: "hero" },
+    131: { label: "ICON", title: "Greats of the Game Icon", variant: "icon" },
+    155: { label: "ICON", title: "TOTY Icon", variant: "icon" }
+  };
+  function isNonCommonCard(item) {
+    if (item.rarityId !== 0) return true;
+    if (item.isSpecial || item.isIcon || item.isHero) return true;
+    if (item.holographic !== "none") return true;
+    if (item.sourceTag === "EVO" || item.sourceTag === "SBC" || item.sourceTag === "OBJ" || item.sourceTag === "SP") {
+      return true;
+    }
+    return false;
+  }
+  function getNonCommonRarityBadge(item) {
+    if (!isNonCommonCard(item)) return null;
+    if (item.isIcon) {
+      return { label: "ICON", title: item.rarityName || "Icon \u50B3\u5947", variant: "icon" };
+    }
+    if (item.isHero) {
+      return { label: "HERO", title: item.rarityName || "Hero \u82F1\u96C4", variant: "hero" };
+    }
+    const known = KNOWN_SPECIAL_RARITY_LABELS[item.rarityId];
+    if (known) {
+      return {
+        label: known.label,
+        title: item.rarityName || known.title,
+        variant: known.variant
+      };
+    }
+    if (item.rarityId === 1 && !item.isSpecial) {
+      return {
+        label: "\u2605RARE",
+        title: item.rarityName || "\u7A00\u6709\u5361 (Rare)",
+        variant: "rare"
+      };
+    }
+    if (item.sourceTag === "EVO") {
+      return { label: "EVO", title: item.rarityName || "Evolution \u9032\u5316\u5361", variant: "special" };
+    }
+    const cleanName = item.rarityName?.trim();
+    if (cleanName && cleanName.length <= 7) {
+      return {
+        label: cleanName.toUpperCase(),
+        title: cleanName,
+        variant: "special"
+      };
+    }
+    return {
+      label: "\u2605SPEC",
+      title: cleanName || (item.rarityId > 1 ? `\u7279\u6B8A\u5361 (Rarity #${item.rarityId})` : "\u7279\u6B8A\u5361 (Special)"),
+      variant: "special"
+    };
+  }
+  function decorateCardElement(rootEl, item, ctx) {
+    if (!rootEl) return;
+    const existingLayer = rootEl.querySelector(":scope > .fc27e-card-overlay");
+    if (!ctx.showBadges) {
+      existingLayer?.remove();
+      rootEl.classList.remove("fc27e-card-host");
+      return;
+    }
+    rootEl.classList.add("fc27e-card-host");
+    if (getComputedStyle(rootEl).position === "static") {
+      rootEl.style.position = "relative";
+    }
+    const locked = ctx.lockManager.isLocked(item);
+    const { tier } = computeMetaBadge(item);
+    const rarityBadge = getNonCommonRarityBadge(item);
+    const priceInfo = ctx.priceService.getDisplayPrice(item);
+    const isPrecious = priceInfo.price >= ctx.preciousThreshold && ctx.preciousThreshold > 0;
+    const priceText = formatCompactPrice(priceInfo.price, priceInfo.isExtinct);
+    const tagText = SOURCE_TAG_LABELS[item.sourceTag] ?? item.sourceTag;
+    let overlay = existingLayer;
+    if (!overlay) {
+      overlay = document.createElement("div");
+      overlay.className = "fc27e-card-overlay";
+      overlay.innerHTML = `
+      <span class="fc27e-meta-badge"></span>
+      <span class="fc27e-rarity-badge"></span>
+      <button type="button" class="fc27e-lock-btn" title="\u9396\u5B9A/\u89E3\u9396\u6B64\u7403\u54E1\uFF08\u9632\u6B62 SBC \u8AA4\u4EA4\uFF09" aria-label="\u9396\u5B9A\u7403\u54E1"></button>
+      <div class="fc27e-price-pill">
+        <span class="fc27e-ut-badge"></span>
+        <span class="fc27e-source-tag"></span>
+        <span class="fc27e-price-val"></span>
+      </div>
+    `;
+      rootEl.appendChild(overlay);
+    }
+    rootEl.classList.toggle("fc27e-card-locked", locked);
+    rootEl.classList.toggle("fc27e-card-holo", item.holographic !== "none");
+    rootEl.classList.toggle("fc27e-card-ut", !item.isTradeable);
+    rootEl.classList.toggle("fc27e-card-trd", item.isTradeable);
+    rootEl.classList.toggle("fc27e-card-noncommon", Boolean(rarityBadge));
+    rootEl.dataset.tradeable = item.isTradeable ? "true" : "false";
+    rootEl.dataset.nonCommon = rarityBadge ? "true" : "false";
+    const metaEl = overlay.querySelector(".fc27e-meta-badge");
+    metaEl.textContent = tier;
+    metaEl.className = `fc27e-meta-badge fc27e-meta-${tier.toLowerCase()}`;
+    let rarityEl = overlay.querySelector(".fc27e-rarity-badge");
+    if (!rarityEl) {
+      rarityEl = document.createElement("span");
+      rarityEl.className = "fc27e-rarity-badge";
+      overlay.appendChild(rarityEl);
+    }
+    if (rarityBadge) {
+      rarityEl.style.display = "";
+      rarityEl.textContent = rarityBadge.label;
+      rarityEl.title = rarityBadge.title;
+      rarityEl.className = `fc27e-rarity-badge is-${rarityBadge.variant}`;
+    } else {
+      rarityEl.style.display = "none";
+      rarityEl.textContent = "";
+      rarityEl.title = "";
+    }
+    const lockBtn = overlay.querySelector(".fc27e-lock-btn");
+    lockBtn.textContent = locked ? "\u{1F512}" : "\u{1F513}";
+    lockBtn.classList.toggle("is-locked", locked);
+    lockBtn.onclick = (ev) => {
+      ev.stopPropagation();
+      ev.preventDefault();
+      const nowLocked = ctx.lockManager.toggleLock(item);
+      decorateCardElement(rootEl, item, ctx);
+      ctx.onLockToggle?.(item, nowLocked);
+    };
+    const pillEl = overlay.querySelector(".fc27e-price-pill");
+    pillEl.classList.toggle("is-precious", isPrecious);
+    const utEl = overlay.querySelector(".fc27e-ut-badge");
+    if (item.isTradeable) {
+      utEl.textContent = "TRD";
+      utEl.title = "\u53EF\u4EA4\u6613 (Tradeable)";
+      utEl.className = "fc27e-ut-badge is-trd";
+    } else {
+      utEl.textContent = "\u2298UT";
+      utEl.title = "\u4E0D\u53EF\u4EA4\u6613 (Untradeable)";
+      utEl.className = "fc27e-ut-badge is-ut";
+    }
+    const tagEl = overlay.querySelector(".fc27e-source-tag");
+    const showOriginTag = item.sourceTag !== "UT" && item.sourceTag !== "TRD";
+    if (showOriginTag) {
+      tagEl.style.display = "";
+      tagEl.textContent = tagText;
+      tagEl.className = `fc27e-source-tag fc27e-tag-${item.sourceTag.toLowerCase()}`;
+    } else {
+      tagEl.style.display = "none";
+      tagEl.textContent = "";
+    }
+    const priceEl = overlay.querySelector(".fc27e-price-val");
+    priceEl.textContent = priceInfo.isEstimated ? `~${priceText}` : priceText;
+  }
+
+  // src/core/protection.ts
+  var LOCKS_STORAGE_KEY = "fc27_enhancer_locks_v1";
+  var LockManager = class {
+    constructor(persist = true) {
+      this.persist = persist;
+      __publicField(this, "lockedItemIds", /* @__PURE__ */ new Set());
+      __publicField(this, "lockedDefIds", /* @__PURE__ */ new Set());
+      __publicField(this, "listeners", /* @__PURE__ */ new Set());
+      if (persist) this.load();
+    }
+    load() {
+      const raw = safeLocalStorageGet(LOCKS_STORAGE_KEY);
+      if (!raw) return;
+      try {
+        const parsed = JSON.parse(raw);
+        this.lockedItemIds = new Set(
+          Array.isArray(parsed.itemIds) ? parsed.itemIds.map(Number) : []
+        );
+        this.lockedDefIds = new Set(
+          Array.isArray(parsed.definitionIds) ? parsed.definitionIds.map(Number) : []
+        );
+      } catch {
+      }
+    }
+    save() {
+      if (!this.persist) return;
+      const payload = {
+        itemIds: Array.from(this.lockedItemIds),
+        definitionIds: Array.from(this.lockedDefIds)
+      };
+      safeLocalStorageSet(LOCKS_STORAGE_KEY, JSON.stringify(payload));
+    }
+    emit() {
+      for (const cb of this.listeners) {
+        try {
+          cb();
+        } catch {
+        }
+      }
+    }
+    onChange(cb) {
+      this.listeners.add(cb);
+      return () => this.listeners.delete(cb);
+    }
+    isLocked(item) {
+      return this.lockedItemIds.has(item.id) || this.lockedDefIds.has(item.definitionId);
+    }
+    isItemIdLocked(itemId) {
+      return this.lockedItemIds.has(itemId);
+    }
+    isDefinitionLocked(definitionId) {
+      return this.lockedDefIds.has(definitionId);
+    }
+    lockItem(item, byDefinition = false) {
+      if (byDefinition) {
+        this.lockedDefIds.add(item.definitionId);
+      } else {
+        this.lockedItemIds.add(item.id);
+      }
+      this.save();
+      this.emit();
+    }
+    unlockItem(item) {
+      this.lockedItemIds.delete(item.id);
+      this.lockedDefIds.delete(item.definitionId);
+      this.save();
+      this.emit();
+    }
+    toggleLock(item, byDefinition = false) {
+      if (this.isLocked(item)) {
+        this.unlockItem(item);
+        return false;
+      }
+      this.lockItem(item, byDefinition);
+      return true;
+    }
+    clearAll() {
+      this.lockedItemIds.clear();
+      this.lockedDefIds.clear();
+      this.save();
+      this.emit();
+    }
+    getStats() {
+      return {
+        itemCount: this.lockedItemIds.size,
+        defCount: this.lockedDefIds.size,
+        itemIds: Array.from(this.lockedItemIds),
+        definitionIds: Array.from(this.lockedDefIds)
+      };
+    }
+  };
+  function getProtectionReason(item, settings, lockManager, activeSquadIds) {
+    if (item.concept) return "\u6982\u5FF5\u7403\u54E1";
+    if (item.loans >= 0) return "\u79DF\u501F\u7403\u54E1";
+    if (item.isTimeLimited) return "\u9650\u6642\u7403\u54E1";
+    if (item.isAcademy) return "\u9032\u5316\u4E2D\u7403\u54E1 (Academy)";
+    if (lockManager.isLocked(item)) return "\u5DF2\u624B\u52D5\u9396\u5B9A";
+    const isUntradeableDup = !item.isTradeable && (item.isDuplicate || item.isStorage || item.isUnassigned);
+    if (settings.protectActiveSquad && activeSquadIds.has(item.id)) {
+      return "\u73FE\u5F79\u4E3B\u529B\u9663\u5BB9";
+    }
+    if (settings.protectHolographic && item.holographic !== "none") {
+      if (!(isUntradeableDup && settings.allowDuplicateSpecial)) {
+        return item.holographic === "pristine" ? "Pristine Holographic \u9583\u5361\u4FDD\u8B77" : "Holographic \u9583\u5361\u4FDD\u8B77";
+      }
+    }
+    if (settings.protectEvo && item.sourceTag === "EVO") {
+      return "Evolution \u9032\u5316\u5361\u4FDD\u8B77";
+    }
+    if (settings.protectRewardCards && (item.sourceTag === "SBC" || item.sourceTag === "OBJ" || item.sourceTag === "SP")) {
+      if (!(isUntradeableDup && settings.allowDuplicateSpecial)) {
+        return `${item.sourceTag} \u734E\u52F5\u5361\u4FDD\u8B77`;
+      }
+    }
+    if (settings.untradeableOnly && item.isTradeable) {
+      return "\u5DF2\u958B\u555F\u300C\u50C5\u7528\u4E0D\u53EF\u4EA4\u6613\u300D";
+    }
+    if (settings.maxCardPrice > 0 && item.marketPrice !== null && item.marketPrice > settings.maxCardPrice && !isUntradeableDup) {
+      return `\u9AD8\u50F9\u4FDD\u8B77 (> ${settings.maxCardPrice.toLocaleString()})`;
+    }
+    return null;
+  }
+
+  // src/core/sbcSolverTraditional.ts
+  function getItemRatingTier(item) {
+    if (typeof item.ratingTier === "number" && item.ratingTier >= 1 && item.ratingTier <= 3) {
+      return item.ratingTier;
+    }
+    if (item.rating <= 64) return 1;
+    if (item.rating <= 74) return 2;
+    return 3;
+  }
+  var TIER_LABELS = {
+    1: "\u9285\u5361 (Bronze)",
+    2: "\u9280\u5361 (Silver)",
+    3: "\u91D1\u5361 (Gold)"
+  };
+  function satisfiesScope(actual, target, scope) {
+    if (scope === "GREATER") return actual >= target;
+    if (scope === "LOWER") return actual <= target;
+    return actual === target;
+  }
+  function qualityRankFromVal(v) {
+    if (typeof v === "string") {
+      const low = v.toLowerCase();
+      if (low === "bronze") return 1;
+      if (low === "silver") return 2;
+      if (low === "gold") return 3;
+      return Number(v) || 0;
+    }
+    return v;
+  }
+  function scopeLabel(scope) {
+    if (scope === "GREATER") return "\u2265";
+    if (scope === "LOWER") return "\u2264";
+    return "=";
+  }
+  function numericValueList(vals) {
+    return vals.map((v) => Number(v)).filter((n) => Number.isFinite(n) && n !== -1);
+  }
+  function playerMatchesTerm(player, term, scopeForQuality = "EXACT", playerChem) {
+    const nums = numericValueList(term.eligibilityValues);
+    const first = nums[0] ?? 0;
+    switch (term.requirementKey) {
+      case "PLAYER_QUALITY": {
+        const targetTier = qualityRankFromVal(term.eligibilityValues[0] ?? 0);
+        return satisfiesScope(getItemRatingTier(player), targetTier, scopeForQuality);
+      }
+      case "PLAYER_LEVEL": {
+        const targetRanks = term.eligibilityValues.map(qualityRankFromVal);
+        return targetRanks.includes(getItemRatingTier(player));
+      }
+      case "PLAYER_MIN_OVR":
+        return player.rating >= first;
+      case "PLAYER_MAX_OVR":
+        return player.rating <= first;
+      case "PLAYER_EXACT_OVR":
+        return player.rating === first;
+      case "PLAYER_RARITY":
+        return nums.includes(player.rarityId);
+      case "PLAYER_RARITY_GROUP":
+        return player.groups.some((g) => nums.includes(g));
+      case "CLUB_ID":
+        return nums.includes(player.teamId) || nums.includes(player.normalizedClubId);
+      case "LEAGUE_ID":
+        return nums.includes(player.leagueId);
+      case "NATION_ID":
+        return nums.includes(player.nationId);
+      case "PLAYER_TRADABILITY":
+        return first === 1 ? !player.isTradeable : player.isTradeable;
+      case "FIRST_OWNER_PLAYERS_COUNT":
+        return Boolean(player.isFirstOwner);
+      case "LEGEND_COUNT":
+        return player.isIcon;
+      case "ALL_PLAYERS_CHEMISTRY_POINTS":
+        return playerChem !== void 0 ? playerChem >= first : true;
+      default:
+        return true;
+    }
+  }
+  function resolveRequiredCount(rawCount, requiredSlots) {
+    if (typeof rawCount !== "number" || !Number.isFinite(rawCount) || rawCount < 0) {
+      return { effectiveCount: requiredSlots, isAllSquad: true };
+    }
+    return { effectiveCount: rawCount, isAllSquad: rawCount >= requiredSlots && requiredSlots > 0 };
+  }
+  function evaluateConstraints(squad, formation, brickIndices, constraints, eligibilityOperation = "AND") {
+    const brickSet = new Set(brickIndices);
+    const requiredFreeSlots = [];
+    const activePlayers = [];
+    const activeSlotIndices = [];
+    const ratingsForCalc = new Array(11).fill(0);
+    for (let i = 0; i < 11; i++) {
+      const pos = formation[i] ?? "ANY";
+      if (brickSet.has(i) || pos === "BRICK") continue;
+      requiredFreeSlots.push(i);
+      const p = squad[i];
+      if (p) {
+        activePlayers.push(p);
+        activeSlotIndices.push(i);
+        ratingsForCalc[i] = p.rating;
+      }
+    }
+    const requiredSlots = requiredFreeSlots.length;
+    const squadRating = calcSquadRating(ratingsForCalc);
+    const { totalChem, playerChems } = calcChemistry(squad, formation);
+    const details = [];
+    const allFilled = activePlayers.length >= requiredSlots;
+    let passedCount = 0;
+    let feasibilityScore = allFilled ? 10 : activePlayers.length * 0.8;
+    for (const req of constraints) {
+      const key = req.requirementKey;
+      const scope = req.scope;
+      const rawCount = req.count;
+      const nums = numericValueList(req.eligibilityValues);
+      const firstNum = nums[0] ?? 0;
+      let passed = true;
+      let actual = 0;
+      let target = "";
+      let message = "";
+      if (Array.isArray(req.terms) && req.terms.length > 1) {
+        const { effectiveCount } = resolveRequiredCount(rawCount, requiredSlots);
+        const cnt = activePlayers.filter((p, idx) => {
+          const slotChem = playerChems[activeSlotIndices[idx]] ?? 0;
+          return req.terms.every((t) => playerMatchesTerm(p, t, scope, slotChem));
+        }).length;
+        actual = cnt;
+        target = `${scopeLabel(scope)} ${effectiveCount} \u4F4D`;
+        passed = satisfiesScope(cnt, effectiveCount, scope);
+        if (!passed) feasibilityScore -= Math.abs(cnt - effectiveCount) * 1.8;
+        message = req.label ? `${req.label}\uFF08${cnt}/${effectiveCount}\uFF09` : `\u7D44\u5408\u689D\u4EF6 ${cnt} (${target})`;
+      } else {
+        switch (key) {
+          case "PLAYER_COUNT":
+          case "PLAYERS_IN_SQUAD": {
+            const t = firstNum > 0 ? firstNum : rawCount > 0 ? rawCount : requiredSlots;
+            actual = activePlayers.length;
+            target = `${scopeLabel(scope)} ${t}`;
+            passed = satisfiesScope(activePlayers.length, t, scope);
+            if (!passed) feasibilityScore -= Math.abs(activePlayers.length - t) * 2.5;
+            message = `\u9663\u5BB9\u4EBA\u6578 ${actual} (${target})`;
+            break;
+          }
+          case "TEAM_RATING": {
+            actual = squadRating;
+            target = `${scopeLabel(scope)} ${firstNum}`;
+            passed = satisfiesScope(squadRating, firstNum, scope);
+            if (!passed) {
+              const diff = scope === "GREATER" ? Math.max(0, firstNum - squadRating) : scope === "LOWER" ? Math.max(0, squadRating - firstNum) : Math.abs(squadRating - firstNum);
+              feasibilityScore -= diff * 2.5;
+            }
+            message = `\u7403\u968A\u8A55\u5206 ${actual} (${target})`;
+            break;
+          }
+          case "TEAM_STAR_RATING": {
+            const stars = squadRating >= 85 ? 10 : squadRating >= 80 ? 9 : squadRating >= 75 ? 8 : squadRating >= 70 ? 7 : squadRating >= 65 ? 6 : 5;
+            actual = stars / 2;
+            target = `${scopeLabel(scope)} ${firstNum / 2}\u2605`;
+            passed = satisfiesScope(stars, firstNum, scope);
+            if (!passed) feasibilityScore -= Math.abs(stars - firstNum) * 1.5;
+            message = `\u7403\u968A\u661F\u7D1A ${actual}\u2605 (${target})`;
+            break;
+          }
+          case "CHEMISTRY_POINTS": {
+            actual = totalChem;
+            target = `${scopeLabel(scope)} ${firstNum}`;
+            passed = satisfiesScope(totalChem, firstNum, scope);
+            if (!passed) {
+              const diff = scope === "GREATER" ? Math.max(0, firstNum - totalChem) : scope === "LOWER" ? Math.max(0, totalChem - firstNum) : Math.abs(totalChem - firstNum);
+              feasibilityScore -= diff * 0.9;
+            }
+            message = `\u7403\u968A\u5316\u5B78 ${actual} (${target})`;
+            break;
+          }
+          case "ALL_PLAYERS_CHEMISTRY_POINTS": {
+            const minC = requiredFreeSlots.length > 0 ? Math.min(...requiredFreeSlots.map((idx) => squad[idx] ? playerChems[idx] : 0)) : 0;
+            const maxC = requiredFreeSlots.length > 0 ? Math.max(...requiredFreeSlots.map((idx) => squad[idx] ? playerChems[idx] : 0)) : 0;
+            actual = `${minC}\u2013${maxC}`;
+            target = `\u6BCF\u4F4D ${scopeLabel(scope)} ${firstNum}`;
+            passed = allFilled && requiredFreeSlots.every((idx) => satisfiesScope(playerChems[idx] ?? 0, firstNum, scope));
+            if (!passed) {
+              let deficit = 0;
+              for (const idx of requiredFreeSlots) {
+                const c = squad[idx] ? playerChems[idx] : 0;
+                if (!satisfiesScope(c, firstNum, scope)) deficit += Math.abs(firstNum - c) + 0.5;
+              }
+              feasibilityScore -= deficit;
+            }
+            message = `\u55AE\u4EBA\u5316\u5B78 ${actual} (${target})`;
+            break;
+          }
+          case "PLAYER_MIN_OVR": {
+            const { effectiveCount } = resolveRequiredCount(rawCount, requiredSlots);
+            const cnt = activePlayers.filter((p) => p.rating >= firstNum).length;
+            actual = cnt;
+            target = `${scopeLabel(scope)} ${effectiveCount} \u4F4D \u2265${firstNum}`;
+            passed = satisfiesScope(cnt, effectiveCount, scope);
+            if (!passed) feasibilityScore -= Math.abs(cnt - effectiveCount) * 1.6;
+            message = `\u8A55\u5206\u2265${firstNum}: ${cnt}/${effectiveCount} \u4F4D`;
+            break;
+          }
+          case "PLAYER_MAX_OVR": {
+            const { effectiveCount } = resolveRequiredCount(rawCount, requiredSlots);
+            const cnt = activePlayers.filter((p) => p.rating <= firstNum).length;
+            actual = cnt;
+            target = `${scopeLabel(scope)} ${effectiveCount} \u4F4D \u2264${firstNum}`;
+            passed = satisfiesScope(cnt, effectiveCount, scope);
+            if (!passed) feasibilityScore -= Math.abs(cnt - effectiveCount) * 1.6;
+            message = `\u8A55\u5206\u2264${firstNum}: ${cnt}/${effectiveCount} \u4F4D`;
+            break;
+          }
+          case "PLAYER_EXACT_OVR": {
+            const { effectiveCount } = resolveRequiredCount(rawCount, requiredSlots);
+            const cnt = activePlayers.filter((p) => p.rating === firstNum).length;
+            actual = cnt;
+            target = `${scopeLabel(scope)} ${effectiveCount} \u4F4D =${firstNum}`;
+            passed = satisfiesScope(cnt, effectiveCount, scope);
+            if (!passed) feasibilityScore -= Math.abs(cnt - effectiveCount) * 1.6;
+            message = `\u8A55\u5206=${firstNum}: ${cnt}/${effectiveCount} \u4F4D`;
+            break;
+          }
+          case "PLAYER_QUALITY": {
+            const targetTier = qualityRankFromVal(req.eligibilityValues[0] ?? 0);
+            const { effectiveCount, isAllSquad } = resolveRequiredCount(rawCount, requiredSlots);
+            const cnt = activePlayers.filter(
+              (p) => satisfiesScope(getItemRatingTier(p), targetTier, scope)
+            ).length;
+            actual = cnt;
+            const tierStr = TIER_LABELS[targetTier] ?? `Tier ${targetTier}`;
+            target = isAllSquad ? `\u5168\u54E1 ${scopeLabel(scope)} ${tierStr}` : `\u2265 ${effectiveCount} \u4F4D (${scopeLabel(scope)} ${tierStr})`;
+            passed = isAllSquad ? allFilled && cnt === requiredSlots : cnt >= effectiveCount;
+            if (!passed) {
+              const need = isAllSquad ? requiredSlots : effectiveCount;
+              feasibilityScore -= Math.max(1, need - cnt) * 3;
+            }
+            message = `\u54C1\u8CEA\u8981\u6C42 ${scopeLabel(scope)} ${tierStr}: ${cnt}/${isAllSquad ? requiredSlots : effectiveCount} \u4F4D`;
+            break;
+          }
+          case "PLAYER_LEVEL": {
+            const targetRanks = req.eligibilityValues.map(qualityRankFromVal);
+            const { effectiveCount, isAllSquad } = resolveRequiredCount(rawCount, requiredSlots);
+            const cnt = activePlayers.filter(
+              (p) => targetRanks.includes(getItemRatingTier(p))
+            ).length;
+            actual = cnt;
+            target = isAllSquad ? `\u5168\u54E1 (${requiredSlots} \u4F4D)` : `${scopeLabel(scope)} ${effectiveCount} \u4F4D`;
+            passed = isAllSquad ? allFilled && cnt === requiredSlots : satisfiesScope(cnt, effectiveCount, scope);
+            if (!passed) {
+              feasibilityScore -= Math.max(1, Math.abs(cnt - effectiveCount)) * 2.2;
+            }
+            message = `\u5361\u968E\u7D1A\u8981\u6C42: ${cnt}/${effectiveCount} \u4F4D`;
+            break;
+          }
+          case "PLAYER_RARITY": {
+            const { effectiveCount, isAllSquad } = resolveRequiredCount(rawCount, requiredSlots);
+            const cnt = activePlayers.filter((p) => nums.includes(p.rarityId)).length;
+            actual = cnt;
+            target = `${scopeLabel(scope)} ${effectiveCount} \u4F4D`;
+            passed = isAllSquad ? allFilled && cnt === requiredSlots : satisfiesScope(cnt, effectiveCount, scope);
+            if (!passed) feasibilityScore -= Math.abs(cnt - effectiveCount) * 1.8;
+            message = `\u6307\u5B9A\u5361\u7A2E: ${cnt}/${effectiveCount} \u4F4D`;
+            break;
+          }
+          case "PLAYER_RARITY_GROUP": {
+            const { effectiveCount, isAllSquad } = resolveRequiredCount(rawCount, requiredSlots);
+            const cnt = activePlayers.filter(
+              (p) => p.groups.some((g) => nums.includes(g))
+            ).length;
+            actual = cnt;
+            target = `${scopeLabel(scope)} ${effectiveCount} \u4F4D`;
+            passed = isAllSquad ? allFilled && cnt === requiredSlots : satisfiesScope(cnt, effectiveCount, scope);
+            if (!passed) feasibilityScore -= Math.abs(cnt - effectiveCount) * 1.8;
+            message = `\u6307\u5B9A\u5361\u7D44: ${cnt}/${effectiveCount} \u4F4D`;
+            break;
+          }
+          case "SAME_CLUB_COUNT": {
+            const counts = /* @__PURE__ */ new Map();
+            for (const p of activePlayers) {
+              const k = p.normalizedClubId || p.teamId;
+              counts.set(k, (counts.get(k) ?? 0) + 1);
+            }
+            const maxSame = counts.size > 0 ? Math.max(...counts.values()) : 0;
+            actual = maxSame;
+            target = `${scopeLabel(scope)} ${firstNum}`;
+            passed = activePlayers.length > 0 && satisfiesScope(maxSame, firstNum, scope);
+            if (!passed) feasibilityScore -= Math.abs(maxSame - firstNum) * 1.6;
+            message = `\u540C\u7403\u6703\u6700\u591A ${maxSame} \u4EBA (${target})`;
+            break;
+          }
+          case "SAME_LEAGUE_COUNT": {
+            const counts = /* @__PURE__ */ new Map();
+            for (const p of activePlayers) {
+              counts.set(p.leagueId, (counts.get(p.leagueId) ?? 0) + 1);
+            }
+            const maxSame = counts.size > 0 ? Math.max(...counts.values()) : 0;
+            actual = maxSame;
+            target = `${scopeLabel(scope)} ${firstNum}`;
+            passed = activePlayers.length > 0 && satisfiesScope(maxSame, firstNum, scope);
+            if (!passed) feasibilityScore -= Math.abs(maxSame - firstNum) * 1.6;
+            message = `\u540C\u806F\u8CFD\u6700\u591A ${maxSame} \u4EBA (${target})`;
+            break;
+          }
+          case "SAME_NATION_COUNT": {
+            const counts = /* @__PURE__ */ new Map();
+            for (const p of activePlayers) {
+              counts.set(p.nationId, (counts.get(p.nationId) ?? 0) + 1);
+            }
+            const maxSame = counts.size > 0 ? Math.max(...counts.values()) : 0;
+            actual = maxSame;
+            target = `${scopeLabel(scope)} ${firstNum}`;
+            passed = activePlayers.length > 0 && satisfiesScope(maxSame, firstNum, scope);
+            if (!passed) feasibilityScore -= Math.abs(maxSame - firstNum) * 1.6;
+            message = `\u540C\u570B\u7C4D\u6700\u591A ${maxSame} \u4EBA (${target})`;
+            break;
+          }
+          case "CLUB_COUNT": {
+            const uniq = new Set(activePlayers.map((p) => p.normalizedClubId || p.teamId)).size;
+            actual = uniq;
+            target = `${scopeLabel(scope)} ${firstNum}`;
+            passed = satisfiesScope(uniq, firstNum, scope);
+            if (!passed) feasibilityScore -= Math.abs(uniq - firstNum) * 1.4;
+            message = `\u4E0D\u540C\u7403\u6703\u6578 ${uniq} (${target})`;
+            break;
+          }
+          case "LEAGUE_COUNT": {
+            const uniq = new Set(activePlayers.map((p) => p.leagueId)).size;
+            actual = uniq;
+            target = `${scopeLabel(scope)} ${firstNum}`;
+            passed = satisfiesScope(uniq, firstNum, scope);
+            if (!passed) feasibilityScore -= Math.abs(uniq - firstNum) * 1.4;
+            message = `\u4E0D\u540C\u806F\u8CFD\u6578 ${uniq} (${target})`;
+            break;
+          }
+          case "NATION_COUNT": {
+            const uniq = new Set(activePlayers.map((p) => p.nationId)).size;
+            actual = uniq;
+            target = `${scopeLabel(scope)} ${firstNum}`;
+            passed = satisfiesScope(uniq, firstNum, scope);
+            if (!passed) feasibilityScore -= Math.abs(uniq - firstNum) * 1.4;
+            message = `\u4E0D\u540C\u570B\u7C4D\u6578 ${uniq} (${target})`;
+            break;
+          }
+          case "CLUB_ID": {
+            const { effectiveCount, isAllSquad } = resolveRequiredCount(rawCount, requiredSlots);
+            const cnt = activePlayers.filter(
+              (p) => nums.includes(p.teamId) || nums.includes(p.normalizedClubId)
+            ).length;
+            actual = cnt;
+            target = `${scopeLabel(scope)} ${effectiveCount} \u4F4D`;
+            passed = isAllSquad ? allFilled && cnt === requiredSlots : satisfiesScope(cnt, effectiveCount, scope);
+            if (!passed) feasibilityScore -= Math.abs(cnt - effectiveCount) * 1.6;
+            message = `\u6307\u5B9A\u7403\u6703\u7403\u54E1 ${cnt}/${effectiveCount} \u4F4D`;
+            break;
+          }
+          case "LEAGUE_ID": {
+            const { effectiveCount, isAllSquad } = resolveRequiredCount(rawCount, requiredSlots);
+            const cnt = activePlayers.filter((p) => nums.includes(p.leagueId)).length;
+            actual = cnt;
+            target = `${scopeLabel(scope)} ${effectiveCount} \u4F4D`;
+            passed = isAllSquad ? allFilled && cnt === requiredSlots : satisfiesScope(cnt, effectiveCount, scope);
+            if (!passed) feasibilityScore -= Math.abs(cnt - effectiveCount) * 1.6;
+            message = `\u6307\u5B9A\u806F\u8CFD\u7403\u54E1 ${cnt}/${effectiveCount} \u4F4D`;
+            break;
+          }
+          case "NATION_ID": {
+            const { effectiveCount, isAllSquad } = resolveRequiredCount(rawCount, requiredSlots);
+            const cnt = activePlayers.filter((p) => nums.includes(p.nationId)).length;
+            actual = cnt;
+            target = `${scopeLabel(scope)} ${effectiveCount} \u4F4D`;
+            passed = isAllSquad ? allFilled && cnt === requiredSlots : satisfiesScope(cnt, effectiveCount, scope);
+            if (!passed) feasibilityScore -= Math.abs(cnt - effectiveCount) * 1.6;
+            message = `\u6307\u5B9A\u570B\u7C4D\u7403\u54E1 ${cnt}/${effectiveCount} \u4F4D`;
+            break;
+          }
+          case "FIRST_OWNER_PLAYERS_COUNT": {
+            const t = firstNum > 0 ? firstNum : resolveRequiredCount(rawCount, requiredSlots).effectiveCount;
+            const cnt = activePlayers.filter((p) => p.isFirstOwner).length;
+            actual = cnt;
+            target = `${scopeLabel(scope)} ${t} \u4F4D`;
+            passed = satisfiesScope(cnt, t, scope);
+            if (!passed) feasibilityScore -= Math.abs(cnt - t) * 1.6;
+            message = `\u4E00\u624B\u7403\u54E1 ${cnt}/${t} \u4F4D`;
+            break;
+          }
+          case "PLAYER_TRADABILITY": {
+            const { effectiveCount } = resolveRequiredCount(rawCount, requiredSlots);
+            const cnt = activePlayers.filter(
+              (p) => firstNum === 1 ? !p.isTradeable : p.isTradeable
+            ).length;
+            actual = cnt;
+            target = `${scopeLabel(scope)} ${effectiveCount} \u4F4D`;
+            passed = satisfiesScope(cnt, effectiveCount, scope);
+            if (!passed) feasibilityScore -= Math.abs(cnt - effectiveCount) * 1.6;
+            message = `${firstNum === 1 ? "\u4E0D\u53EF\u4EA4\u6613" : "\u53EF\u4EA4\u6613"}\u7403\u54E1 ${cnt}/${effectiveCount} \u4F4D`;
+            break;
+          }
+          case "LEGEND_COUNT": {
+            const t = firstNum > 0 ? firstNum : resolveRequiredCount(rawCount, requiredSlots).effectiveCount;
+            const cnt = activePlayers.filter((p) => p.isIcon).length;
+            actual = cnt;
+            target = `${scopeLabel(scope)} ${t} \u4F4D`;
+            passed = satisfiesScope(cnt, t, scope);
+            if (!passed) feasibilityScore -= Math.abs(cnt - t) * 1.6;
+            message = `\u50B3\u5947\u7403\u54E1 ${cnt}/${t} \u4F4D`;
+            break;
+          }
+          default: {
+            message = req.label || key;
+            actual = "N/A";
+            target = "-";
+            break;
+          }
+        }
+      }
+      if (passed) {
+        passedCount += 1;
+        feasibilityScore += 2;
+      }
+      details.push({
+        requirement: req,
+        passed,
+        actual,
+        target,
+        message: req.label ? `${req.label}\uFF08${actual}\uFF09` : message
+      });
+    }
+    const valid = allFilled && (constraints.length === 0 || (eligibilityOperation === "OR" ? passedCount > 0 : passedCount === constraints.length));
+    if (valid) {
+      feasibilityScore += 100;
+    }
+    return {
+      valid,
+      passedCount,
+      totalCount: constraints.length,
+      feasibilityScore,
+      squadRating,
+      totalChem,
+      playerChems,
+      details
+    };
+  }
+  function preFilterSquadWideConstraints(pool, constraints, requiredSlots, eligibilityOperation) {
+    if (eligibilityOperation === "OR") return pool;
+    let filtered = pool;
+    for (const req of constraints) {
+      const isCombined = Array.isArray(req.terms) && req.terms.length > 1;
+      const { isAllSquad } = resolveRequiredCount(req.count, requiredSlots);
+      if (!isAllSquad) continue;
+      if (isCombined) {
+        if (req.scope === "GREATER" || req.scope === "EXACT") {
+          filtered = filtered.filter(
+            (p) => req.terms.every((t) => playerMatchesTerm(p, t, req.scope))
+          );
+        }
+        continue;
+      }
+      if (req.requirementKey === "PLAYER_QUALITY") {
+        const targetTier = qualityRankFromVal(req.eligibilityValues[0] ?? 0);
+        filtered = filtered.filter(
+          (p) => satisfiesScope(getItemRatingTier(p), targetTier, req.scope)
+        );
+      } else if ((req.scope === "GREATER" || req.scope === "EXACT") && [
+        "PLAYER_LEVEL",
+        "PLAYER_MIN_OVR",
+        "PLAYER_MAX_OVR",
+        "PLAYER_EXACT_OVR",
+        "PLAYER_RARITY",
+        "PLAYER_RARITY_GROUP",
+        "CLUB_ID",
+        "LEAGUE_ID",
+        "NATION_ID",
+        "PLAYER_TRADABILITY"
+      ].includes(req.requirementKey)) {
+        filtered = filtered.filter(
+          (p) => playerMatchesTerm(
+            p,
+            { requirementKey: req.requirementKey, eligibilityValues: req.eligibilityValues },
+            req.scope
+          )
+        );
+      }
+    }
+    return filtered;
+  }
+  function getRawCoinPrice(item) {
+    if (item.marketPrice !== null && item.marketPrice > 0) return item.marketPrice;
+    return estimateFodderFloorPrice(item.rating, item.quality, item.isSpecial);
+  }
+  function computeEffectiveSolverCost(item, settings, costStrategy = "default") {
+    const basePrice = getRawCoinPrice(item);
+    if (costStrategy === "min_streamlined_score") {
+      const sbsScore = calcStreamlinedItemScore(item);
+      const scopeTieBreak = item.isStorage || item.isDuplicate ? 0.94 : !item.isTradeable ? 0.98 : 1.03;
+      return Math.max(1, Math.round(sbsScore * 100 * scopeTieBreak + Math.min(basePrice, 5e4) * 0.02));
+    }
+    let multiplier = 1;
+    if (settings.preferStorageAndDuplicates) {
+      if (!item.isTradeable && item.isDuplicate) multiplier = 0.15;
+      else if (item.isStorage) multiplier = 0.35;
+      else if (item.isUnassigned) multiplier = 0.4;
+      else if (!item.isTradeable) multiplier = 0.75;
+      else multiplier = 1.35;
+    } else {
+      multiplier = item.isTradeable ? 1.1 : 0.9;
+    }
+    return Math.max(1, Math.round(basePrice * multiplier + item.rating * 5));
+  }
+  function getDedupKey(item) {
+    return item.baseId || item.definitionId;
+  }
+  function computeSquadCost(squad, fixedIndices, costMap) {
+    let sum = 0;
+    for (let i = 0; i < 11; i++) {
+      if (fixedIndices.has(i)) continue;
+      const p = squad[i];
+      if (p) sum += costMap.get(p.id) ?? 15e6;
+    }
+    return sum;
+  }
+  function buildSeedSquad(mode, formation, freeSlots, fixedSquad, pool, targetOvr, costMap, dominantLeague, dominantNation) {
+    const squad = fixedSquad.slice(0, 11);
+    while (squad.length < 11) squad.push(null);
+    const usedBaseIds = /* @__PURE__ */ new Set();
+    for (const p of squad) {
+      if (p) usedBaseIds.add(getDedupKey(p));
+    }
+    for (const slotIdx of freeSlots) {
+      const slotPos = formation[slotIdx] ?? "ANY";
+      const candidates = pool.filter((p) => !usedBaseIds.has(getDedupKey(p)));
+      if (candidates.length === 0) break;
+      candidates.sort((a, b) => {
+        const aInPos = isPlayerInPosition(a, slotPos) ? 1 : 0;
+        const bInPos = isPlayerInPosition(b, slotPos) ? 1 : 0;
+        if (mode === "chem_cluster") {
+          const aLink = (dominantLeague && a.leagueId === dominantLeague ? 2 : 0) + (dominantNation && a.nationId === dominantNation ? 1 : 0) + aInPos * 3;
+          const bLink = (dominantLeague && b.leagueId === dominantLeague ? 2 : 0) + (dominantNation && b.nationId === dominantNation ? 1 : 0) + bInPos * 3;
+          if (bLink !== aLink) return bLink - aLink;
+        } else if (mode === "target_ovr") {
+          if (bInPos !== aInPos) return bInPos - aInPos;
+          const da = Math.abs(a.rating - targetOvr);
+          const db = Math.abs(b.rating - targetOvr);
+          if (da !== db) return da - db;
+        } else {
+          if (bInPos !== aInPos) return bInPos - aInPos;
+        }
+        return (costMap.get(a.id) ?? 0) - (costMap.get(b.id) ?? 0);
+      });
+      const chosen = candidates[0];
+      squad[slotIdx] = chosen;
+      usedBaseIds.add(getDedupKey(chosen));
+    }
+    return squad;
+  }
+  function summarizeUsedScopes(squad, fixedIndices) {
+    const summary = {
+      club: 0,
+      storage: 0,
+      unassigned: 0,
+      transfer: 0,
+      duplicate: 0
+    };
+    for (let i = 0; i < 11; i++) {
+      if (fixedIndices.has(i)) continue;
+      const p = squad[i];
+      if (!p) continue;
+      if (p.isDuplicate) summary.duplicate += 1;
+      if (p.isStorage) summary.storage += 1;
+      else if (p.isUnassigned) summary.unassigned += 1;
+      else summary.club += 1;
+    }
+    return summary;
+  }
+  var yieldToBrowser = () => new Promise((r) => setTimeout(r, 0));
+  function createTraditionalSolverSession(challenge, candidatePool, lockManager, settings, activeSquadIds, costStrategy = "default") {
+    const start = Date.now();
+    const warnings = [];
+    const eligibilityOp = challenge.eligibilityOperation ?? "AND";
+    const formation = challenge.formation.slice(0, 11);
+    while (formation.length < 11) formation.push("ANY");
+    const brickSet = new Set(challenge.brickIndices);
+    for (let i = 0; i < 11; i++) {
+      if (formation[i] === "BRICK") brickSet.add(i);
+    }
+    const baseSquad = new Array(11).fill(null);
+    const fixedIndices = new Set(brickSet);
+    const fixedBaseIds = /* @__PURE__ */ new Set();
+    for (let i = 0; i < 11; i++) {
+      if (brickSet.has(i)) {
+        const existing2 = challenge.existingPlayers[i];
+        if (existing2) {
+          baseSquad[i] = existing2;
+          fixedBaseIds.add(getDedupKey(existing2));
+        }
+        continue;
+      }
+      const existing = challenge.existingPlayers[i];
+      if (existing && lockManager.isLocked(existing)) {
+        baseSquad[i] = existing;
+        fixedIndices.add(i);
+        fixedBaseIds.add(getDedupKey(existing));
+      }
+    }
+    const freeSlots = [];
+    for (let i = 0; i < 11; i++) {
+      if (!fixedIndices.has(i)) freeSlots.push(i);
+    }
+    const requiredSlots = 11 - brickSet.size;
+    const costMap = /* @__PURE__ */ new Map();
+    const bestByBaseId = /* @__PURE__ */ new Map();
+    for (const item of candidatePool) {
+      const baseKey = getDedupKey(item);
+      if (fixedBaseIds.has(baseKey)) continue;
+      const reason = getProtectionReason(item, settings.protection, lockManager, activeSquadIds);
+      if (reason) continue;
+      const effCost = computeEffectiveSolverCost(item, settings, costStrategy);
+      costMap.set(item.id, effCost);
+      const prev = bestByBaseId.get(baseKey);
+      if (!prev || effCost < (costMap.get(prev.id) ?? Infinity)) {
+        bestByBaseId.set(baseKey, item);
+      }
+    }
+    const rawPool = Array.from(bestByBaseId.values());
+    const pool = preFilterSquadWideConstraints(
+      rawPool,
+      challenge.constraints,
+      requiredSlots,
+      eligibilityOp
+    );
+    if (pool.length < freeSlots.length) {
+      warnings.push(
+        `\u7B26\u5408\u6B64 SBC \u689D\u4EF6\u5605\u53EF\u7528\u7403\u54E1\u5514\u5920\uFF08\u6709 ${pool.length} \u4F4D\uFF0C\u9700\u8981 ${freeSlots.length} \u4F4D\uFF09`
+      );
+    }
+    const ratingReq = challenge.constraints.find((c) => c.requirementKey === "TEAM_RATING");
+    const targetOvr = ratingReq ? Number(ratingReq.eligibilityValues[0]) || 82 : 76;
+    const leagueFreq = /* @__PURE__ */ new Map();
+    const nationFreq = /* @__PURE__ */ new Map();
+    for (const p of pool) {
+      leagueFreq.set(p.leagueId, (leagueFreq.get(p.leagueId) ?? 0) + 1);
+      nationFreq.set(p.nationId, (nationFreq.get(p.nationId) ?? 0) + 1);
+    }
+    const dominantLeague = leagueFreq.size > 0 ? [...leagueFreq.entries()].sort((a, b) => b[1] - a[1])[0][0] : null;
+    const dominantNation = nationFreq.size > 0 ? [...nationFreq.entries()].sort((a, b) => b[1] - a[1])[0][0] : null;
+    let rngState = 133742;
+    const rand = () => {
+      rngState = rngState * 1664525 + 1013904223 >>> 0;
+      return rngState / 4294967296;
+    };
+    let bestSquad = baseSquad.slice();
+    let bestEval = evaluateConstraints(
+      bestSquad,
+      formation,
+      [...brickSet],
+      challenge.constraints,
+      eligibilityOp
+    );
+    let bestCost = computeSquadCost(bestSquad, fixedIndices, costMap);
+    const isBetter = (candEval, candCost, refEval, refCost) => {
+      if (candEval.valid && !refEval.valid) return true;
+      if (!candEval.valid && refEval.valid) return false;
+      if (candEval.valid && refEval.valid) return candCost < refCost;
+      if (Math.abs(candEval.feasibilityScore - refEval.feasibilityScore) > 1e-6) {
+        return candEval.feasibilityScore > refEval.feasibilityScore;
+      }
+      return candCost < refCost;
+    };
+    const seeds = [
+      "cheapest",
+      "target_ovr",
+      "chem_cluster"
+    ];
+    const restarts = Math.max(seeds.length, settings.solverRestarts || 4);
+    const maxIterPerRestart = Math.max(400, Math.min(settings.solverMaxIterations || 5e3, 6e3));
+    const slotCandidates = /* @__PURE__ */ new Map();
+    for (const s of freeSlots) {
+      const pos = formation[s] ?? "ANY";
+      const inPos = pool.filter((p) => isPlayerInPosition(p, pos));
+      const list = inPos.length > 0 ? [...inPos, ...pool.filter((p) => !isPlayerInPosition(p, pos))] : pool;
+      slotCandidates.set(s, list);
+    }
+    const runSearchFrom = (initialSquad, iterations) => {
+      let currSquad = initialSquad.slice();
+      let currEval = evaluateConstraints(
+        currSquad,
+        formation,
+        [...brickSet],
+        challenge.constraints,
+        eligibilityOp
+      );
+      let currCost = computeSquadCost(currSquad, fixedIndices, costMap);
+      const usedBases = /* @__PURE__ */ new Set();
+      for (const p of currSquad) {
+        if (p) usedBases.add(getDedupKey(p));
+      }
+      if (isBetter(currEval, currCost, bestEval, bestCost)) {
+        bestSquad = currSquad.slice();
+        bestEval = currEval;
+        bestCost = currCost;
+      }
+      if (freeSlots.length === 0 || pool.length === 0) return;
+      let noImprove = 0;
+      for (let it = 0; it < iterations; it++) {
+        const slotIdx = freeSlots[Math.floor(rand() * freeSlots.length)];
+        const oldPlayer = currSquad[slotIdx];
+        const cands = slotCandidates.get(slotIdx) ?? pool;
+        const pickPoolLen = rand() < 0.72 ? Math.min(cands.length, Math.max(8, Math.floor(cands.length * 0.6))) : cands.length;
+        const newPlayer = cands[Math.floor(rand() * pickPoolLen)];
+        if (!newPlayer) continue;
+        const newBase = getDedupKey(newPlayer);
+        const oldBase = oldPlayer ? getDedupKey(oldPlayer) : null;
+        if (oldPlayer && newPlayer.id === oldPlayer.id) continue;
+        let swapSlot = -1;
+        let origSwapPlayer = null;
+        if (usedBases.has(newBase) && newBase !== oldBase) {
+          swapSlot = freeSlots.find(
+            (idx) => idx !== slotIdx && currSquad[idx] && getDedupKey(currSquad[idx]) === newBase
+          ) ?? -1;
+          if (swapSlot === -1) continue;
+        }
+        if (swapSlot !== -1) {
+          origSwapPlayer = currSquad[swapSlot];
+          currSquad[swapSlot] = oldPlayer;
+          currSquad[slotIdx] = origSwapPlayer;
+        } else {
+          currSquad[slotIdx] = newPlayer;
+          if (oldBase !== null) usedBases.delete(oldBase);
+          usedBases.add(newBase);
+        }
+        const nextEval = evaluateConstraints(
+          currSquad,
+          formation,
+          [...brickSet],
+          challenge.constraints,
+          eligibilityOp
+        );
+        const nextCost = computeSquadCost(currSquad, fixedIndices, costMap);
+        if (isBetter(nextEval, nextCost, currEval, currCost)) {
+          currEval = nextEval;
+          currCost = nextCost;
+          noImprove = 0;
+          if (isBetter(currEval, currCost, bestEval, bestCost)) {
+            bestSquad = currSquad.slice();
+            bestEval = currEval;
+            bestCost = currCost;
+          }
+        } else {
+          if (swapSlot !== -1) {
+            currSquad[swapSlot] = origSwapPlayer;
+            currSquad[slotIdx] = oldPlayer;
+          } else {
+            currSquad[slotIdx] = oldPlayer;
+            usedBases.delete(newBase);
+            if (oldBase !== null) usedBases.add(oldBase);
+          }
+          noImprove += 1;
+          if (noImprove >= 260 && bestEval.valid === false) {
+            noImprove = 0;
+            const kicks = Math.min(3, freeSlots.length);
+            for (let k = 0; k < kicks; k++) {
+              const ks = freeSlots[Math.floor(rand() * freeSlots.length)];
+              const kp = pool[Math.floor(rand() * pool.length)];
+              if (!kp) continue;
+              const kBase = getDedupKey(kp);
+              if (usedBases.has(kBase)) continue;
+              const prev = currSquad[ks];
+              if (prev) usedBases.delete(getDedupKey(prev));
+              currSquad[ks] = kp;
+              usedBases.add(kBase);
+            }
+            currEval = evaluateConstraints(
+              currSquad,
+              formation,
+              [...brickSet],
+              challenge.constraints,
+              eligibilityOp
+            );
+            currCost = computeSquadCost(currSquad, fixedIndices, costMap);
+          }
+        }
+      }
+    };
+    const runRestart = (r) => {
+      const mode = seeds[r % seeds.length];
+      const seedSquad = r === 0 ? buildSeedSquad(
+        mode,
+        formation,
+        freeSlots,
+        baseSquad,
+        pool,
+        targetOvr,
+        costMap,
+        dominantLeague,
+        dominantNation
+      ) : buildSeedSquad(
+        mode,
+        formation,
+        freeSlots,
+        baseSquad,
+        pool.slice().sort(() => rand() - 0.5),
+        targetOvr,
+        costMap,
+        dominantLeague,
+        dominantNation
+      );
+      runSearchFrom(seedSquad, Math.floor(maxIterPerRestart / 2));
+    };
+    const runPolish = () => {
+      if (!bestEval.valid || pool.length <= freeSlots.length) return;
+      const polishUsed = /* @__PURE__ */ new Set();
+      for (const p of bestSquad) {
+        if (p) polishUsed.add(getDedupKey(p));
+      }
+      const sortedSlots = [...freeSlots].sort(
+        (a, b) => (bestSquad[b]?.rating ?? 0) - (bestSquad[a]?.rating ?? 0)
+      );
+      const poolByCost = [...pool].sort(
+        (a, b) => (costMap.get(a.id) ?? 0) - (costMap.get(b.id) ?? 0)
+      );
+      let improved = true;
+      while (improved) {
+        improved = false;
+        for (const slotIdx of sortedSlots) {
+          const currP = bestSquad[slotIdx];
+          if (!currP) continue;
+          const currSlotCost = costMap.get(currP.id) ?? Infinity;
+          const currBase = getDedupKey(currP);
+          for (const cand of poolByCost) {
+            const candCost = costMap.get(cand.id) ?? Infinity;
+            if (candCost >= currSlotCost) break;
+            const candBase = getDedupKey(cand);
+            if (polishUsed.has(candBase) && candBase !== currBase) continue;
+            bestSquad[slotIdx] = cand;
+            const ev = evaluateConstraints(
+              bestSquad,
+              formation,
+              [...brickSet],
+              challenge.constraints,
+              eligibilityOp
+            );
+            if (ev.valid) {
+              polishUsed.delete(currBase);
+              polishUsed.add(candBase);
+              bestEval = ev;
+              bestCost = computeSquadCost(bestSquad, fixedIndices, costMap);
+              improved = true;
+              break;
+            } else {
+              bestSquad[slotIdx] = currP;
+            }
+          }
+        }
+      }
+    };
+    const finalize = () => {
+      const totalCoinValue = bestSquad.reduce((sum, p, idx) => {
+        if (!p || fixedIndices.has(idx)) return sum;
+        return sum + getRawCoinPrice(p);
+      }, 0);
+      const totalStreamlinedScore = bestSquad.reduce((sum, p, idx) => {
+        if (!p || fixedIndices.has(idx)) return sum;
+        return sum + calcStreamlinedItemScore(p);
+      }, 0);
+      if (!bestEval.valid) {
+        const failed = bestEval.details.filter((d) => !d.passed).map((d) => d.message);
+        if (failed.length > 0) {
+          warnings.push(`\u672A\u5B8C\u5168\u7B26\u5408\u689D\u4EF6\uFF1A${failed.slice(0, 3).join("\u3001")}`);
+        }
+      }
+      return {
+        success: bestEval.valid,
+        squad: bestSquad,
+        evaluation: bestEval,
+        totalEffectiveCost: bestCost,
+        totalCoinValue,
+        totalStreamlinedScore,
+        usedScopesSummary: summarizeUsedScopes(bestSquad, fixedIndices),
+        warnings,
+        elapsedMs: Date.now() - start
+      };
+    };
+    return {
+      start,
+      rawPoolSize: rawPool.length,
+      filteredPoolSize: pool.length,
+      restarts,
+      getBestEval: () => bestEval,
+      runRestart,
+      runPolish,
+      finalize
+    };
+  }
+  function solveTraditionalSBC(challenge, candidatePool, lockManager, settings, activeSquadIds, costStrategy = "default") {
+    const session = createTraditionalSolverSession(
+      challenge,
+      candidatePool,
+      lockManager,
+      settings,
+      activeSquadIds,
+      costStrategy
+    );
+    for (let r = 0; r < session.restarts; r++) {
+      session.runRestart(r);
+      if (session.getBestEval().valid && r >= 2) break;
+    }
+    session.runPolish();
+    return session.finalize();
+  }
+  async function solveTraditionalSBCAsync(challenge, candidatePool, lockManager, settings, activeSquadIds, onProgress, costStrategy = "default") {
+    const session = createTraditionalSolverSession(
+      challenge,
+      candidatePool,
+      lockManager,
+      settings,
+      activeSquadIds,
+      costStrategy
+    );
+    onProgress?.({
+      phase: "filtering",
+      percent: 15,
+      elapsedMs: Date.now() - session.start,
+      message: `\u7BE9\u9078\u5361\u6C60\u5B8C\u6210\uFF08${session.rawPoolSize} \u5F35 \u2192 \u7B26\u5408\u8CC7\u683C ${session.filteredPoolSize} \u5F35\uFF09\uFF0C\u6E96\u5099\u6C42\u89E3...`
+    });
+    await yieldToBrowser();
+    for (let r = 0; r < session.restarts; r++) {
+      const pct = Math.round(20 + r / session.restarts * 60);
+      onProgress?.({
+        phase: "searching",
+        restart: r + 1,
+        totalRestarts: session.restarts,
+        percent: pct,
+        bestRating: session.getBestEval().squadRating,
+        bestChem: session.getBestEval().totalChem,
+        bestValid: session.getBestEval().valid,
+        elapsedMs: Date.now() - session.start,
+        message: `\u6B63\u5728\u6C42\u89E3\u9663\u5BB9\uFF08\u7B2C ${r + 1}/${session.restarts} \u8F2A${session.getBestEval().valid ? "\uFF0C\u5DF2\u9054\u6A19\uFF0C\u7E7C\u7E8C\u58D3\u4F4E\u6210\u672C" : ""}\uFF09...`
+      });
+      await yieldToBrowser();
+      session.runRestart(r);
+      if (session.getBestEval().valid && r >= 2) break;
+    }
+    onProgress?.({
+      phase: "polishing",
+      percent: 88,
+      bestRating: session.getBestEval().squadRating,
+      bestChem: session.getBestEval().totalChem,
+      bestValid: session.getBestEval().valid,
+      elapsedMs: Date.now() - session.start,
+      message: "\u6B63\u5728\u7CBE\u7149\u964D\u8CBB\uFF08\u512A\u5148\u66FF\u63DB\u66F4\u5E73\uFF0F\u91CD\u8907\u80A5\u6599\uFF09..."
+    });
+    await yieldToBrowser();
+    session.runPolish();
+    const result = session.finalize();
+    onProgress?.({
+      phase: "done",
+      percent: 100,
+      bestRating: result.evaluation.squadRating,
+      bestChem: result.evaluation.totalChem,
+      bestValid: result.success,
+      elapsedMs: result.elapsedMs,
+      message: result.success ? `\u6C42\u89E3\u5B8C\u6210\uFF1AOVR ${result.evaluation.squadRating} / \u5316\u5B78 ${result.evaluation.totalChem}` : "\u6C42\u89E3\u5B8C\u6210\uFF08\u672A\u80FD\u6EFF\u8DB3\u5168\u90E8\u689D\u4EF6\uFF09"
+    });
+    return result;
+  }
+  async function solveTraditionalSBCPlansAsync(challenge, candidatePool, lockManager, settings, activeSquadIds, onProgress) {
+    const start = Date.now();
+    const compactSettings = (base, overrides = {}) => ({
+      ...base,
+      solverRestarts: Math.min(base.solverRestarts || 4, 3),
+      solverMaxIterations: Math.min(base.solverMaxIterations || 5e3, 3e3),
+      protection: {
+        ...base.protection,
+        ...overrides
+      }
+    });
+    const specs = [
+      {
+        id: "balanced",
+        name: "\u7D9C\u5408\u6700\u512A",
+        badge: "\u{1F3C6}",
+        description: "\u5168\u5361\u6C60\u6DF7\u5408\uFF0C\u512A\u5148\u6D88\u8017\u91CD\u8907\u5361\u8207 SBC \u5009\u5EAB\uFF0C\u5E73\u8861\u91D1\u5E63\u8207\u80A5\u6599\u6210\u672C",
+        filter: () => true,
+        overrideSettings: (b) => ({ ...b, protection: { ...b.protection } }),
+        costStrategy: "default"
+      },
+      {
+        id: "storage_only",
+        name: "\u5168 SBC \u5009\u5EAB",
+        badge: "\u{1F4E6}",
+        description: "\u53EA\u7528 SBC Storage \u5009\u5EAB\u5361\uFF0C\u5B8C\u5168\u5514\u52D5\u7403\u6703\u5361\u6C60",
+        filter: (p) => p.isStorage,
+        overrideSettings: (b) => compactSettings(b),
+        costStrategy: "default"
+      },
+      {
+        id: "no_storage",
+        name: "\u7121 SBC \u5009\u5EAB",
+        badge: "\u{1F3E0}",
+        description: "\u5B8C\u5168\u5514\u7528 SBC \u5009\u5EAB\u5361\uFF0C\u4FDD\u7559\u5009\u5EAB\u9AD8\u5206\u91CD\u8907\u5361\u7559\u7D66\u5927 SBC",
+        filter: (p) => !p.isStorage,
+        overrideSettings: (b) => compactSettings(b),
+        costStrategy: "default"
+      },
+      {
+        id: "untradeable_only",
+        name: "\u5168\u4E0D\u53EF\u4EA4\u6613",
+        badge: "\u2298",
+        description: "\u53EA\u7528 Untradeable \u4E0D\u53EF\u4EA4\u6613\u5361\uFF0C\u96F6\u53EF\u4EA4\u6613\u91D1\u5E63\u6D88\u8017",
+        filter: (p) => !p.isTradeable,
+        overrideSettings: (b) => compactSettings(b, { untradeableOnly: true }),
+        costStrategy: "default"
+      },
+      {
+        id: "tradeable_only",
+        name: "\u5168\u53EF\u4EA4\u6613",
+        badge: "\u{1FA99}",
+        description: "\u53EA\u7528 Tradeable \u53EF\u4EA4\u6613\u5361\uFF0C\u4FDD\u7559\u6240\u6709\u4E0D\u53EF\u4EA4\u6613\u5361",
+        filter: (p) => p.isTradeable,
+        overrideSettings: (b) => compactSettings(b, { untradeableOnly: false }),
+        costStrategy: "default"
+      },
+      {
+        id: "min_streamlined_cost",
+        name: "\u6700\u5E73 Streamlined \u6210\u672C",
+        badge: "\u{1F48E}",
+        description: "\u6700\u5C0F\u5316 FC 27 Streamlined SBC \u7E3D\u5206\u503C\u6D88\u8017\uFF0C\u4FDD\u7559\u9AD8\u5206\u503C\u80A5\u6599",
+        filter: () => true,
+        overrideSettings: (b) => compactSettings(b),
+        costStrategy: "min_streamlined_score"
+      }
+    ];
+    const plans = [];
+    for (let i = 0; i < specs.length; i++) {
+      const spec = specs[i];
+      const pct = Math.round(10 + i / specs.length * 82);
+      onProgress?.({
+        phase: "searching",
+        restart: i + 1,
+        totalRestarts: specs.length,
+        percent: pct,
+        elapsedMs: Date.now() - start,
+        message: `\u6B63\u5728\u8A08\u7B97\u591A\u65B9\u6848 (${i + 1}/${specs.length})\uFF1A${spec.badge} ${spec.name}...`
+      });
+      await yieldToBrowser();
+      const filteredPool = candidatePool.filter(spec.filter);
+      const planSettings = spec.overrideSettings(settings);
+      const result = solveTraditionalSBC(
+        challenge,
+        filteredPool,
+        lockManager,
+        planSettings,
+        activeSquadIds,
+        spec.costStrategy
+      );
+      plans.push({
+        id: spec.id,
+        name: spec.name,
+        badge: spec.badge,
+        description: spec.description,
+        result,
+        totalStreamlinedScore: result.totalStreamlinedScore ?? 0
+      });
+    }
+    const validCount = plans.filter((p) => p.result.success).length;
+    onProgress?.({
+      phase: "done",
+      percent: 100,
+      bestValid: validCount > 0,
+      elapsedMs: Date.now() - start,
+      message: `\u591A\u65B9\u6848\u8A08\u7B97\u5B8C\u6210\uFF1A${validCount}/${plans.length} \u500B\u65B9\u6848\u9054\u6A19`
+    });
+    return plans;
+  }
+  function getTraditionalPlanPolicy(planId, baseSettings) {
+    switch (planId) {
+      case "storage_only":
+        return {
+          filter: (p) => p.isStorage,
+          effectiveSettings: baseSettings,
+          costStrategy: "default"
+        };
+      case "no_storage":
+        return {
+          filter: (p) => !p.isStorage,
+          effectiveSettings: baseSettings,
+          costStrategy: "default"
+        };
+      case "untradeable_only":
+        return {
+          filter: (p) => !p.isTradeable,
+          effectiveSettings: {
+            ...baseSettings,
+            protection: { ...baseSettings.protection, untradeableOnly: true }
+          },
+          costStrategy: "default"
+        };
+      case "tradeable_only":
+        return {
+          filter: (p) => p.isTradeable,
+          effectiveSettings: {
+            ...baseSettings,
+            protection: { ...baseSettings.protection, untradeableOnly: false }
+          },
+          costStrategy: "default"
+        };
+      case "min_streamlined_cost":
+        return {
+          filter: () => true,
+          effectiveSettings: baseSettings,
+          costStrategy: "min_streamlined_score"
+        };
+      default:
+        return {
+          filter: () => true,
+          effectiveSettings: baseSettings,
+          costStrategy: "default"
+        };
+    }
+  }
+  function buildTraditionalResultFromSquad(challenge, squad, settings, planId = "balanced", elapsedMs = 0) {
+    const { effectiveSettings, costStrategy } = getTraditionalPlanPolicy(planId, settings);
+    const normalizedSquad = squad.slice(0, 11);
+    while (normalizedSquad.length < 11) normalizedSquad.push(null);
+    const evaluation = evaluateConstraints(
+      normalizedSquad,
+      challenge.formation,
+      challenge.brickIndices,
+      challenge.constraints,
+      challenge.eligibilityOperation ?? "AND"
+    );
+    const usedScopesSummary = {
+      club: 0,
+      storage: 0,
+      unassigned: 0,
+      transfer: 0,
+      duplicate: 0
+    };
+    let totalCoinValue = 0;
+    let totalEffectiveCost = 0;
+    let totalStreamlinedScore = 0;
+    for (const p of normalizedSquad) {
+      if (!p) continue;
+      totalCoinValue += getRawCoinPrice(p);
+      totalEffectiveCost += computeEffectiveSolverCost(p, effectiveSettings, costStrategy);
+      totalStreamlinedScore += calcStreamlinedItemScore(p);
+      if (p.isStorage) usedScopesSummary.storage += 1;
+      else if (p.isUnassigned) usedScopesSummary.unassigned += 1;
+      else usedScopesSummary.club += 1;
+      if (p.isDuplicate) usedScopesSummary.duplicate += 1;
+    }
+    const warnings = evaluation.valid ? [] : evaluation.details.filter((d) => !d.passed).map((d) => `\u672A\u6EFF\u8DB3\uFF1A${d.message}`);
+    return {
+      success: evaluation.valid,
+      squad: normalizedSquad,
+      evaluation,
+      totalEffectiveCost,
+      totalCoinValue,
+      totalStreamlinedScore,
+      usedScopesSummary,
+      warnings,
+      elapsedMs
+    };
+  }
+  function findTraditionalSlotReplacements(challenge, currentSquad, slotIndex, candidatePool, lockManager, settings, activeSquadIds, options = {}) {
+    const planId = options.planId ?? "balanced";
+    const excludedIds = options.excludedIds ?? /* @__PURE__ */ new Set();
+    const limit = Math.max(1, options.limit ?? 12);
+    if (slotIndex < 0 || slotIndex >= 11) return [];
+    const brickSet = new Set(challenge.brickIndices);
+    if (brickSet.has(slotIndex) || challenge.formation[slotIndex] === "BRICK") return [];
+    const { filter, effectiveSettings, costStrategy } = getTraditionalPlanPolicy(planId, settings);
+    const currentPlayer = currentSquad[slotIndex] ?? null;
+    const currentEval = evaluateConstraints(
+      currentSquad,
+      challenge.formation,
+      challenge.brickIndices,
+      challenge.constraints,
+      challenge.eligibilityOperation ?? "AND"
+    );
+    const otherBaseIds = /* @__PURE__ */ new Set();
+    const otherItemIds = /* @__PURE__ */ new Set();
+    for (let i = 0; i < 11; i++) {
+      if (i === slotIndex) continue;
+      const p = currentSquad[i];
+      if (!p) continue;
+      otherItemIds.add(p.id);
+      otherBaseIds.add(getDedupKey(p));
+    }
+    const requiredSlots = challenge.formation.filter(
+      (pos, idx) => idx < 11 && !brickSet.has(idx) && pos !== "BRICK"
+    ).length;
+    let eligible = candidatePool.filter((p) => {
+      if (!filter(p)) return false;
+      if (currentPlayer && p.id === currentPlayer.id) return false;
+      if (otherItemIds.has(p.id)) return false;
+      if (otherBaseIds.has(getDedupKey(p))) return false;
+      if (getProtectionReason(p, effectiveSettings.protection, lockManager, activeSquadIds)) {
+        return false;
+      }
+      return true;
+    });
+    eligible = preFilterSquadWideConstraints(
+      eligible,
+      challenge.constraints,
+      requiredSlots,
+      challenge.eligibilityOperation ?? "AND"
+    );
+    const bestByBase = /* @__PURE__ */ new Map();
+    for (const cand of eligible) {
+      const key = getDedupKey(cand);
+      const prev = bestByBase.get(key);
+      if (!prev) {
+        bestByBase.set(key, cand);
+      } else {
+        const prevSkipped = excludedIds.has(prev.id) ? 1 : 0;
+        const candSkipped = excludedIds.has(cand.id) ? 1 : 0;
+        const prevCost = computeEffectiveSolverCost(prev, effectiveSettings, costStrategy);
+        const candCost = computeEffectiveSolverCost(cand, effectiveSettings, costStrategy);
+        if (candSkipped < prevSkipped || candSkipped === prevSkipped && candCost < prevCost) {
+          bestByBase.set(key, cand);
+        }
+      }
+    }
+    const slotPos = challenge.formation[slotIndex] ?? "ANY";
+    const ranked = [];
+    const trialSquad = currentSquad.slice(0, 11);
+    while (trialSquad.length < 11) trialSquad.push(null);
+    for (const cand of bestByBase.values()) {
+      trialSquad[slotIndex] = cand;
+      const ev = evaluateConstraints(
+        trialSquad,
+        challenge.formation,
+        challenge.brickIndices,
+        challenge.constraints,
+        challenge.eligibilityOperation ?? "AND"
+      );
+      if (currentEval.valid && !ev.valid) continue;
+      if (!currentEval.valid && ev.feasibilityScore + 0.01 < currentEval.feasibilityScore) {
+        continue;
+      }
+      ranked.push({
+        skipped: excludedIds.has(cand.id),
+        candidate: {
+          player: cand,
+          evaluation: ev,
+          squadRating: ev.squadRating,
+          totalChem: ev.totalChem,
+          effectiveCost: computeEffectiveSolverCost(cand, effectiveSettings, costStrategy),
+          coinValue: getRawCoinPrice(cand),
+          streamlinedScore: calcStreamlinedItemScore(cand),
+          inPosition: isPlayerInPosition(cand, slotPos)
+        }
+      });
+    }
+    ranked.sort((a, b) => {
+      if (a.skipped !== b.skipped) return a.skipped ? 1 : -1;
+      if (a.candidate.evaluation.valid !== b.candidate.evaluation.valid) {
+        return a.candidate.evaluation.valid ? -1 : 1;
+      }
+      if (!a.candidate.evaluation.valid) {
+        const feasDiff = b.candidate.evaluation.feasibilityScore - a.candidate.evaluation.feasibilityScore;
+        if (Math.abs(feasDiff) > 0.01) return feasDiff;
+      }
+      if (costStrategy === "min_streamlined_score") {
+        const sDiff = a.candidate.streamlinedScore - b.candidate.streamlinedScore;
+        if (sDiff !== 0) return sDiff;
+      }
+      const costDiff = a.candidate.effectiveCost - b.candidate.effectiveCost;
+      if (costDiff !== 0) return costDiff;
+      if (a.candidate.inPosition !== b.candidate.inPosition) {
+        return a.candidate.inPosition ? -1 : 1;
+      }
+      return a.candidate.player.rating - b.candidate.player.rating;
+    });
+    return ranked.slice(0, limit).map((r) => r.candidate);
+  }
+
+  // src/core/templateEngine.ts
+  var TEMPLATES_STORAGE_KEY = "fc27_enhancer_templates_v1";
+  var PRESET_TEMPLATES = [
+    {
+      id: "preset-dups-storage",
+      name: "\u91CD\u8907\u5361 + SBC \u5009\u5EAB\u6E05\u5009",
+      description: "\u512A\u5148\u4F7F\u7528\u4E0D\u53EF\u4EA4\u6613\u91CD\u8907\u5361\u8207 SBC Storage \u5009\u5EAB\u5361\uFF0C\u4F4E\u5206\u512A\u5148\uFF0C\u7BC0\u7701\u7403\u6703\u4E3B\u529B\u80A5\u6599\u3002",
+      targetMode: "traditional",
+      isPreset: true,
+      includeScopes: ["storage", "unassigned", "club"],
+      untradeableOnly: true,
+      duplicatesFirst: true,
+      ignorePosition: false,
+      sortOrder: "rating_asc",
+      maxCards: 11
+    },
+    {
+      id: "preset-ut-81-83",
+      name: "81\u201383 \u4E0D\u53EF\u4EA4\u6613\u80A5\u6599",
+      description: "\u5F9E\u7403\u6703\u53CA\u5009\u5EAB\u62BD\u53D6 81\u201383 \u5206\u4E0D\u53EF\u4EA4\u6613\u91D1\u5361\uFF0C\u5FEB\u901F\u586B\u6EFF\u65E5\u5E38 Upgrade SBC\u3002",
+      targetMode: "traditional",
+      isPreset: true,
+      includeScopes: ["storage", "club"],
+      minRating: 81,
+      maxRating: 83,
+      untradeableOnly: true,
+      duplicatesFirst: true,
+      ignorePosition: true,
+      sortOrder: "price_asc",
+      allowedQualities: ["gold"],
+      maxCards: 11
+    },
+    {
+      id: "preset-bronze-silver-daily",
+      name: "\u65E5\u5E38\u9285\u9280\u5361\u5347\u7D1A",
+      description: "\u512A\u5148\u6E05\u7A7A\u4F4E\u50F9\u4E0D\u53EF\u4EA4\u6613\u9285\u9280\u5361\uFF08\u5FFD\u7565\u4F4D\u7F6E\uFF09\uFF0C\u9069\u5408 Daily Upgrade SBC\u3002",
+      targetMode: "traditional",
+      isPreset: true,
+      includeScopes: ["unassigned", "storage", "club"],
+      maxRating: 74,
+      untradeableOnly: false,
+      duplicatesFirst: true,
+      ignorePosition: true,
+      sortOrder: "rating_asc",
+      allowedQualities: ["bronze", "silver"],
+      maxCards: 11
+    },
+    {
+      id: "preset-streamlined-dup-dump",
+      name: "Streamlined \u91CD\u8907\u5361\u4E00\u9375\u50BE\u5012",
+      description: "\u5C07\u6240\u6709\u7B26\u5408\u8CC7\u683C\u7684\u4E0D\u53EF\u4EA4\u6613\u91CD\u8907\u5361\u53CA SBC \u5009\u5EAB\u5361\u6309\u5206\u6578\u6548\u7387\u6295\u5165 FC 27 \u5206\u6578\u5236 SBC\u3002",
+      targetMode: "streamlined",
+      isPreset: true,
+      includeScopes: ["storage", "unassigned", "club"],
+      untradeableOnly: true,
+      duplicatesFirst: true,
+      ignorePosition: true,
+      sortOrder: "score_efficiency",
+      maxCards: 15,
+      stopAtTargetScore: true
+    }
+  ];
+  var TemplateStore = class {
+    constructor(persist = true) {
+      this.persist = persist;
+      __publicField(this, "customTemplates", []);
+      if (persist) this.load();
+    }
+    load() {
+      const raw = safeLocalStorageGet(TEMPLATES_STORAGE_KEY);
+      if (!raw) return;
+      try {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          this.customTemplates = parsed.filter(
+            (t) => t && typeof t.id === "string" && typeof t.name === "string"
+          );
+        }
+      } catch {
+      }
+    }
+    save() {
+      if (!this.persist) return;
+      safeLocalStorageSet(TEMPLATES_STORAGE_KEY, JSON.stringify(this.customTemplates));
+    }
+    getAll() {
+      return [...PRESET_TEMPLATES, ...this.customTemplates];
+    }
+    getCustom() {
+      return [...this.customTemplates];
+    }
+    saveTemplate(template) {
+      const idx = this.customTemplates.findIndex((t) => t.id === template.id);
+      const clean = { ...template, isPreset: false };
+      if (idx >= 0) this.customTemplates[idx] = clean;
+      else this.customTemplates.push(clean);
+      this.save();
+    }
+    deleteTemplate(id) {
+      const before = this.customTemplates.length;
+      this.customTemplates = this.customTemplates.filter((t) => t.id !== id);
+      if (this.customTemplates.length !== before) {
+        this.save();
+        return true;
+      }
+      return false;
+    }
+    exportJson() {
+      return JSON.stringify(this.customTemplates, null, 2);
+    }
+    importJson(json) {
+      try {
+        const parsed = JSON.parse(json);
+        if (!Array.isArray(parsed)) return { imported: 0, error: "JSON \u5FC5\u9808\u4FC2\u6A21\u677F\u9663\u5217" };
+        let imported = 0;
+        for (const item of parsed) {
+          if (!item || typeof item.name !== "string") continue;
+          const tpl = {
+            id: typeof item.id === "string" ? item.id : `tpl-${Date.now()}-${imported}`,
+            name: item.name,
+            description: typeof item.description === "string" ? item.description : "\u81EA\u8A02\u6A21\u677F",
+            targetMode: item.targetMode === "streamlined" ? "streamlined" : "traditional",
+            isPreset: false,
+            includeScopes: Array.isArray(item.includeScopes) ? item.includeScopes : ["storage", "club"],
+            minRating: typeof item.minRating === "number" ? item.minRating : void 0,
+            maxRating: typeof item.maxRating === "number" ? item.maxRating : void 0,
+            untradeableOnly: Boolean(item.untradeableOnly),
+            duplicatesFirst: item.duplicatesFirst !== false,
+            ignorePosition: Boolean(item.ignorePosition),
+            sortOrder: item.sortOrder || "rating_asc",
+            allowedQualities: Array.isArray(item.allowedQualities) ? item.allowedQualities : void 0,
+            maxCards: typeof item.maxCards === "number" ? item.maxCards : 11,
+            stopAtTargetScore: item.stopAtTargetScore !== false
+          };
+          this.saveTemplate(tpl);
+          imported += 1;
+        }
+        return { imported };
+      } catch {
+        return { imported: 0, error: "\u7121\u6548 JSON \u683C\u5F0F" };
+      }
+    }
+  };
+  function scopeMatches(item, scopes) {
+    if (scopes.length === 0) return true;
+    if (item.isStorage && scopes.includes("storage")) return true;
+    if (item.isUnassigned && scopes.includes("unassigned")) return true;
+    if (!item.isStorage && !item.isUnassigned && scopes.includes("club")) return true;
+    return false;
+  }
+  function compareByTemplate(a, b, tpl) {
+    if (tpl.duplicatesFirst) {
+      const aDup = a.isDuplicate || a.isStorage || a.isUnassigned ? 1 : 0;
+      const bDup = b.isDuplicate || b.isStorage || b.isUnassigned ? 1 : 0;
+      if (bDup !== aDup) return bDup - aDup;
+    }
+    switch (tpl.sortOrder) {
+      case "rating_desc":
+        return b.rating - a.rating || getRawCoinPrice(a) - getRawCoinPrice(b);
+      case "price_asc":
+        return getRawCoinPrice(a) - getRawCoinPrice(b) || a.rating - b.rating;
+      case "score_efficiency": {
+        const aRatio = getRawCoinPrice(a) / Math.max(1, calcStreamlinedItemScore(a));
+        const bRatio = getRawCoinPrice(b) / Math.max(1, calcStreamlinedItemScore(b));
+        return aRatio - bRatio;
+      }
+      case "rating_asc":
+      default:
+        return a.rating - b.rating || getRawCoinPrice(a) - getRawCoinPrice(b);
+    }
+  }
+  function applyTemplate(template, challenge, candidatePool, lockManager, settings, activeSquadIds) {
+    const start = Date.now();
+    const warnings = [];
+    const filtered = candidatePool.filter((item) => {
+      if (!scopeMatches(item, template.includeScopes)) return false;
+      if (template.minRating !== void 0 && item.rating < template.minRating) return false;
+      if (template.maxRating !== void 0 && item.rating > template.maxRating) return false;
+      if (template.untradeableOnly && item.isTradeable) return false;
+      if (template.allowedQualities && template.allowedQualities.length > 0 && !template.allowedQualities.includes(item.quality)) {
+        return false;
+      }
+      if (template.leagueIds?.length && !template.leagueIds.includes(item.leagueId)) return false;
+      if (template.nationIds?.length && !template.nationIds.includes(item.nationId)) return false;
+      if (getProtectionReason(item, settings.protection, lockManager, activeSquadIds)) {
+        return false;
+      }
+      return true;
+    }).sort((a, b) => compareByTemplate(a, b, template));
+    if (challenge.kind === "streamlined") {
+      const remaining = Math.max(0, challenge.targetScore - challenge.currentScore);
+      const maxCards2 = Math.min(template.maxCards ?? 15, challenge.maxSubmitBatch || 15);
+      const selected = [];
+      let addedScore = 0;
+      for (const item of filtered) {
+        if (selected.length >= maxCards2) break;
+        if (challenge.minRating !== void 0 && item.rating < challenge.minRating) continue;
+        if (challenge.maxRating !== void 0 && item.rating > challenge.maxRating) continue;
+        if (template.stopAtTargetScore !== false && addedScore >= remaining && remaining > 0) break;
+        selected.push(item);
+        addedScore += calcStreamlinedItemScore(item);
+      }
+      const newTotalScore = challenge.currentScore + addedScore;
+      const hitTarget = newTotalScore >= challenge.targetScore;
+      const totalCoinValue2 = selected.reduce((s, p) => s + getRawCoinPrice(p), 0);
+      if (selected.length === 0) {
+        warnings.push(`\u6A21\u677F\u300C${template.name}\u300D\u5187\u6435\u5230\u7B26\u5408\u689D\u4EF6\u5605\u7403\u54E1`);
+      }
+      return {
+        success: hitTarget,
+        partial: !hitTarget && selected.length > 0,
+        selectedItems: selected,
+        addedScore,
+        newTotalScore,
+        targetScore: challenge.targetScore,
+        totalCoinValue: totalCoinValue2,
+        totalEffectiveCost: totalCoinValue2,
+        overshoot: hitTarget ? newTotalScore - challenge.targetScore : 0,
+        warnings,
+        elapsedMs: Date.now() - start
+      };
+    }
+    const formation = challenge.formation.slice(0, 11);
+    while (formation.length < 11) formation.push("ANY");
+    const brickSet = new Set(challenge.brickIndices);
+    const squad = new Array(11).fill(null);
+    const fixedIndices = new Set(brickSet);
+    const usedBaseIds = /* @__PURE__ */ new Set();
+    for (let i = 0; i < 11; i++) {
+      const existing = challenge.existingPlayers[i];
+      if (existing && (brickSet.has(i) || lockManager.isLocked(existing))) {
+        squad[i] = existing;
+        fixedIndices.add(i);
+        usedBaseIds.add(existing.baseId || existing.definitionId);
+      }
+    }
+    const maxCards = Math.min(template.maxCards ?? 11, 11);
+    let placed = 0;
+    for (let i = 0; i < 11 && placed < maxCards; i++) {
+      if (fixedIndices.has(i) || formation[i] === "BRICK") continue;
+      const pos = formation[i];
+      let candidateIdx = -1;
+      if (!template.ignorePosition) {
+        candidateIdx = filtered.findIndex(
+          (p) => !usedBaseIds.has(p.baseId || p.definitionId) && isPlayerInPosition(p, pos)
+        );
+      }
+      if (candidateIdx === -1) {
+        candidateIdx = filtered.findIndex((p) => !usedBaseIds.has(p.baseId || p.definitionId));
+      }
+      if (candidateIdx === -1) break;
+      const chosen = filtered[candidateIdx];
+      squad[i] = chosen;
+      usedBaseIds.add(chosen.baseId || chosen.definitionId);
+      placed += 1;
+    }
+    const evaluation = evaluateConstraints(squad, formation, [...brickSet], challenge.constraints);
+    const totalCoinValue = squad.reduce(
+      (sum, p, idx) => !p || fixedIndices.has(idx) ? sum : sum + getRawCoinPrice(p),
+      0
+    );
+    const usedScopesSummary = {
+      club: 0,
+      storage: 0,
+      unassigned: 0,
+      transfer: 0,
+      duplicate: 0
+    };
+    for (let i = 0; i < 11; i++) {
+      if (fixedIndices.has(i)) continue;
+      const p = squad[i];
+      if (!p) continue;
+      if (p.isDuplicate) usedScopesSummary.duplicate += 1;
+      if (p.isStorage) usedScopesSummary.storage += 1;
+      else if (p.isUnassigned) usedScopesSummary.unassigned += 1;
+      else usedScopesSummary.club += 1;
+    }
+    if (placed < 11 - fixedIndices.size) {
+      warnings.push(`\u6A21\u677F\u53EA\u586B\u5165 ${placed} \u4F4D\u7403\u54E1\uFF08\u53EF\u7528\u7403\u54E1\u4E0D\u8DB3\uFF09`);
+    }
+    return {
+      success: evaluation.valid,
+      squad,
+      evaluation,
+      totalEffectiveCost: totalCoinValue,
+      totalCoinValue,
+      usedScopesSummary,
+      warnings,
+      elapsedMs: Date.now() - start
+    };
+  }
+
+  // src/types.ts
+  var PLUGIN_VERSION = "1.3.0";
+  var REPO_HOMEPAGE_URL = "https://github.com/xsonwong/fc27-companion-enhancer";
+  var USERSCRIPT_DOWNLOAD_URL = "https://raw.githubusercontent.com/xsonwong/fc27-companion-enhancer/main/dist/fc27-companion-enhancer.user.js";
+  var DEFAULT_SETTINGS = {
+    protection: {
+      protectActiveSquad: true,
+      protectHolographic: true,
+      protectEvo: true,
+      protectRewardCards: true,
+      allowDuplicateSpecial: true,
+      untradeableOnly: false,
+      maxCardPrice: 5e4
+    },
+    showCardBadges: true,
+    enableKeyboardShortcuts: true,
+    autoFetchPrices: true,
+    autoRefreshPool: true,
+    preferStorageAndDuplicates: true,
+    solverMaxIterations: 5e3,
+    solverRestarts: 4,
+    rateLimitMinDelayMs: 380,
+    rateLimitMaxDelayMs: 760,
+    rateLimitMaxPerMinute: 45
+  };
+
+  // src/core/fodderAnalyzer.ts
+  var FODDER_BUCKET_ORDER = [
+    "<=74",
+    "75-80",
+    "81",
+    "82",
+    "83",
+    "84",
+    "85",
+    "86",
+    "87",
+    "88",
+    "89",
+    "90",
+    "91+"
+  ];
+  function isLoanPlayer(item) {
+    return item.loans >= 0 || item.isTimeLimited;
+  }
+  function isStandardGoldSilverBronze(item) {
+    if (item.quality === "special") return false;
+    if (item.isSpecial || item.isIcon || item.isHero) return false;
+    if (item.rarityId !== 0 && item.rarityId !== 1) return false;
+    if (item.holographic !== "none") return false;
+    if (item.sourceTag === "EVO" || item.sourceTag === "SBC" || item.sourceTag === "OBJ" || item.sourceTag === "SP") {
+      return false;
+    }
+    return true;
+  }
+  function isCommonGoldSilverBronze(item) {
+    return item.rarityId === 0 && isStandardGoldSilverBronze(item);
+  }
+  function getFodderBucket(rating) {
+    if (rating <= 74) return "<=74";
+    if (rating <= 80) return "75-80";
+    if (rating <= 90) return String(rating);
+    return "91+";
+  }
+  function estimateBuildableSquads(unlockedRatings, targetRating) {
+    const pool = [...unlockedRatings].sort((a, b) => a - b);
+    let built = 0;
+    while (pool.length >= 11) {
+      const chosenIndices = [];
+      const chosenRatings = [];
+      for (let i = 0; i < pool.length && chosenRatings.length < 11; i++) {
+        if (pool[i] >= targetRating - 2) {
+          chosenIndices.push(i);
+          chosenRatings.push(pool[i]);
+        }
+      }
+      for (let i = pool.length - 1; i >= 0 && chosenRatings.length < 11; i--) {
+        if (!chosenIndices.includes(i)) {
+          chosenIndices.push(i);
+          chosenRatings.push(pool[i]);
+        }
+      }
+      if (chosenRatings.length < 11 || calcSquadRating(chosenRatings) < targetRating) {
+        if (pool.length < 11) break;
+        const topRatings = pool.slice(pool.length - 11);
+        if (calcSquadRating(topRatings) < targetRating) break;
+        pool.splice(pool.length - 11, 11);
+        built += 1;
+        continue;
+      }
+      chosenIndices.sort((a, b) => b - a);
+      for (const idx of chosenIndices) pool.splice(idx, 1);
+      built += 1;
+    }
+    return built;
+  }
+  function analyzeFodderInventory(allItems, lockManager, settings, activeSquadIds, options = {}) {
+    const rarityFilter = options.rarityFilter ?? "standard_gsb";
+    const bucketMap = /* @__PURE__ */ new Map();
+    for (const key of FODDER_BUCKET_ORDER) {
+      bucketMap.set(key, {
+        bucket: key,
+        total: 0,
+        unlocked: 0,
+        lockedOrProtected: 0,
+        club: 0,
+        storage: 0,
+        unassigned: 0,
+        duplicates: 0,
+        estimatedValue: 0
+      });
+    }
+    let totalCards = 0;
+    let totalUnlocked = 0;
+    let totalProtected = 0;
+    let totalDuplicates = 0;
+    let totalStorage = 0;
+    let totalUnassigned = 0;
+    let excludedLoans = 0;
+    let excludedNonMatchingRarity = 0;
+    let totalEstimatedValue = 0;
+    const unlockedRatings = [];
+    for (const item of allItems) {
+      if (item.concept) continue;
+      if (isLoanPlayer(item)) {
+        excludedLoans += 1;
+        continue;
+      }
+      const matchesRarity = rarityFilter === "common_only" ? isCommonGoldSilverBronze(item) : isStandardGoldSilverBronze(item);
+      if (!matchesRarity) {
+        excludedNonMatchingRarity += 1;
+        continue;
+      }
+      const key = getFodderBucket(item.rating);
+      const stat = bucketMap.get(key);
+      const isProtected = Boolean(
+        getProtectionReason(item, settings.protection, lockManager, activeSquadIds)
+      );
+      const val = getRawCoinPrice(item);
+      totalCards += 1;
+      stat.total += 1;
+      stat.estimatedValue += val;
+      totalEstimatedValue += val;
+      if (isProtected) {
+        stat.lockedOrProtected += 1;
+        totalProtected += 1;
+      } else {
+        stat.unlocked += 1;
+        totalUnlocked += 1;
+        unlockedRatings.push(item.rating);
+      }
+      if (item.isDuplicate) {
+        stat.duplicates += 1;
+        totalDuplicates += 1;
+      }
+      if (item.isStorage) {
+        stat.storage += 1;
+        totalStorage += 1;
+      } else if (item.isUnassigned) {
+        stat.unassigned += 1;
+        totalUnassigned += 1;
+      } else {
+        stat.club += 1;
+      }
+    }
+    const squadReadiness = [84, 85, 86, 87, 88].map((targetRating) => ({
+      targetRating,
+      possibleSquads: estimateBuildableSquads(unlockedRatings, targetRating)
+    }));
+    return {
+      rarityFilter,
+      totalCards,
+      totalUnlocked,
+      totalProtected,
+      totalDuplicates,
+      totalStorage,
+      totalUnassigned,
+      excludedLoans,
+      excludedNonMatchingRarity,
+      totalEstimatedValue,
+      buckets: FODDER_BUCKET_ORDER.map((k) => bucketMap.get(k)),
+      squadReadiness
+    };
+  }
+
+  // src/core/packDuplicateTools.ts
+  function planUnassignedActions(unassignedItems, currentStorageCount, maxStorageCapacity, lockManager, mode = "smart_organize") {
+    let remaining = Math.max(0, maxStorageCapacity - currentStorageCount);
+    const items = [];
+    let toStorageCount = 0;
+    let toClubCount = 0;
+    let toTransferCount = 0;
+    let skippedCount = 0;
+    for (const item of unassignedItems) {
+      if (lockManager.isLocked(item) && mode === "duplicates_to_storage") {
+        items.push({ item, action: "skip", reason: "\u5DF2\u9396\u5B9A\u4FDD\u8B77" });
+        skippedCount += 1;
+        continue;
+      }
+      if (item.isDuplicate) {
+        if (!item.isTradeable) {
+          if (remaining > 0) {
+            items.push({ item, action: "storage", reason: "\u4E0D\u53EF\u4EA4\u6613\u91CD\u8907\u5361 \u2192 \u9001\u5165 SBC \u5009\u5EAB" });
+            remaining -= 1;
+            toStorageCount += 1;
+          } else {
+            items.push({ item, action: "skip", reason: "SBC \u5009\u5EAB\u5DF2\u6EFF" });
+            skippedCount += 1;
+          }
+        } else if (mode === "smart_organize") {
+          items.push({ item, action: "transfer", reason: "\u53EF\u4EA4\u6613\u91CD\u8907\u5361 \u2192 \u8F49\u6703\u540D\u55AE" });
+          toTransferCount += 1;
+        } else if (remaining > 0) {
+          items.push({ item, action: "storage", reason: "\u91CD\u8907\u5361 \u2192 \u9001\u5165 SBC \u5009\u5EAB" });
+          remaining -= 1;
+          toStorageCount += 1;
+        } else {
+          items.push({ item, action: "skip", reason: "SBC \u5009\u5EAB\u5DF2\u6EFF" });
+          skippedCount += 1;
+        }
+        continue;
+      }
+      if (mode === "duplicates_to_storage") {
+        items.push({ item, action: "skip", reason: "\u975E\u91CD\u8907\u5361\uFF0C\u4FDD\u6301\u4E0D\u52D5" });
+        skippedCount += 1;
+      } else {
+        items.push({ item, action: "club", reason: "\u65B0\u5361 \u2192 \u6536\u5165\u7403\u6703" });
+        toClubCount += 1;
+      }
+    }
+    return {
+      items,
+      toStorageCount,
+      toClubCount,
+      toTransferCount,
+      skippedCount,
+      storageSlotsRemaining: remaining
+    };
+  }
+  var BATCH_MOVE_CHUNK_SIZE = 15;
+  async function executeUnassignedPlan(plan, bridge, queue, onProgress, onBatchMoved) {
+    const actionable = plan.items.filter((entry) => entry.action !== "skip");
+    let movedToStorage = 0;
+    let movedToClub = 0;
+    let movedToTransfer = 0;
+    const movedIds = [];
+    let failed = 0;
+    const destLabel = (dest) => dest === "storage" ? "SBC \u5009\u5EAB" : dest === "club" ? "\u7403\u6703" : "\u8F49\u6703\u540D\u55AE";
+    const recordMoved = (dest, ids) => {
+      for (const id of ids) movedIds.push(id);
+      if (dest === "storage") movedToStorage += ids.length;
+      else if (dest === "club") movedToClub += ids.length;
+      else movedToTransfer += ids.length;
+    };
+    const tasks = [];
+    if (typeof bridge.moveItemsBatch === "function") {
+      const order = ["storage", "club", "transfer"];
+      for (const dest of order) {
+        const group = actionable.filter((e) => e.action === dest).map((e) => e.item);
+        for (let i = 0; i < group.length; i += BATCH_MOVE_CHUNK_SIZE) {
+          const chunk = group.slice(i, i + BATCH_MOVE_CHUNK_SIZE);
+          const label = chunk.length === 1 ? `${chunk[0].name} (${chunk[0].rating}) \u2192 ${destLabel(dest)}` : `${chunk.length} \u5F35\u5361 \u2192 ${destLabel(dest)}`;
+          tasks.push({
+            label,
+            run: async () => {
+              const res = await bridge.moveItemsBatch(chunk, dest);
+              const okIds = res.movedIds ?? [];
+              if (okIds.length > 0) {
+                recordMoved(dest, okIds);
+                await onBatchMoved?.({ destination: dest, movedIds: okIds });
+              }
+              const missed = Math.max(0, chunk.length - okIds.length);
+              if (missed > 0) failed += missed;
+              return okIds.length > 0;
+            }
+          });
+        }
+      }
+    } else {
+      for (const entry of actionable) {
+        const dest = entry.action;
+        tasks.push({
+          label: `${entry.item.name} (${entry.item.rating}) \u2192 ${destLabel(dest)}`,
+          run: async () => {
+            const res = await bridge.moveItem(entry.item, dest);
+            if (!res.success) {
+              failed += 1;
+              return false;
+            }
+            recordMoved(dest, [entry.item.id]);
+            await onBatchMoved?.({ destination: dest, movedIds: [entry.item.id] });
+            return true;
+          }
+        });
+      }
+    }
+    const { aborted } = await queue.runBatch(tasks, onProgress);
+    return { movedToStorage, movedToClub, movedToTransfer, movedIds, failed, aborted };
+  }
+
+  // src/core/sbcSolverStreamlined.ts
+  function isEligibleForStreamlined(item, challenge) {
+    if (challenge.minRating !== void 0 && item.rating < challenge.minRating) return false;
+    if (challenge.maxRating !== void 0 && item.rating > challenge.maxRating) return false;
+    if (challenge.allowedQualities && challenge.allowedQualities.length > 0 && !challenge.allowedQualities.includes(item.quality)) {
+      return false;
+    }
+    if (challenge.leagueIds && challenge.leagueIds.length > 0 && !challenge.leagueIds.includes(item.leagueId)) {
+      return false;
+    }
+    if (challenge.nationIds && challenge.nationIds.length > 0 && !challenge.nationIds.includes(item.nationId)) {
+      return false;
+    }
+    return true;
+  }
+  function solveStreamlinedSBC(challenge, candidatePool, lockManager, settings, activeSquadIds, mode = "complete", objective = "min_cost") {
+    const start = Date.now();
+    const warnings = [];
+    const remainingScore = Math.max(0, challenge.targetScore - challenge.currentScore);
+    const maxBatch = Math.max(1, challenge.maxSubmitBatch || 15);
+    if (remainingScore <= 0) {
+      return {
+        success: true,
+        partial: false,
+        selectedItems: [],
+        addedScore: 0,
+        newTotalScore: challenge.currentScore,
+        targetScore: challenge.targetScore,
+        totalCoinValue: 0,
+        totalEffectiveCost: 0,
+        overshoot: 0,
+        warnings: ["\u6B64 Streamlined SBC \u5DF2\u7D93\u9054\u6A19\uFF01"],
+        elapsedMs: Date.now() - start
+      };
+    }
+    const seenItemIds = /* @__PURE__ */ new Set();
+    const scoredPool = [];
+    for (const item of candidatePool) {
+      if (seenItemIds.has(item.id)) continue;
+      seenItemIds.add(item.id);
+      if (!isEligibleForStreamlined(item, challenge)) continue;
+      if (getProtectionReason(item, settings.protection, lockManager, activeSquadIds)) {
+        continue;
+      }
+      if (mode === "duplicates_only") {
+        const isDupCandidate = !item.isTradeable && (item.isDuplicate || item.isStorage);
+        if (!isDupCandidate) continue;
+      }
+      const score = calcStreamlinedItemScore(item);
+      const coinPrice = getRawCoinPrice(item);
+      const effCost = objective === "min_overshoot" ? Math.max(1, Math.round(coinPrice * 0.9 + score * 2)) : computeEffectiveSolverCost(item, settings);
+      scoredPool.push({
+        item,
+        score,
+        effCost,
+        coinPrice,
+        ratio: effCost / Math.max(1, score)
+      });
+    }
+    if (scoredPool.length === 0) {
+      warnings.push(
+        mode === "duplicates_only" ? "\u66AB\u7121\u7B26\u5408\u689D\u4EF6\u5605\u4E0D\u53EF\u4EA4\u6613\u91CD\u8907\u5361\uFF0FSBC \u5009\u5EAB\u5361" : "\u66AB\u7121\u7B26\u5408\u689D\u4EF6\u5605\u975E\u4FDD\u8B77\u7403\u54E1"
+      );
+      return {
+        success: false,
+        partial: false,
+        selectedItems: [],
+        addedScore: 0,
+        newTotalScore: challenge.currentScore,
+        targetScore: challenge.targetScore,
+        totalCoinValue: 0,
+        totalEffectiveCost: 0,
+        overshoot: 0,
+        warnings,
+        elapsedMs: Date.now() - start
+      };
+    }
+    let chosen = [];
+    if (mode === "duplicates_only") {
+      scoredPool.sort((a, b) => a.ratio - b.ratio || a.score - b.score);
+      let acc = 0;
+      for (const entry of scoredPool) {
+        if (chosen.length >= maxBatch) break;
+        if (acc >= remainingScore) break;
+        chosen.push(entry);
+        acc += entry.score;
+      }
+    } else {
+      const bucketSize = Math.max(1, Math.ceil(remainingScore / 350));
+      const targetBuckets = Math.ceil(remainingScore / bucketSize);
+      const maxScoreLimit = targetBuckets + Math.max(20, Math.ceil(targetBuckets * 0.2));
+      if (targetBuckets <= 400 && scoredPool.length <= 220) {
+        const INF = 1e15;
+        const dp = new Array(maxScoreLimit + 1).fill(INF);
+        const countUsed = new Array(maxScoreLimit + 1).fill(0);
+        const parent = new Array(
+          maxScoreLimit + 1
+        ).fill(null);
+        dp[0] = 0;
+        scoredPool.sort((a, b) => a.ratio - b.ratio);
+        for (let i = 0; i < scoredPool.length; i++) {
+          const entry = scoredPool[i];
+          const w = Math.max(1, Math.round(entry.score / bucketSize));
+          const c = entry.effCost + entry.score * 0.02;
+          for (let b = maxScoreLimit; b >= 0; b--) {
+            if (dp[b] >= INF) continue;
+            if (countUsed[b] >= maxBatch) continue;
+            const nb = Math.min(maxScoreLimit, b + w);
+            const nc = dp[b] + c;
+            if (nc < dp[nb]) {
+              dp[nb] = nc;
+              countUsed[nb] = countUsed[b] + 1;
+              parent[nb] = { prev: b, itemIdx: i };
+            }
+          }
+        }
+        let bestBucket = -1;
+        let bestObj = INF;
+        const overshootWeight = objective === "min_overshoot" ? 12 : 0.8;
+        for (let b = targetBuckets; b <= maxScoreLimit; b++) {
+          if (dp[b] < INF) {
+            const overshootPenalty = (b - targetBuckets) * bucketSize * overshootWeight;
+            const obj = dp[b] + overshootPenalty;
+            if (obj < bestObj) {
+              bestObj = obj;
+              bestBucket = b;
+            }
+          }
+        }
+        if (bestBucket !== -1) {
+          const pickedIndices = /* @__PURE__ */ new Set();
+          let cur = bestBucket;
+          let safety = 0;
+          while (cur > 0 && parent[cur] && safety++ < maxBatch + 5) {
+            const step = parent[cur];
+            if (!pickedIndices.has(step.itemIdx)) {
+              pickedIndices.add(step.itemIdx);
+              chosen.push(scoredPool[step.itemIdx]);
+            }
+            cur = step.prev;
+          }
+        }
+      }
+      if (chosen.length === 0) {
+        scoredPool.sort((a, b) => a.ratio - b.ratio || b.score - a.score);
+        let acc = 0;
+        for (const entry of scoredPool) {
+          if (chosen.length >= maxBatch) break;
+          if (acc >= remainingScore) break;
+          chosen.push(entry);
+          acc += entry.score;
+        }
+      }
+      let actualSum = chosen.reduce((s, e) => s + e.score, 0);
+      if (actualSum < remainingScore && chosen.length < maxBatch) {
+        const pickedIds = new Set(chosen.map((e) => e.item.id));
+        const extras = scoredPool.filter((e) => !pickedIds.has(e.item.id)).sort((a, b) => a.ratio - b.ratio);
+        for (const extra of extras) {
+          if (actualSum >= remainingScore || chosen.length >= maxBatch) break;
+          chosen.push(extra);
+          actualSum += extra.score;
+        }
+      }
+      chosen.sort((a, b) => b.effCost - a.effCost || a.score - b.score);
+      actualSum = chosen.reduce((s, e) => s + e.score, 0);
+      const trimmed = [];
+      for (const entry of chosen) {
+        if (actualSum - entry.score >= remainingScore) {
+          actualSum -= entry.score;
+        } else {
+          trimmed.push(entry);
+        }
+      }
+      chosen = trimmed;
+    }
+    const selectedItems = chosen.map((c) => c.item);
+    const addedScore = chosen.reduce((s, c) => s + c.score, 0);
+    const newTotalScore = challenge.currentScore + addedScore;
+    const totalCoinValue = chosen.reduce((s, c) => s + c.coinPrice, 0);
+    const totalEffectiveCost = chosen.reduce((s, c) => s + c.effCost, 0);
+    const hitTarget = newTotalScore >= challenge.targetScore;
+    const overshoot = hitTarget ? newTotalScore - challenge.targetScore : 0;
+    if (!hitTarget) {
+      warnings.push(
+        mode === "duplicates_only" ? `\u91CD\u8907\u5361\u53EF\u5148\u884C\u90E8\u5206\u63D0\u4EA4 +${addedScore} \u5206\uFF08\u9032\u5EA6 ${newTotalScore}/${challenge.targetScore}\uFF09` : `\u76EE\u524D\u53EF\u7528\u7403\u54E1\u6700\u9AD8\u53EF\u88DC +${addedScore} \u5206\uFF0C\u8DDD\u96E2\u76EE\u6A19\u4EF2\u5DEE ${challenge.targetScore - newTotalScore} \u5206\uFF08\u652F\u63F4\u90E8\u5206\u63D0\u4EA4\uFF09`
+      );
+    }
+    return {
+      success: hitTarget,
+      partial: !hitTarget && selectedItems.length > 0,
+      selectedItems,
+      addedScore,
+      newTotalScore,
+      targetScore: challenge.targetScore,
+      totalCoinValue,
+      totalEffectiveCost,
+      overshoot,
+      warnings,
+      elapsedMs: Date.now() - start
+    };
+  }
+  var yieldTick = () => new Promise((r) => setTimeout(r, 0));
+  async function solveStreamlinedSBCPlansAsync(challenge, candidatePool, lockManager, settings, activeSquadIds, onProgress) {
+    const start = Date.now();
+    const specs = [
+      {
+        id: "balanced",
+        name: "\u7D9C\u5408\u6700\u512A",
+        badge: "\u{1F3C6}",
+        description: "\u512A\u5148\u6D88\u8017\u91CD\u8907\u5361\u8207 SBC \u5009\u5EAB\uFF0C\u6700\u4F4E\u7D9C\u5408\u6210\u672C\u9054\u6A19",
+        filter: () => true,
+        overrideSettings: (b) => ({ ...b, protection: { ...b.protection } }),
+        objective: "min_cost"
+      },
+      {
+        id: "storage_only",
+        name: "\u5168 SBC \u5009\u5EAB",
+        badge: "\u{1F4E6}",
+        description: "\u53EA\u7528 SBC Storage \u5009\u5EAB\u5361\uFF08\u9054\u6A19\u6216\u5148\u884C\u90E8\u5206\u9032\u5EA6\uFF09",
+        filter: (p) => p.isStorage,
+        overrideSettings: (b) => ({ ...b, protection: { ...b.protection } }),
+        objective: "min_cost"
+      },
+      {
+        id: "no_storage",
+        name: "\u7121 SBC \u5009\u5EAB",
+        badge: "\u{1F3E0}",
+        description: "\u5B8C\u5168\u5514\u52D5 SBC \u5009\u5EAB\uFF0C\u53EA\u7528\u7403\u6703\uFF0F\u672A\u5206\u914D\u5361",
+        filter: (p) => !p.isStorage,
+        overrideSettings: (b) => ({ ...b, protection: { ...b.protection } }),
+        objective: "min_cost"
+      },
+      {
+        id: "untradeable_only",
+        name: "\u5168\u4E0D\u53EF\u4EA4\u6613",
+        badge: "\u2298",
+        description: "\u53EA\u7528 Untradeable \u4E0D\u53EF\u4EA4\u6613\u5361\uFF0C\u96F6\u53EF\u4EA4\u6613\u91D1\u5E63\u6D88\u8017",
+        filter: (p) => !p.isTradeable,
+        overrideSettings: (b) => ({
+          ...b,
+          protection: { ...b.protection, untradeableOnly: true }
+        }),
+        objective: "min_cost"
+      },
+      {
+        id: "tradeable_only",
+        name: "\u5168\u53EF\u4EA4\u6613",
+        badge: "\u{1FA99}",
+        description: "\u53EA\u7528 Tradeable \u53EF\u4EA4\u6613\u5361\uFF0C\u4FDD\u7559\u6240\u6709\u4E0D\u53EF\u4EA4\u6613\u5361",
+        filter: (p) => p.isTradeable,
+        overrideSettings: (b) => ({
+          ...b,
+          protection: { ...b.protection, untradeableOnly: false }
+        }),
+        objective: "min_cost"
+      },
+      {
+        id: "min_streamlined_cost",
+        name: "\u6700\u5E73 Streamlined \u6210\u672C",
+        badge: "\u{1F48E}",
+        description: "\u56B4\u683C\u58D3\u4F4E\u5206\u6578\u6EA2\u51FA\u8207\u5BE6\u969B\u91D1\u5E63\u6210\u672C\uFF0C\u76E1\u91CF\u5514\u6D6A\u8CBB\u6BCF\u4E00\u5206",
+        filter: () => true,
+        overrideSettings: (b) => ({ ...b, protection: { ...b.protection } }),
+        objective: "min_overshoot"
+      }
+    ];
+    const plans = [];
+    for (let i = 0; i < specs.length; i++) {
+      const spec = specs[i];
+      onProgress?.({
+        phase: "searching",
+        restart: i + 1,
+        totalRestarts: specs.length,
+        percent: Math.round(15 + i / specs.length * 80),
+        elapsedMs: Date.now() - start,
+        message: `\u6B63\u5728\u8A08\u7B97 Streamlined \u65B9\u6848 (${i + 1}/${specs.length})\uFF1A${spec.badge} ${spec.name}...`
+      });
+      await yieldTick();
+      const filteredPool = candidatePool.filter(spec.filter);
+      const result = solveStreamlinedSBC(
+        challenge,
+        filteredPool,
+        lockManager,
+        spec.overrideSettings(settings),
+        activeSquadIds,
+        "complete",
+        spec.objective
+      );
+      plans.push({
+        id: spec.id,
+        name: spec.name,
+        badge: spec.badge,
+        description: spec.description,
+        result
+      });
+    }
+    const validCount = plans.filter((p) => p.result.success).length;
+    onProgress?.({
+      phase: "done",
+      percent: 100,
+      bestValid: validCount > 0,
+      elapsedMs: Date.now() - start,
+      message: `Streamlined \u591A\u65B9\u6848\u5B8C\u6210\uFF1A${validCount}/${plans.length} \u500B\u65B9\u6848\u9054\u6A19`
+    });
+    return plans;
+  }
+  function getStreamlinedPlanPolicy(planId, baseSettings) {
+    switch (planId) {
+      case "storage_only":
+        return { filter: (p) => p.isStorage, effectiveSettings: baseSettings, objective: "min_cost" };
+      case "no_storage":
+        return { filter: (p) => !p.isStorage, effectiveSettings: baseSettings, objective: "min_cost" };
+      case "untradeable_only":
+        return {
+          filter: (p) => !p.isTradeable,
+          effectiveSettings: {
+            ...baseSettings,
+            protection: { ...baseSettings.protection, untradeableOnly: true }
+          },
+          objective: "min_cost"
+        };
+      case "tradeable_only":
+        return {
+          filter: (p) => p.isTradeable,
+          effectiveSettings: {
+            ...baseSettings,
+            protection: { ...baseSettings.protection, untradeableOnly: false }
+          },
+          objective: "min_cost"
+        };
+      case "min_streamlined_cost":
+        return { filter: () => true, effectiveSettings: baseSettings, objective: "min_overshoot" };
+      default:
+        return { filter: () => true, effectiveSettings: baseSettings, objective: "min_cost" };
+    }
+  }
+  function buildStreamlinedResultFromItems(challenge, selectedItems, settings, planId = "balanced", elapsedMs = 0) {
+    const { effectiveSettings, objective } = getStreamlinedPlanPolicy(planId, settings);
+    const addedScore = selectedItems.reduce((s, p) => s + calcStreamlinedItemScore(p), 0);
+    const newTotalScore = challenge.currentScore + addedScore;
+    const hitTarget = newTotalScore >= challenge.targetScore;
+    const overshoot = hitTarget ? newTotalScore - challenge.targetScore : 0;
+    const totalCoinValue = selectedItems.reduce((s, p) => s + getRawCoinPrice(p), 0);
+    const totalEffectiveCost = selectedItems.reduce((s, p) => {
+      const score = calcStreamlinedItemScore(p);
+      const coinPrice = getRawCoinPrice(p);
+      return s + (objective === "min_overshoot" ? Math.max(1, Math.round(coinPrice * 0.9 + score * 2)) : computeEffectiveSolverCost(p, effectiveSettings));
+    }, 0);
+    return {
+      success: hitTarget,
+      partial: !hitTarget && selectedItems.length > 0,
+      selectedItems: selectedItems.slice(),
+      addedScore,
+      newTotalScore,
+      targetScore: challenge.targetScore,
+      totalCoinValue,
+      totalEffectiveCost,
+      overshoot,
+      warnings: hitTarget ? [] : [`\u8DDD\u96E2\u76EE\u6A19\u4EF2\u5DEE ${challenge.targetScore - newTotalScore} \u5206\uFF08\u652F\u63F4\u90E8\u5206\u63D0\u4EA4\uFF09`],
+      elapsedMs
+    };
+  }
+  function findStreamlinedItemReplacements(challenge, selectedItems, itemIndex, candidatePool, lockManager, settings, activeSquadIds, options = {}) {
+    const planId = options.planId ?? "balanced";
+    const excludedIds = options.excludedIds ?? /* @__PURE__ */ new Set();
+    const limit = Math.max(1, options.limit ?? 12);
+    if (itemIndex < 0 || itemIndex >= selectedItems.length) return [];
+    const { filter, effectiveSettings, objective } = getStreamlinedPlanPolicy(planId, settings);
+    const currentItem = selectedItems[itemIndex];
+    const baseAddedWithoutTarget = selectedItems.reduce(
+      (s, p, idx) => idx === itemIndex ? s : s + calcStreamlinedItemScore(p),
+      0
+    );
+    const currentTotal = challenge.currentScore + baseAddedWithoutTarget + calcStreamlinedItemScore(currentItem);
+    const currentlyMeetsTarget = currentTotal >= challenge.targetScore;
+    const usedItemIds = new Set(selectedItems.map((p) => p.id));
+    const seenCandidateIds = /* @__PURE__ */ new Set();
+    const ranked = [];
+    for (const cand of candidatePool) {
+      if (seenCandidateIds.has(cand.id)) continue;
+      seenCandidateIds.add(cand.id);
+      if (usedItemIds.has(cand.id)) continue;
+      if (!filter(cand)) continue;
+      if (!isEligibleForStreamlined(cand, challenge)) continue;
+      if (getProtectionReason(cand, effectiveSettings.protection, lockManager, activeSquadIds)) {
+        continue;
+      }
+      const candScore = calcStreamlinedItemScore(cand);
+      const addedScore = baseAddedWithoutTarget + candScore;
+      const newTotalScore = challenge.currentScore + addedScore;
+      const meetsTarget = newTotalScore >= challenge.targetScore;
+      if (currentlyMeetsTarget && !meetsTarget) continue;
+      const overshoot = meetsTarget ? newTotalScore - challenge.targetScore : 0;
+      const coinValue = getRawCoinPrice(cand);
+      const effectiveCost = objective === "min_overshoot" ? Math.max(1, Math.round(coinValue * 0.9 + candScore * 2)) : computeEffectiveSolverCost(cand, effectiveSettings);
+      ranked.push({
+        skipped: excludedIds.has(cand.id),
+        candidate: {
+          player: cand,
+          addedScore,
+          newTotalScore,
+          overshoot,
+          coinValue,
+          effectiveCost,
+          meetsTarget
+        }
+      });
+    }
+    ranked.sort((a, b) => {
+      if (a.skipped !== b.skipped) return a.skipped ? 1 : -1;
+      if (a.candidate.meetsTarget !== b.candidate.meetsTarget) {
+        return a.candidate.meetsTarget ? -1 : 1;
+      }
+      if (objective === "min_overshoot" && a.candidate.overshoot !== b.candidate.overshoot) {
+        return a.candidate.overshoot - b.candidate.overshoot;
+      }
+      if (a.candidate.effectiveCost !== b.candidate.effectiveCost) {
+        return a.candidate.effectiveCost - b.candidate.effectiveCost;
+      }
+      return a.candidate.overshoot - b.candidate.overshoot;
+    });
+    return ranked.slice(0, limit).map((r) => r.candidate);
+  }
+
+  // src/core/sbcValueAnalyzer.ts
+  var TOTW_RARITY_IDS = /* @__PURE__ */ new Set([3]);
+  var VERDICT_META = {
+    must_do: { badgeText: "\u{1F525} \u5FC5\u505A", verdictLabel: "\u9AD8\u6027\u50F9\u6BD4\u5FC5\u505A" },
+    worth_it: { badgeText: "\u{1F44D} \u503C\u5F97", verdictLabel: "\u56DE\u5831\u5514\u932F\u503C\u5F97\u505A" },
+    gamble: { badgeText: "\u{1F3B2} \u8CED\u5305", verdictLabel: "\u9AD8\u6CE2\u52D5\u62BD\u734E\uFF08\u5B9C\u7528\u5009\u5EAB\u5361\uFF09" },
+    situational: { badgeText: "\u2696\uFE0F \u7747\u9700\u8981", verdictLabel: "\u6027\u50F9\u6BD4\u4E00\u822C\u8996\u4E4E\u9663\u5BB9" },
+    skip: { badgeText: "\u{1F4B8} \u504F\u8CB4", verdictLabel: "\u6EA2\u50F9\u504F\u8CB4\u5514\u5EFA\u8B70\u786C\u505A" }
+  };
+  function getSBCExternalLinks(name) {
+    const clean = String(name || "").replace(/\[.*?\]/g, " ").replace(/\s+/g, " ").trim();
+    const q = encodeURIComponent(clean || "SBC");
+    return {
+      futGgUrl: `https://www.fut.gg/sbc/?search=${q}`,
+      futbinUrl: `https://www.futbin.com/squad-building-challenges?search=${q}`
+    };
+  }
+  function challengeRequiresTotw(constraints) {
+    for (const req of constraints) {
+      if (req.requirementKey === "PLAYER_RARITY" && req.eligibilityValues.some((v) => TOTW_RARITY_IDS.has(Number(v)))) {
+        return true;
+      }
+      if (req.terms) {
+        for (const t of req.terms) {
+          if (t.requirementKey === "PLAYER_RARITY" && t.eligibilityValues.some((v) => TOTW_RARITY_IDS.has(Number(v)))) {
+            return true;
+          }
+        }
+      }
+      if (req.label && /\b(totw|team of the week|in-?form)\b|週黑|每週最佳/i.test(req.label)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  function expectedSingleGuaranteedCardValue(minRating, pickChoices = 1) {
+    const r = Math.max(75, Math.min(94, Math.round(minRating)));
+    const f0 = estimateFodderFloorPrice(r, "gold", false);
+    const f1 = estimateFodderFloorPrice(Math.min(95, r + 1), "gold", false);
+    const f2 = estimateFodderFloorPrice(Math.min(95, r + 2), "gold", false);
+    const f3 = estimateFodderFloorPrice(Math.min(95, r + 3), "gold", false);
+    const baseSingle = f0 * 0.6 + f1 * 0.25 + f2 * 0.11 + f3 * 0.04;
+    if (pickChoices <= 1) return Math.round(baseSingle);
+    const pickMultiplier = pickChoices >= 4 ? 1.48 : pickChoices === 3 ? 1.35 : 1.18;
+    return Math.round(baseSingle * pickMultiplier);
+  }
+  function estimatePlayerRewardBenchmark(player) {
+    const { tier, score } = computeMetaBadge(player);
+    if (player.marketPrice && player.marketPrice > 0) {
+      return { value: player.marketPrice, metaTier: tier, metaScore: score };
+    }
+    const floor = estimateFodderFloorPrice(player.rating, player.quality, player.isSpecial);
+    const tierMult = {
+      S: 10.5,
+      A: 5.5,
+      B: 2.6,
+      C: 1.4,
+      D: 1.05,
+      E: 1
+    };
+    let mult = tierMult[tier];
+    if (player.isIcon) mult *= 1.55;
+    else if (player.isHero) mult *= 1.25;
+    if ((player.stats.playStylesPlusCount ?? 0) >= 2) mult *= 1.2;
+    if ((player.stats.skillMoves ?? 3) >= 5 || (player.stats.weakFoot ?? 3) >= 5) {
+      mult *= 1.15;
+    }
+    return {
+      value: Math.round(Math.max(floor, floor * mult)),
+      metaTier: tier,
+      metaScore: score
+    };
+  }
+  function isLotteryText(text) {
+    return /\b(icon|hero|campaign|encore|party\s*bag|year\s*in\s*review|promo|thunderstruck|winter\s*wildcards|toty|tots)\b.*(pack|pick|upgrade|player\s*pick)|傳奇包|英雄包|活動混合|抽獎|盲盒/i.test(
+      text
+    );
+  }
+  function estimateRewardFromText(text, isTradeable = false) {
+    const raw = String(text || "").trim();
+    const tradeFactor = isTradeable ? 1 : 0.78;
+    const lottery = isLotteryText(raw);
+    const pickOvrMatch = raw.match(/(?:1\s*(?:of|\/)\s*(\d+)\s*)?(\d{2})\+\s*(?:rare\s*)?(?:gold\s*)?(?:player\s*pick|pp|球員挑選|三選一|四選一)/i) ?? raw.match(/(?:player\s*pick|球員挑選)[^0-9]*(\d{2})\+/i);
+    if (pickOvrMatch) {
+      const choicesRaw = pickOvrMatch[1] && Number(pickOvrMatch[1]) <= 6 ? Number(pickOvrMatch[1]) : 0;
+      const ovr = Number(pickOvrMatch[2] ?? pickOvrMatch[1]);
+      const choices = choicesRaw > 1 ? choicesRaw : /1\s*(?:of|\/)\s*4|四選一/i.test(raw) ? 4 : /1\s*(?:of|\/)\s*5|五選一/i.test(raw) ? 5 : /1\s*(?:of|\/)\s*2|二選一/i.test(raw) ? 2 : 3;
+      if (Number.isFinite(ovr) && ovr >= 75 && ovr <= 95) {
+        const ev = Math.round(expectedSingleGuaranteedCardValue(ovr, choices) * tradeFactor);
+        return {
+          kind: "pick",
+          label: `${ovr}+ \u7403\u54E1 ${choices} \u9078 1${isTradeable ? " (\u53EF\u4EA4\u6613)" : ""}`,
+          value: ev,
+          isLottery: lottery,
+          minRating: ovr,
+          playerCount: 1,
+          pickChoices: choices
+        };
+      }
+    }
+    const multiOvrMatch = raw.match(/(\d{2})\+\s*(?:rare\s*)?(?:gold\s*)?(?:players?\s*)?[x×]\s*(\d{1,2})/i) ?? raw.match(/(\d{1,2})\s*[x×]\s*(\d{2})\+/i);
+    if (multiOvrMatch) {
+      const first = Number(multiOvrMatch[1]);
+      const second = Number(multiOvrMatch[2]);
+      const ovr = first >= 75 ? first : second;
+      const count = first >= 75 ? second : first;
+      if (ovr >= 75 && ovr <= 95 && count >= 1 && count <= 50) {
+        const ev = Math.round(expectedSingleGuaranteedCardValue(ovr, 1) * count * tradeFactor);
+        return {
+          kind: "pack",
+          label: `${ovr}+ \xD7${count} \u7403\u54E1\u5305${isTradeable ? " (\u53EF\u4EA4\u6613)" : ""}`,
+          value: ev,
+          isLottery: lottery,
+          minRating: ovr,
+          playerCount: count
+        };
+      }
+    }
+    const doubleTripleMatch = raw.match(/(\d{2})\+\s*(double|triple)\s*(?:upgrade|pack|players?)?/i);
+    if (doubleTripleMatch) {
+      const ovr = Number(doubleTripleMatch[1]);
+      const count = doubleTripleMatch[2].toLowerCase() === "triple" ? 3 : 2;
+      if (ovr >= 75 && ovr <= 95) {
+        const ev = Math.round(expectedSingleGuaranteedCardValue(ovr, 1) * count * tradeFactor);
+        return {
+          kind: "pack",
+          label: `${ovr}+ \xD7${count} \u7403\u54E1\u5305${isTradeable ? " (\u53EF\u4EA4\u6613)" : ""}`,
+          value: ev,
+          isLottery: lottery,
+          minRating: ovr,
+          playerCount: count
+        };
+      }
+    }
+    if (/\b(totw|team\s+of\s+the\s+week)\b.*(upgrade|pack|pick)|週黑升級|每週最佳升級/i.test(raw)) {
+      const ovrMatch = raw.match(/(\d{2})\+/);
+      const minR = ovrMatch ? Number(ovrMatch[1]) : 83;
+      const ev = Math.round(Math.max(12e3, expectedSingleGuaranteedCardValue(minR, 1) * 1.6) * tradeFactor);
+      return {
+        kind: "pack",
+        label: `${minR}+ TOTW \u9031\u9ED1\u5347\u7D1A`,
+        value: ev,
+        isLottery: false,
+        minRating: minR,
+        playerCount: 1
+      };
+    }
+    if (/daily\s*gold\s*upgrade|每日金卡升級/i.test(raw)) {
+      return {
+        kind: "pack",
+        label: "\u6BCF\u65E5\u91D1\u5361\u5347\u7D1A\uFF0811 \u91D1\u5361\u80A5\u6599\uFF09",
+        value: Math.round(4800 * tradeFactor),
+        isLottery: false,
+        playerCount: 11
+      };
+    }
+    if (/daily\s*(bronze|silver)\s*upgrade|每日(銅|銀)卡升級/i.test(raw)) {
+      return {
+        kind: "pack",
+        label: "\u6BCF\u65E5\u4F4E\u6210\u672C\u5347\u7D1A\u5305\uFF08\u8D85\u9AD8\u56DE\u5831\uFF09",
+        value: Math.round(3200 * tradeFactor),
+        isLottery: false,
+        playerCount: 12
+      };
+    }
+    if (/crafting\s*upgrade|製作升級/i.test(raw)) {
+      const ovrMatch = raw.match(/(\d{2})\+/);
+      const minR = ovrMatch ? Number(ovrMatch[1]) : 77;
+      return {
+        kind: "pack",
+        label: `${minR}+ \u88FD\u4F5C\u5347\u7D1A\uFF08\u517C\u5237\u91CC\u7A0B\u7891\u4EFB\u52D9\u5305\uFF09`,
+        value: Math.round(expectedSingleGuaranteedCardValue(minR, 1) * 3 * tradeFactor + 2500),
+        isLottery: false,
+        minRating: minR,
+        playerCount: 3
+      };
+    }
+    if (lottery) {
+      const isIcon = /\bicon\b|傳奇/i.test(raw);
+      const isHero = /\bhero\b|英雄/i.test(raw);
+      const ovrMatch = raw.match(/(\d{2})\+/);
+      const minR = ovrMatch ? Number(ovrMatch[1]) : isIcon ? 87 : isHero ? 86 : 85;
+      const medianEv = Math.round(
+        (isIcon ? 95e3 : isHero ? 48e3 : 28e3) * tradeFactor
+      );
+      return {
+        kind: /pick|選/i.test(raw) ? "pick" : "pack",
+        label: isIcon ? "Icon \u50B3\u5947\u62BD\u734E\u5305" : isHero ? "Hero \u82F1\u96C4\u62BD\u734E\u5305" : "\u6D3B\u52D5\u5361\u62BD\u734E\u5305",
+        value: medianEv,
+        isLottery: true,
+        minRating: minR,
+        playerCount: 1
+      };
+    }
+    const singleOvrMatch = raw.match(/(\d{2})\+\s*(?:rare\s*)?(?:gold\s*)?(?:upgrade|player|pack|升級|球員)/i);
+    if (singleOvrMatch) {
+      const ovr = Number(singleOvrMatch[1]);
+      if (ovr >= 75 && ovr <= 95) {
+        return {
+          kind: "pack",
+          label: `${ovr}+ \u7403\u54E1\u5347\u7D1A\u5305`,
+          value: Math.round(expectedSingleGuaranteedCardValue(ovr, 1) * tradeFactor),
+          isLottery: false,
+          minRating: ovr,
+          playerCount: 1
+        };
+      }
+    }
+    const namedPackTable = [
+      [/ultimate\s*pack|終極包/i, "Ultimate Pack (30 Rare)", 26e3],
+      [/jumbo\s*rare\s*players?\s*pack|巨型稀有球員包/i, "Jumbo Rare Players Pack (24 Rare)", 21e3],
+      [/rare\s*players?\s*pack|稀有球員包/i, "Rare Players Pack (12 Rare)", 14500],
+      [/rare\s*mega\s*pack|稀有超級包/i, "Rare Mega Pack", 13500],
+      [/prime\s*gold\s*players?\s*pack|精選金球員包/i, "Prime Gold Players Pack", 11e3],
+      [/mega\s*pack|超級包/i, "Mega Pack", 9500],
+      [/prime\s*electrum|精選混金/i, "Prime Electrum Players Pack", 8500],
+      [/rare\s*electrum|稀有混金/i, "Rare Electrum Players Pack", 9500],
+      [/small\s*rare\s*gold|小型稀有金/i, "Small Rare Gold Players Pack", 7500],
+      [/small\s*prime\s*gold|小型精選金/i, "Small Prime Gold Players Pack", 6e3],
+      [/rare\s*gold\s*pack|稀有金包/i, "Rare Gold Pack", 6500],
+      [/premium\s*gold\s*players?|高級金球員/i, "Premium Gold Players Pack", 6500],
+      [/electrum\s*players?|混金球員/i, "Electrum Players Pack", 4500],
+      [/two\s*rare\s*gold|雙稀有金/i, "Two Rare Gold Players Pack", 2400],
+      [/gold\s*players?\s*pack|金球員包/i, "Gold Players Pack", 4800],
+      [/gold\s*pack|金包/i, "Gold Pack", 2200],
+      [/silver\s*players?\s*pack|銀球員包/i, "Silver Players Pack", 3e3],
+      [/bronze\s*players?\s*pack|銅球員包/i, "Bronze Players Pack", 2e3]
+    ];
+    for (const [re, label, baseEv] of namedPackTable) {
+      if (re.test(raw)) {
+        return {
+          kind: "pack",
+          label: `${label}${isTradeable ? " (\u53EF\u4EA4\u6613)" : ""}`,
+          value: Math.round(baseEv * tradeFactor),
+          isLottery: false
+        };
+      }
+    }
+    return {
+      kind: "unknown",
+      label: raw || "\u672A\u77E5\u734E\u52F5",
+      value: null,
+      isLottery: false
+    };
+  }
+  function estimateChallengeMarketCost(challenge) {
+    if (challenge.kind === "streamlined") {
+      const remaining = Math.max(1, challenge.targetScore - challenge.currentScore);
+      return Math.round(remaining * 1.45);
+    }
+    const trad = challenge;
+    const activeSlots = Math.max(1, 11 - trad.brickIndices.length);
+    let targetOvr = 0;
+    let requiredQuality = null;
+    let requiredRareCount = 0;
+    let requiredTotwCount = 0;
+    for (const c of trad.constraints) {
+      const key = c.requirementKey;
+      if (key === "TEAM_RATING" && c.eligibilityValues[0]) {
+        targetOvr = Math.max(targetOvr, Number(c.eligibilityValues[0]));
+      } else if (key === "PLAYER_MIN_OVR" && c.eligibilityValues[0]) {
+        targetOvr = Math.max(targetOvr, Number(c.eligibilityValues[0]));
+      } else if (key === "PLAYER_QUALITY" && c.eligibilityValues[0]) {
+        const qv = Number(c.eligibilityValues[0]);
+        if (qv >= 3) requiredQuality = "gold";
+        else if (qv === 2 && !requiredQuality) requiredQuality = "silver";
+        else if (qv === 1 && !requiredQuality) requiredQuality = "bronze";
+      } else if (key === "PLAYER_RARITY") {
+        if (c.eligibilityValues.some((v) => TOTW_RARITY_IDS.has(Number(v)))) {
+          requiredTotwCount = Math.max(requiredTotwCount, c.count > 0 ? c.count : 1);
+        } else if (c.eligibilityValues.includes(1)) {
+          requiredRareCount = Math.max(requiredRareCount, c.count > 0 ? c.count : activeSlots);
+        }
+      }
+    }
+    let baseCost;
+    if (targetOvr >= 75) {
+      const singleFloor = estimateFodderFloorPrice(targetOvr, "gold", false);
+      baseCost = Math.round(singleFloor * activeSlots * 0.88);
+    } else if (requiredQuality === "gold") {
+      baseCost = activeSlots * 450 + requiredRareCount * 220;
+    } else if (requiredQuality === "silver") {
+      baseCost = activeSlots * 260;
+    } else if (requiredQuality === "bronze") {
+      baseCost = activeSlots * 200;
+    } else {
+      baseCost = activeSlots * 380;
+    }
+    if (requiredTotwCount > 0) {
+      baseCost += requiredTotwCount * 11500;
+    }
+    return Math.max(500, baseCost);
+  }
+  function summarizeAwards(awards, fallbackText) {
+    if (awards && awards.length > 0) {
+      let sum = 0;
+      let hasValue = false;
+      let isLottery = false;
+      let isTradeableReward = false;
+      let hasGroupReward = false;
+      let metaTier;
+      let minRating;
+      const labels = [];
+      for (const aw of awards) {
+        if (aw.isTradeable) isTradeableReward = true;
+        if (aw.isGroupReward) hasGroupReward = true;
+        if (aw.kind === "player" && aw.rewardPlayer) {
+          const bench = estimatePlayerRewardBenchmark(aw.rewardPlayer);
+          sum += aw.estimatedValue ?? bench.value;
+          hasValue = true;
+          metaTier = bench.metaTier;
+          minRating = Math.max(minRating ?? 0, aw.rewardPlayer.rating);
+          labels.push(
+            `${aw.rewardPlayer.name} (${aw.rewardPlayer.rating} \xB7 Meta ${bench.metaTier})`
+          );
+          continue;
+        }
+        if (aw.kind === "coins" && aw.estimatedValue && aw.estimatedValue > 0) {
+          sum += aw.estimatedValue;
+          hasValue = true;
+          labels.push(`${formatCompactPrice(aw.estimatedValue)} \u91D1\u5E63`);
+          continue;
+        }
+        let parsed2 = estimateRewardFromText(aw.label || fallbackText, aw.isTradeable);
+        if (parsed2.value === null && !parsed2.isLottery && fallbackText && aw.label && aw.label !== fallbackText) {
+          const fbParsed = estimateRewardFromText(fallbackText, aw.isTradeable);
+          if (fbParsed.value !== null || fbParsed.isLottery) {
+            parsed2 = fbParsed;
+          }
+        }
+        if (parsed2.isLottery) isLottery = true;
+        const r = aw.minRating ?? parsed2.minRating;
+        if (r && r > 0) minRating = Math.max(minRating ?? 0, r);
+        const val = aw.estimatedValue ?? parsed2.value;
+        if (val !== null && val > 0) {
+          sum += val;
+          hasValue = true;
+        }
+        labels.push(aw.label || parsed2.label);
+      }
+      return {
+        totalValue: hasValue ? Math.round(sum) : null,
+        summary: labels.filter(Boolean).slice(0, 2).join(" + ") || fallbackText,
+        metaTier,
+        minRating,
+        hasGroupReward,
+        isLottery,
+        isTradeableReward
+      };
+    }
+    const parsed = estimateRewardFromText(fallbackText, false);
+    return {
+      totalValue: parsed.value,
+      summary: parsed.label,
+      minRating: parsed.minRating,
+      hasGroupReward: false,
+      isLottery: parsed.isLottery,
+      isTradeableReward: false
+    };
+  }
+  function formatExpiryFlag(endTime) {
+    if (!endTime || !Number.isFinite(endTime) || endTime <= 0) return null;
+    const secLeft = endTime - Math.floor(Date.now() / 1e3);
+    if (secLeft <= 0 || secLeft > 365 * 86400) return null;
+    if (secLeft < 86400) {
+      const hrs = Math.max(1, Math.round(secLeft / 3600));
+      return `\u23F3 \u5269 ${hrs} \u5C0F\u6642`;
+    }
+    const days = Math.round(secLeft / 86400);
+    if (days <= 3) return `\u23F3 \u5269 ${days} \u65E5`;
+    return null;
+  }
+  function evaluateSBCChallengeValue(challenge, solved) {
+    const combinedName = [challenge.setName, challenge.name, challenge.description].filter(Boolean).join(" ");
+    const links = getSBCExternalLinks(challenge.setName || challenge.name);
+    const requiresTotw = challenge.kind === "traditional" ? challengeRequiresTotw(challenge.constraints) : false;
+    const baselineMarketCost = estimateChallengeMarketCost(challenge);
+    let estimatedMarketCost = baselineMarketCost;
+    let personalCashCost = null;
+    let untradeableCoveragePct = null;
+    let storageOrDupUsed = 0;
+    if (challenge.kind === "traditional" && solved?.traditional) {
+      const squadPlayers = solved.traditional.squad.filter(
+        (p) => p !== null
+      );
+      if (squadPlayers.length > 0) {
+        estimatedMarketCost = solved.traditional.totalCoinValue;
+        personalCashCost = squadPlayers.reduce(
+          (s, p) => s + (p.isTradeable ? getRawCoinPrice(p) : 0),
+          0
+        );
+        const utCount = squadPlayers.filter((p) => !p.isTradeable).length;
+        untradeableCoveragePct = Math.round(utCount / squadPlayers.length * 100);
+        storageOrDupUsed = squadPlayers.filter((p) => p.isStorage || p.isDuplicate).length;
+      }
+    } else if (challenge.kind === "streamlined" && solved?.streamlined) {
+      const items = solved.streamlined.selectedItems;
+      if (items.length > 0) {
+        estimatedMarketCost = solved.streamlined.totalCoinValue;
+        personalCashCost = items.reduce(
+          (s, p) => s + (p.isTradeable ? getRawCoinPrice(p) : 0),
+          0
+        );
+        const utCount = items.filter((p) => !p.isTradeable).length;
+        untradeableCoveragePct = Math.round(utCount / items.length * 100);
+        storageOrDupUsed = items.filter((p) => p.isStorage || p.isDuplicate).length;
+      }
+    }
+    const rewardInfo = summarizeAwards(challenge.awards, combinedName);
+    const multiSegmentCount = Math.max(1, challenge.challengesCount ?? 1);
+    const effectiveComparisonCost = multiSegmentCount > 1 && (rewardInfo.metaTier || rewardInfo.hasGroupReward) ? estimatedMarketCost * multiSegmentCount : estimatedMarketCost;
+    const roiRatio = rewardInfo.totalValue !== null && effectiveComparisonCost > 0 ? Number((rewardInfo.totalValue / effectiveComparisonCost).toFixed(2)) : null;
+    const flags = [];
+    const reasons = [];
+    if (personalCashCost === 0 && untradeableCoveragePct === 100) {
+      flags.push("\u{1F4B0} 0\u91D1\u5E63\u53EF\u505A");
+    }
+    if (storageOrDupUsed >= 2) {
+      flags.push(`\u{1F4E6} \u6D88\u5316\u5009\u5EAB/\u91CD\u8907 ${storageOrDupUsed} \u5F35`);
+    }
+    if (requiresTotw) {
+      flags.push("\u26A0\uFE0F \u9700 TOTW");
+    }
+    if (challenge.repeatable) {
+      flags.push("\u267B\uFE0F \u53EF\u91CD\u8907");
+    }
+    if (rewardInfo.isTradeableReward) {
+      flags.push("\u{1FA99} \u734E\u52F5\u53EF\u4EA4\u6613");
+    }
+    if (rewardInfo.metaTier) {
+      flags.push(`\u2B50 Meta ${rewardInfo.metaTier}`);
+    }
+    const expiry = formatExpiryFlag(challenge.endTime);
+    if (expiry) flags.push(expiry);
+    let score = 55;
+    let verdict = "situational";
+    if (rewardInfo.isLottery) {
+      verdict = "gamble";
+      score = roiRatio !== null ? Math.min(74, Math.max(35, Math.round(45 + roiRatio * 20))) : 52;
+      reasons.push("\u5C6C\u65BC\u62BD\u734E\uFF0F\u76F2\u76D2\u985E SBC\uFF0C\u4E0A\u9650\u9AD8\u4F46\u6CE2\u52D5\u5927\uFF0C\u5514\u5EFA\u8B70\u6D17\u73FE\u91D1\u8CB7\u5361\u505A");
+      if (personalCashCost === 0 && storageOrDupUsed >= 3) {
+        score = Math.min(78, score + 10);
+        reasons.push(`\u4F60\u7528\u4E0D\u53EF\u4EA4\u6613\uFF0B${storageOrDupUsed} \u5F35\u5009\u5EAB/\u91CD\u8907\u5361\u5373\u53EF 0 \u91D1\u5E63\u640F\u4E00\u640F`);
+      }
+    } else if (roiRatio !== null) {
+      if (roiRatio >= 1.25) {
+        verdict = "must_do";
+        score = Math.min(96, Math.round(78 + Math.min(18, (roiRatio - 1.25) * 20)));
+        reasons.push(
+          `\u4FDD\u5B88\u56DE\u5831\u4F30\u503C\u7D04 ${formatCompactPrice(rewardInfo.totalValue)}\uFF0C\u56DE\u5831\u7387 ~${roiRatio.toFixed(2)}\xD7\uFF08\u9AD8\u65BC\u6295\u5165\u6210\u672C\uFF09`
+        );
+      } else if (roiRatio >= 0.88) {
+        verdict = "worth_it";
+        score = Math.round(68 + (roiRatio - 0.88) * 30);
+        reasons.push(
+          `\u4FDD\u5B88\u56DE\u5831\u7D04 ${formatCompactPrice(rewardInfo.totalValue)} vs \u6210\u672C ${formatCompactPrice(effectiveComparisonCost)}\uFF08\u7D04 ${roiRatio.toFixed(2)}\xD7\uFF09\uFF0C\u6574\u9AD4\u62B5\u505A`
+        );
+      } else if (roiRatio >= 0.58) {
+        verdict = "situational";
+        score = Math.round(48 + (roiRatio - 0.58) * 60);
+        reasons.push(
+          `\u4EE5\u5E02\u50F9\u8A08\u56DE\u5831\u7D04 ${roiRatio.toFixed(2)}\xD7\uFF0C\u7D14\u8CB7\u5361\u505A\u504F\u8CB4\uFF0C\u8F03\u9069\u5408\u6E05\u591A\u9918\u4E0D\u53EF\u4EA4\u6613\u5361`
+        );
+      } else {
+        verdict = "skip";
+        score = Math.max(18, Math.round(25 + roiRatio * 35));
+        reasons.push(
+          `\u4FDD\u5B88\u56DE\u5831\u7D04 ${formatCompactPrice(rewardInfo.totalValue)} \u660E\u986F\u4F4E\u65BC\u6210\u672C ${formatCompactPrice(effectiveComparisonCost)}\uFF08\u50C5 ~${roiRatio.toFixed(2)}\xD7\uFF09`
+        );
+      }
+    } else {
+      if (estimatedMarketCost <= 5500) {
+        verdict = "worth_it";
+        score = 70;
+        reasons.push(`\u9580\u6ABB\u6975\u4F4E\uFF08\u7D04 ${formatCompactPrice(estimatedMarketCost)}\uFF09\uFF0C\u7528\u4F4E\u5206\u80A5\u6599\u8F15\u9B06\u5B8C\u6210`);
+      } else if (requiresTotw && estimatedMarketCost >= 18e3) {
+        verdict = "situational";
+        score = 48;
+        reasons.push("\u9700\u8981\u4EA4 TOTW \u9031\u9ED1\u5361\uFF0C\u5EFA\u8B70\u5148\u55BA FUT.GG / FUTBIN \u6838\u5C0D\u793E\u7FA4\u8A55\u50F9");
+      } else {
+        verdict = "situational";
+        score = 55;
+        reasons.push("\u672A\u80FD\u7531 EA \u734E\u52F5\u6587\u5B57\u76F4\u63A5\u4F30\u7B97\u7CBE\u78BA\u56DE\u5831\uFF0C\u53EF\u4E00\u9375\u67E5 FUT.GG / FUTBIN \u793E\u7FA4\u8B9A\u597D\u7387");
+      }
+    }
+    if (personalCashCost === 0 && untradeableCoveragePct === 100) {
+      score = Math.min(98, score + 10);
+      if (verdict === "situational" && (roiRatio === null || roiRatio >= 0.65)) {
+        verdict = "worth_it";
+      }
+      reasons.push(
+        storageOrDupUsed > 0 ? `\u4F60\u73FE\u6709\u5361\u6C60\u53EF 0 \u91D1\u5E63\u514D\u8CBB\u780C\u5B8C\uFF08\u542B ${storageOrDupUsed} \u5F35\u5009\u5EAB/\u91CD\u8907\u5361\uFF09` : "\u4F60\u73FE\u6709\u4E0D\u53EF\u4EA4\u6613\u5361\u5DF2\u53EF 0 \u91D1\u5E63\u514D\u8CBB\u5B8C\u6210\uFF0C\u7121\u9700\u6D88\u8017\u91D1\u5E63"
+      );
+    } else if (personalCashCost !== null && personalCashCost > 0) {
+      reasons.push(
+        `\u6B64\u65B9\u6848\u9700\u6D88\u8017\u7D04 ${formatCompactPrice(personalCashCost)} \u53EF\u4EA4\u6613\u5361\uFF08\u4E0D\u53EF\u4EA4\u6613\u8986\u84CB ${untradeableCoveragePct ?? 0}%\uFF09`
+      );
+    }
+    if (requiresTotw) {
+      if (verdict === "must_do" && roiRatio !== null && roiRatio < 1.4) {
+        verdict = "worth_it";
+      }
+      reasons.push("\u9700\u6D88\u8017\u81F3\u5C11 1 \u5F35 TOTW \u9031\u9ED1\uFF08\u5E02\u50F9\u6EA2\u50F9\u7D04 11.5K\uFF09");
+    }
+    if (rewardInfo.metaTier === "S" || rewardInfo.metaTier === "A") {
+      reasons.push(`\u734E\u52F5\u7403\u54E1\u8A55\u5B9A\u70BA Meta ${rewardInfo.metaTier} \u7D1A\uFF0C\u5BE6\u6230\u5F37\u5EA6\u9AD8`);
+    } else if (rewardInfo.metaTier === "D" || rewardInfo.metaTier === "E") {
+      reasons.push(`\u734E\u52F5\u7403\u54E1 Meta \u50C5 ${rewardInfo.metaTier} \u7D1A\uFF0C\u4E3B\u8981\u7576\u9AD8\u5206\u80A5\u6599\u6216\u60C5\u61F7\u6536\u85CF`);
+    }
+    const meta = VERDICT_META[verdict];
+    return {
+      verdict,
+      badgeText: meta.badgeText,
+      verdictLabel: meta.verdictLabel,
+      score,
+      estimatedMarketCost,
+      personalCashCost,
+      untradeableCoveragePct,
+      storageOrDupUsed,
+      estimatedRewardValue: rewardInfo.totalValue,
+      rewardSummary: rewardInfo.summary,
+      rewardMetaTier: rewardInfo.metaTier,
+      roiRatio,
+      requiresTotw,
+      isLottery: rewardInfo.isLottery,
+      flags,
+      reasons: reasons.slice(0, 4),
+      futGgUrl: links.futGgUrl,
+      futbinUrl: links.futbinUrl
+    };
+  }
+  function evaluateSBCSetTileValue(setSummary) {
+    const combinedText = [setSummary.name, setSummary.description].filter(Boolean).join(" ");
+    const links = getSBCExternalLinks(setSummary.name);
+    const rewardInfo = summarizeAwards(setSummary.awards, combinedText);
+    const requiresTotw = Boolean(setSummary.requiresTotw);
+    let estimatedMarketCost = setSummary.estimatedTotalCost ?? null;
+    if (estimatedMarketCost === null) {
+      if (/daily\s*(bronze|silver)\s*upgrade|每日(銅|銀)卡升級/i.test(combinedText)) {
+        estimatedMarketCost = 400;
+      } else if (/daily\s*gold\s*upgrade|每日金卡升級/i.test(combinedText)) {
+        estimatedMarketCost = 2400;
+      } else if (/crafting\s*upgrade|製作升級/i.test(combinedText)) {
+        estimatedMarketCost = 3200;
+      } else if (setSummary.challengesCount === 1 && rewardInfo.minRating) {
+        estimatedMarketCost = estimateFodderFloorPrice(Math.max(78, rewardInfo.minRating - 1), "gold", false) * 9 + (requiresTotw ? 11500 : 0);
+      } else if (setSummary.challengesCount >= 2) {
+        estimatedMarketCost = setSummary.challengesCount * 22e3;
+      }
+    }
+    const roiRatio = rewardInfo.totalValue !== null && estimatedMarketCost && estimatedMarketCost > 0 ? Number((rewardInfo.totalValue / estimatedMarketCost).toFixed(2)) : null;
+    let verdict = "situational";
+    let score = 55;
+    const reasons = [];
+    const flags = [];
+    if (requiresTotw) flags.push("\u26A0\uFE0F \u9700 TOTW");
+    if (setSummary.repeatable) flags.push("\u267B\uFE0F \u53EF\u91CD\u8907");
+    if (setSummary.challengesCount > 1) flags.push(`${setSummary.challengesCount} \u95DC`);
+    if (rewardInfo.metaTier) flags.push(`\u2B50 Meta ${rewardInfo.metaTier}`);
+    const expiry = formatExpiryFlag(setSummary.endTime);
+    if (expiry) flags.push(expiry);
+    if (rewardInfo.isLottery) {
+      verdict = "gamble";
+      score = 54;
+      reasons.push("\u62BD\u734E\u985E SBC\uFF0C\u5EFA\u8B70\u53EA\u7528\u591A\u9918\u5009\u5EAB\uFF0F\u91CD\u8907\u5361\u535A\u4E00\u535A");
+    } else if (/daily\s*(bronze|silver|gold)\s*upgrade|crafting\s*upgrade|每日(銅|銀|金)卡升級|製作升級/i.test(combinedText)) {
+      verdict = "must_do";
+      score = 90;
+      reasons.push("\u4F4E\u6210\u672C\u9AD8\u80A5\u6599\u56DE\u5831\u5347\u7D1A SBC\uFF0C\u6BCF\u65E5\u5FC5\u5237");
+    } else if (roiRatio !== null) {
+      if (roiRatio >= 1.2) {
+        verdict = "must_do";
+        score = 86;
+        reasons.push(`\u9810\u4F30\u734E\u52F5\u56DE\u5831\u7D04 ${roiRatio.toFixed(2)}\xD7\uFF0C\u9AD8\u6027\u50F9\u6BD4`);
+      } else if (roiRatio >= 0.85) {
+        verdict = "worth_it";
+        score = 72;
+        reasons.push(`\u9810\u4F30\u56DE\u5831\u7D04 ${roiRatio.toFixed(2)}\xD7\uFF0C\u6574\u9AD4\u503C\u5F97\u505A`);
+      } else if (roiRatio >= 0.58) {
+        verdict = "situational";
+        score = 54;
+        reasons.push("\u9EDE\u5165\u6311\u6230\u5F8C\u518D\u6309\u6C42\u89E3\u53EF\u7747\u4F60\u5605 0 \u91D1\u5E63\u5BE6\u4ED8\u6210\u672C");
+      } else {
+        verdict = "skip";
+        score = 34;
+        reasons.push("\u9810\u4F30\u9020\u50F9\u504F\u9AD8\uFF0C\u5EFA\u8B70\u5165\u53BB\u7747\u5BE6\u969B\u8981\u6C42\u6216\u67E5 FUT.GG / FUTBIN");
+      }
+    } else if (rewardInfo.metaTier === "S" || rewardInfo.metaTier === "A") {
+      verdict = "worth_it";
+      score = 78;
+      reasons.push(`\u734E\u52F5\u7403\u54E1\u8A55\u5B9A Meta ${rewardInfo.metaTier} \u7D1A\uFF0C\u5165\u5167\u53EF\u8A08\u7B97\u4F60\u5605\u500B\u4EBA\u5BE6\u4ED8\u6210\u672C`);
+    } else if (rewardInfo.metaTier === "D" || rewardInfo.metaTier === "E") {
+      verdict = "skip";
+      score = 38;
+      reasons.push(`\u734E\u52F5\u7403\u54E1 Meta \u50C5 ${rewardInfo.metaTier} \u7D1A\uFF0C\u5EFA\u8B70\u5165\u5167\u5C0D\u6BD4\u6210\u672C`);
+    } else {
+      reasons.push("\u9EDE\u5165\u6311\u6230\u9801\u53EF\u5373\u6642\u8A08\u7B97\u4F60\u7528\u5009\u5EAB\uFF0F\u4E0D\u53EF\u4EA4\u6613\u5361\u5605\u5BE6\u4ED8\u6210\u672C");
+    }
+    const meta = VERDICT_META[verdict];
+    return {
+      verdict,
+      badgeText: meta.badgeText,
+      verdictLabel: meta.verdictLabel,
+      score,
+      estimatedMarketCost,
+      personalCashCost: null,
+      untradeableCoveragePct: null,
+      storageOrDupUsed: 0,
+      estimatedRewardValue: rewardInfo.totalValue,
+      rewardSummary: rewardInfo.summary,
+      rewardMetaTier: rewardInfo.metaTier,
+      roiRatio,
+      requiresTotw,
+      isLottery: rewardInfo.isLottery,
+      flags,
+      reasons,
+      futGgUrl: links.futGgUrl,
+      futbinUrl: links.futbinUrl
+    };
+  }
+
+  // src/ui/appUI.ts
+  var STAGE_LABELS = {
+    pool: "\u8B80\u5361\u6C60",
+    solve: "\u6C42\u89E3\u4E2D",
+    save: "\u5BEB\u5165 EA",
+    pack: "\u6574\u7406\u4E2D",
+    done: "\u5B8C\u6210",
+    warning: "\u63D0\u793A",
+    error: "\u932F\u8AA4"
+  };
+  var SETTINGS_LS_KEY = "fc27_enhancer_settings_v1";
+  var DEFAULT_AUTO_REFRESH_TIMINGS = {
+    sbcSubmitMs: 1200,
+    packOpenMs: 1400,
+    itemMoveMs: 1400,
+    minGapMs: 4500
+  };
+  var AppUI = class {
+    constructor(deps) {
+      this.deps = deps;
+      __publicField(this, "fab", null);
+      __publicField(this, "drawer", null);
+      __publicField(this, "toastTimer", null);
+      __publicField(this, "elapsedTimer", null);
+      __publicField(this, "liveFadeTimer", null);
+      __publicField(this, "autoRefreshTimer", null);
+      __publicField(this, "autoRefreshTimings");
+      __publicField(this, "mounted", false);
+      __publicField(this, "activeTab", "sbc");
+      __publicField(this, "isOpen", false);
+      __publicField(this, "busy", false);
+      __publicField(this, "autoRefreshInFlight", false);
+      __publicField(this, "lastPoolRefreshAt", 0);
+      __publicField(this, "lastPoolCount", null);
+      __publicField(this, "poolStale", false);
+      __publicField(this, "solvedChallengeId", null);
+      __publicField(this, "lastTradResult", null);
+      __publicField(this, "lastStreamResult", null);
+      __publicField(this, "tradPlans", []);
+      __publicField(this, "streamPlans", []);
+      __publicField(this, "selectedPlanId", "balanced");
+      __publicField(this, "lastSolvePool", []);
+      __publicField(this, "lastSolveActiveIds", /* @__PURE__ */ new Set());
+      __publicField(this, "slotSwapHistory", /* @__PURE__ */ new Map());
+      __publicField(this, "excludedSwapIds", /* @__PURE__ */ new Set());
+      __publicField(this, "openSwapPickerSlot", null);
+      __publicField(this, "statusText", "");
+      __publicField(this, "keyHandler", null);
+      __publicField(this, "unsubscribeLock", null);
+      __publicField(this, "decoratedCards", /* @__PURE__ */ new WeakMap());
+      __publicField(this, "decoratedSbcTiles", /* @__PURE__ */ new WeakMap());
+      __publicField(this, "fodderRarityFilter", "standard_gsb");
+      __publicField(this, "lockSearch", "");
+      __publicField(this, "liveStatus", {
+        visible: false,
+        active: false,
+        stage: "done",
+        message: "",
+        percent: null,
+        startedAt: 0
+      });
+      __publicField(this, "handleInventoryProgress", (p) => {
+        const percentMap = {
+          storage: 15,
+          unassigned: 30,
+          club: null,
+          // indeterminate while paginating club pages
+          done: 100,
+          stopped: 100
+        };
+        this.setLiveStatus({
+          active: p.phase !== "done" && p.phase !== "stopped",
+          stage: p.phase === "stopped" ? "warning" : "pool",
+          message: p.message,
+          percent: percentMap[p.phase]
+        });
+      });
+      this.autoRefreshTimings = {
+        ...DEFAULT_AUTO_REFRESH_TIMINGS,
+        ...deps.autoRefreshTimings ?? {}
+      };
+    }
+    setAutoRefreshTimings(timings) {
+      this.autoRefreshTimings = { ...this.autoRefreshTimings, ...timings };
+    }
+    mount() {
+      this.unmount();
+      this.mounted = true;
+      const fab = document.createElement("button");
+      fab.id = "fc27e-fab";
+      fab.type = "button";
+      fab.innerHTML = `<span class="fc27e-fab-dot"></span><span class="fc27e-fab-label">\u26A1 FC27</span>`;
+      this.attachDragAndClick(fab);
+      document.body.appendChild(fab);
+      this.fab = fab;
+      const drawer = document.createElement("div");
+      drawer.id = "fc27e-drawer";
+      drawer.setAttribute("role", "dialog");
+      drawer.setAttribute("aria-label", "FC 27 Companion Enhancer");
+      document.body.appendChild(drawer);
+      this.drawer = drawer;
+      this.unsubscribeLock = this.deps.lockManager.onChange(() => {
+        this.redecorateVisibleCards();
+        if (this.isOpen && (this.activeTab === "locks" || this.activeTab === "sbc")) {
+          void this.renderDrawer();
+        }
+      });
+      this.keyHandler = (e) => {
+        if (!this.deps.settings.enableKeyboardShortcuts) return;
+        if (!e.altKey) return;
+        const target = e.target;
+        if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT")) {
+          return;
+        }
+        const key = e.key.toLowerCase();
+        if (key === "p") {
+          e.preventDefault();
+          this.toggleDrawer();
+        } else if (key === "s") {
+          e.preventDefault();
+          void this.handleSolveCurrent("complete");
+        } else if (key === "t") {
+          e.preventDefault();
+          const first = this.deps.templateStore.getAll()[0];
+          if (first) void this.handleApplyTemplate(first);
+        } else if (key === "d") {
+          e.preventDefault();
+          void this.handleOrganizeUnassigned("duplicates_to_storage");
+        }
+      };
+      window.addEventListener("keydown", this.keyHandler);
+    }
+    unmount() {
+      this.mounted = false;
+      if (this.toastTimer) clearTimeout(this.toastTimer);
+      if (this.elapsedTimer) clearInterval(this.elapsedTimer);
+      if (this.liveFadeTimer) clearTimeout(this.liveFadeTimer);
+      if (this.autoRefreshTimer) clearTimeout(this.autoRefreshTimer);
+      this.toastTimer = null;
+      this.elapsedTimer = null;
+      this.liveFadeTimer = null;
+      this.autoRefreshTimer = null;
+      document.getElementById("fc27e-fab")?.remove();
+      document.getElementById("fc27e-drawer")?.remove();
+      document.querySelectorAll(".fc27e-toast").forEach((el) => el.remove());
+      document.querySelectorAll(".fc27e-inline-sbc-bar").forEach((el) => el.remove());
+      document.querySelectorAll(".fc27e-sbc-tile-badge").forEach((el) => el.remove());
+      if (this.keyHandler) {
+        window.removeEventListener("keydown", this.keyHandler);
+        this.keyHandler = null;
+      }
+      this.unsubscribeLock?.();
+      this.unsubscribeLock = null;
+      this.fab = null;
+      this.drawer = null;
+    }
+    openDrawer(tab) {
+      if (tab) this.activeTab = tab;
+      this.isOpen = true;
+      this.drawer?.classList.add("is-open");
+      void this.renderDrawer();
+    }
+    closeDrawer() {
+      this.isOpen = false;
+      this.drawer?.classList.remove("is-open");
+    }
+    toggleDrawer() {
+      if (this.isOpen) this.closeDrawer();
+      else this.openDrawer();
+    }
+    showToast(message, type = "info") {
+      document.querySelectorAll(".fc27e-toast").forEach((el) => el.remove());
+      const toast = document.createElement("div");
+      toast.className = `fc27e-toast is-${type}`;
+      toast.textContent = message;
+      document.body.appendChild(toast);
+      this.deps.bridge.notify(message, type);
+      if (this.toastTimer) clearTimeout(this.toastTimer);
+      this.toastTimer = setTimeout(() => toast.remove(), 3200);
+    }
+    setLiveStatus(update) {
+      if (this.liveFadeTimer) {
+        clearTimeout(this.liveFadeTimer);
+        this.liveFadeTimer = null;
+      }
+      const now = Date.now();
+      const startedAt = update.resetTimer || !this.liveStatus.startedAt || !this.liveStatus.active && update.active ? now : this.liveStatus.startedAt;
+      this.liveStatus = {
+        visible: true,
+        active: update.active,
+        stage: update.stage,
+        message: update.message,
+        percent: update.percent === void 0 ? null : update.percent,
+        startedAt
+      };
+      if (update.active) {
+        if (!this.elapsedTimer) {
+          this.elapsedTimer = setInterval(() => this.syncLiveStatusDom(), 250);
+        }
+      } else {
+        if (this.elapsedTimer) {
+          clearInterval(this.elapsedTimer);
+          this.elapsedTimer = null;
+        }
+        this.liveFadeTimer = setTimeout(() => {
+          if (!this.liveStatus.active) {
+            this.liveStatus.visible = false;
+            this.syncLiveStatusDom();
+          }
+        }, 6e3);
+      }
+      this.syncLiveStatusDom();
+    }
+    syncLiveStatusDom() {
+      const st = this.liveStatus;
+      const elapsedSec = st.startedAt ? ((Date.now() - st.startedAt) / 1e3).toFixed(1) : "0.0";
+      const stageText = STAGE_LABELS[st.stage] ?? "";
+      const banner = this.drawer?.querySelector("#fc27e-live-status");
+      if (banner) {
+        banner.className = [
+          st.visible ? "is-visible" : "",
+          !st.active && st.stage === "done" ? "is-done" : "",
+          !st.active && st.stage === "warning" ? "is-warning" : "",
+          !st.active && st.stage === "error" ? "is-error" : ""
+        ].filter(Boolean).join(" ");
+        if (st.visible) {
+          const showIndeterminate = st.active && st.percent === null;
+          const pct = st.percent !== null ? Math.min(100, Math.max(0, st.percent)) : 100;
+          banner.innerHTML = `
+          <div class="fc27e-live-status-row">
+            <div class="fc27e-live-status-main">
+              ${st.active ? '<span class="fc27e-spinner"></span>' : ""}
+              <span class="fc27e-live-stage">${stageText}</span>
+              <span class="fc27e-live-status-text" title="${st.message}">${st.message}</span>
+            </div>
+            <span class="fc27e-live-status-time">${elapsedSec}s</span>
+          </div>
+          ${st.active ? `<div class="fc27e-bar-track" style="height:5px;"><div class="fc27e-bar-fill ${showIndeterminate ? "is-indeterminate" : ""}" style="${showIndeterminate ? "" : `width:${pct}%`}"></div></div>` : ""}
+        `;
+        }
+      }
+      if (this.fab) {
+        this.fab.classList.toggle("is-busy", st.active);
+        const labelEl = this.fab.querySelector(".fc27e-fab-label");
+        if (labelEl) {
+          labelEl.textContent = st.active ? `\u26A1 ${stageText}...` : "\u26A1 FC27";
+        }
+      }
+      document.querySelectorAll(".fc27e-inline-sbc-bar").forEach((bar) => {
+        const pill = bar.querySelector(".fc27e-inline-status");
+        if (pill) {
+          pill.classList.toggle("is-visible", st.active);
+          if (st.active) {
+            pill.innerHTML = `<span class="fc27e-spinner"></span><span>${st.message} (${elapsedSec}s)</span>`;
+          }
+        }
+        bar.querySelectorAll('button[data-act="solve"], button[data-act="dups"]').forEach((b) => {
+          b.disabled = this.busy;
+        });
+      });
+      this.drawer?.querySelectorAll(
+        '[data-el="btn-solve"], [data-el="btn-solve-dups"], [data-tpl-apply], [data-swap-slot], [data-swap-stream], [data-pick-slot], [data-pick-stream], [data-exclude-slot]'
+      ).forEach((b) => {
+        b.disabled = this.busy;
+      });
+      if (st.active && !this.isOpen) {
+        if (this.toastTimer) {
+          clearTimeout(this.toastTimer);
+          this.toastTimer = null;
+        }
+        let loadingToast = document.querySelector(".fc27e-toast.is-loading");
+        if (!loadingToast) {
+          document.querySelectorAll(".fc27e-toast").forEach((el) => el.remove());
+          loadingToast = document.createElement("div");
+          loadingToast.className = "fc27e-toast is-loading";
+          document.body.appendChild(loadingToast);
+        }
+        loadingToast.innerHTML = `<span class="fc27e-spinner"></span><span>[${stageText}] ${st.message} (${elapsedSec}s)</span>`;
+      } else if (!st.active) {
+        document.querySelectorAll(".fc27e-toast.is-loading").forEach((el) => el.remove());
+      }
+    }
+    cancelPendingAutoRefresh() {
+      if (this.autoRefreshTimer) {
+        clearTimeout(this.autoRefreshTimer);
+        this.autoRefreshTimer = null;
+      }
+    }
+    handlePoolMutated(event) {
+      if (event.removedIds && event.removedIds.length > 0) {
+        this.deps.bridge.removeItemsFromCache?.(event.removedIds);
+      }
+      this.deps.bridge.invalidateCache?.();
+      this.poolStale = true;
+      this.lastSolvePool = [];
+      this.slotSwapHistory.clear();
+      this.excludedSwapIds.clear();
+      this.openSwapPickerSlot = null;
+      if (event.reason === "sbc_submit") {
+        this.solvedChallengeId = null;
+        this.lastTradResult = null;
+        this.lastStreamResult = null;
+        this.tradPlans = [];
+        this.streamPlans = [];
+        if (this.isOpen && this.activeTab === "sbc") {
+          void this.renderDrawer();
+        }
+      }
+      if (!this.deps.settings.autoRefreshPool) {
+        const shortLabel = event.label.replace(/，正在自動刷新卡池\.\.\.$/, "");
+        if (!this.busy) {
+          this.setLiveStatus({
+            active: false,
+            stage: "done",
+            message: `${shortLabel}\uFF0C\u5DF2\u6E05\u9664\u820A\u5FEB\u53D6\uFF08\u4E0B\u6B21\u6C42\u89E3\u6642\u91CD\u65B0\u8B80\u53D6\uFF09`,
+            percent: 100,
+            resetTimer: true
+          });
+        }
+        return;
+      }
+      if (!this.busy) {
+        this.setLiveStatus({
+          active: true,
+          stage: "pool",
+          message: event.label,
+          percent: null,
+          resetTimer: true
+        });
+      }
+      this.scheduleAutoRefresh(event);
+    }
+    scheduleAutoRefresh(event) {
+      this.cancelPendingAutoRefresh();
+      if (!this.mounted) return;
+      const baseDelay = event.reason === "sbc_submit" ? this.autoRefreshTimings.sbcSubmitMs : event.reason === "pack_open" ? this.autoRefreshTimings.packOpenMs : this.autoRefreshTimings.itemMoveMs;
+      const elapsedSinceLast = this.lastPoolRefreshAt > 0 ? Date.now() - this.lastPoolRefreshAt : Infinity;
+      const gapWait = event.reason === "sbc_submit" || !Number.isFinite(elapsedSinceLast) ? 0 : Math.max(0, this.autoRefreshTimings.minGapMs - elapsedSinceLast);
+      const delay = Math.max(baseDelay, gapWait);
+      this.autoRefreshTimer = setTimeout(() => {
+        this.autoRefreshTimer = null;
+        if (!this.mounted) return;
+        if (this.busy) {
+          this.autoRefreshTimer = setTimeout(() => {
+            this.autoRefreshTimer = null;
+            if (this.mounted && !this.busy && this.poolStale) {
+              void this.runBackgroundPoolRefresh(event);
+            }
+          }, 800);
+          return;
+        }
+        void this.runBackgroundPoolRefresh(event);
+      }, delay);
+    }
+    async runBackgroundPoolRefresh(event) {
+      if (!this.mounted) return null;
+      this.autoRefreshInFlight = true;
+      try {
+        const inventory = await this.deps.bridge.getAllInventory((p) => {
+          if (!this.busy && this.mounted) {
+            this.handleInventoryProgress(p);
+          }
+        }, true);
+        this.lastPoolRefreshAt = Date.now();
+        this.lastPoolCount = inventory.length;
+        this.poolStale = false;
+        this.lastSolvePool = inventory.slice();
+        if (!this.mounted) return inventory;
+        if (!this.busy) {
+          const unassignedCount = inventory.filter((p) => p.isUnassigned).length;
+          let msg = `\u2705 \u5361\u6C60\u5DF2\u91CD\u65B0\u6574\u7406\uFF08\u5171 ${inventory.length} \u5F35\uFF09`;
+          if (event?.reason === "sbc_submit") {
+            msg = `\u2705 SBC \u63D0\u4EA4\u5F8C\u5361\u6C60\u5DF2\u81EA\u52D5\u66F4\u65B0\uFF08\u5171 ${inventory.length} \u5F35\uFF09`;
+          } else if (event?.reason === "pack_open") {
+            msg = unassignedCount > 0 ? `\u2705 \u958B\u5305\u5F8C\u5361\u6C60\u5DF2\u81EA\u52D5\u66F4\u65B0\uFF08\u5171 ${inventory.length} \u5F35\uFF0C\u672A\u5206\u914D ${unassignedCount} \u5F35\uFF09` : `\u2705 \u958B\u5305\u5F8C\u5361\u6C60\u5DF2\u81EA\u52D5\u66F4\u65B0\uFF08\u5171 ${inventory.length} \u5F35\uFF09`;
+          } else if (event?.reason === "item_move" || event?.reason === "item_discard") {
+            msg = `\u2705 \u5361\u6C60\u5DF2\u81EA\u52D5\u540C\u6B65\uFF08\u5171 ${inventory.length} \u5F35\uFF09`;
+          }
+          this.setLiveStatus({ active: false, stage: "done", message: msg, percent: 100 });
+          this.showToast(msg, "success");
+          this.deps.onStateChange?.();
+          if (this.isOpen && this.activeTab !== "templates") {
+            const activeEl = document.activeElement;
+            const editingInput = activeEl && (activeEl.tagName === "INPUT" || activeEl.tagName === "TEXTAREA");
+            if (!editingInput) {
+              await this.renderDrawer();
+            }
+          }
+        }
+        return inventory;
+      } catch (err) {
+        if (this.mounted && !this.busy) {
+          const msg = `\u81EA\u52D5\u5237\u65B0\u5361\u6C60\u5931\u6557\uFF1A${String(err)}`;
+          this.setLiveStatus({ active: false, stage: "warning", message: msg, percent: 100 });
+        }
+        return null;
+      } finally {
+        this.autoRefreshInFlight = false;
+      }
+    }
+    async handleManualRefreshPool() {
+      if (this.busy) {
+        this.showToast("\u6B63\u5728\u8B80\u53D6\u6216\u6C42\u89E3\u4E2D\uFF0C\u8ACB\u7A0D\u5019...", "info");
+        return;
+      }
+      this.cancelPendingAutoRefresh();
+      this.deps.bridge.invalidateCache?.();
+      this.poolStale = true;
+      this.setLiveStatus({
+        active: true,
+        stage: "pool",
+        message: "\u6B63\u5728\u91CD\u65B0\u8B80\u53D6\u7403\u6703\u3001SBC \u5009\u5EAB\u53CA\u672A\u5206\u914D\u5361\u6C60...",
+        percent: 5,
+        resetTimer: true
+      });
+      await this.runBackgroundPoolRefresh();
+    }
+    getPoolSyncState() {
+      return {
+        lastPoolCount: this.lastPoolCount,
+        lastPoolRefreshAt: this.lastPoolRefreshAt,
+        poolStale: this.poolStale,
+        autoRefreshInFlight: this.autoRefreshInFlight
+      };
+    }
+    decorateCard(rootEl, item) {
+      if (!rootEl) return;
+      this.decoratedCards.set(rootEl, item);
+      rootEl.dataset.fc27eCard = "1";
+      decorateCardElement(rootEl, item, {
+        priceService: this.deps.priceService,
+        lockManager: this.deps.lockManager,
+        preciousThreshold: this.deps.settings.protection.maxCardPrice,
+        showBadges: this.deps.settings.showCardBadges,
+        onLockToggle: (it, locked) => {
+          this.showToast(
+            locked ? `\u5DF2\u9396\u5B9A ${it.name} (${it.rating})` : `\u5DF2\u89E3\u9396 ${it.name}`,
+            locked ? "warning" : "info"
+          );
+          this.deps.onStateChange?.();
+        }
+      });
+    }
+    decorateSBCTile(rootEl, setSummary) {
+      if (!rootEl) return;
+      this.decoratedSbcTiles.set(rootEl, setSummary);
+      rootEl.dataset.fc27eSbcTile = "1";
+      rootEl.querySelectorAll(".fc27e-sbc-tile-badge").forEach((el) => el.remove());
+      if (!this.deps.settings.showCardBadges) {
+        return;
+      }
+      const assessment = evaluateSBCSetTileValue(setSummary);
+      rootEl.classList.add("fc27e-sbc-tile-host");
+      const badge = document.createElement("div");
+      badge.className = `fc27e-sbc-tile-badge is-${assessment.verdict}`;
+      badge.dataset.sbcVerdict = assessment.verdict;
+      badge.dataset.sbcScore = String(assessment.score);
+      const subText = assessment.requiresTotw ? "TOTW" : assessment.rewardMetaTier ? `Meta ${assessment.rewardMetaTier}` : assessment.estimatedMarketCost ? `~${formatCompactPrice(assessment.estimatedMarketCost)}` : "";
+      const labelSpan = document.createElement("span");
+      labelSpan.textContent = assessment.badgeText;
+      badge.appendChild(labelSpan);
+      if (subText) {
+        const subSpan = document.createElement("span");
+        subSpan.className = "fc27e-sbc-tile-sub";
+        subSpan.textContent = subText;
+        badge.appendChild(subSpan);
+      }
+      const tipLines = [
+        `${setSummary.name} \xB7 ${assessment.badgeText} (${assessment.score}/100)`,
+        `\u734E\u52F5\uFF1A${assessment.rewardSummary}${assessment.estimatedRewardValue ? ` (\u4FDD\u5B88\u4F30\u503C ~${formatCompactPrice(assessment.estimatedRewardValue)})` : ""}`
+      ];
+      if (assessment.estimatedMarketCost) {
+        tipLines.push(`\u9810\u4F30\u6210\u672C\uFF1A~${formatCompactPrice(assessment.estimatedMarketCost)}`);
+      }
+      if (assessment.flags.length > 0) {
+        tipLines.push(`\u6A19\u7C64\uFF1A${assessment.flags.join(" \xB7 ")}`);
+      }
+      if (assessment.reasons.length > 0) {
+        tipLines.push(assessment.reasons.join("\uFF1B"));
+      }
+      badge.title = tipLines.join("\n");
+      rootEl.appendChild(badge);
+    }
+    redecorateVisibleCards() {
+      if (typeof document === "undefined") return;
+      document.querySelectorAll('[data-fc27e-card="1"]').forEach((el) => {
+        const item = this.decoratedCards.get(el);
+        if (item) {
+          this.decorateCard(el, item);
+        }
+      });
+      document.querySelectorAll('[data-fc27e-sbc-tile="1"]').forEach((el) => {
+        const summary = this.decoratedSbcTiles.get(el);
+        if (summary) {
+          this.decorateSBCTile(el, summary);
+        }
+      });
+    }
+    injectInlineSBCBar(containerEl) {
+      if (!containerEl || containerEl.querySelector(".fc27e-inline-sbc-bar")) return;
+      const bar = document.createElement("div");
+      bar.className = "fc27e-inline-sbc-bar";
+      bar.innerHTML = `
+      <button type="button" class="fc27e-btn fc27e-btn-primary fc27e-btn-sm" data-act="solve">\u26A1 \u667A\u80FD\u4E00\u9375\u586B\u9663</button>
+      <button type="button" class="fc27e-btn fc27e-btn-sm" data-act="dups">\u{1F4A7} \u53EA\u4EA4\u91CD\u8907\u5361</button>
+      <button type="button" class="fc27e-btn fc27e-btn-sm" data-act="tpl">\u{1F4CB} \u5957\u7528\u6A21\u677F</button>
+      <button type="button" class="fc27e-btn fc27e-btn-sm" data-act="open">\u2699\uFE0F \u5DE5\u5177\u7BB1</button>
+      <span class="fc27e-inline-status"></span>
+    `;
+      bar.querySelector('[data-act="solve"]')?.addEventListener("click", () => {
+        void this.handleSolveCurrent("complete");
+      });
+      bar.querySelector('[data-act="dups"]')?.addEventListener("click", () => {
+        void this.handleSolveCurrent("duplicates_only");
+      });
+      bar.querySelector('[data-act="tpl"]')?.addEventListener("click", () => {
+        this.openDrawer("templates");
+      });
+      bar.querySelector('[data-act="open"]')?.addEventListener("click", () => {
+        this.openDrawer("sbc");
+      });
+      containerEl.prepend(bar);
+      this.syncLiveStatusDom();
+    }
+    persistSettings() {
+      safeLocalStorageSet(SETTINGS_LS_KEY, JSON.stringify(this.deps.settings));
+      this.deps.actionQueue.updateOptions({
+        minDelayMs: this.deps.settings.rateLimitMinDelayMs,
+        maxDelayMs: this.deps.settings.rateLimitMaxDelayMs,
+        maxPerMinute: this.deps.settings.rateLimitMaxPerMinute
+      });
+      this.deps.onStateChange?.();
+    }
+    attachDragAndClick(el) {
+      let dragging = false;
+      let moved = false;
+      let startX = 0;
+      let startY = 0;
+      let initRight = 16;
+      let initBottom = 18;
+      el.addEventListener("pointerdown", (e) => {
+        dragging = true;
+        moved = false;
+        startX = e.clientX;
+        startY = e.clientY;
+        initRight = parseFloat(el.style.right) || 16;
+        initBottom = parseFloat(el.style.bottom) || 18;
+        el.setPointerCapture?.(e.pointerId);
+      });
+      el.addEventListener("pointermove", (e) => {
+        if (!dragging) return;
+        const dx = e.clientX - startX;
+        const dy = e.clientY - startY;
+        if (Math.abs(dx) > 5 || Math.abs(dy) > 5) moved = true;
+        if (!moved) return;
+        const maxR = Math.max(12, window.innerWidth - 96);
+        const maxB = Math.max(12, window.innerHeight - 48);
+        el.style.right = `${Math.min(maxR, Math.max(8, initRight - dx))}px`;
+        el.style.bottom = `${Math.min(maxB, Math.max(8, initBottom - dy))}px`;
+      });
+      el.addEventListener("pointerup", () => {
+        if (!dragging) return;
+        dragging = false;
+        if (!moved) this.toggleDrawer();
+      });
+    }
+    async handleSolveCurrent(streamMode = "complete") {
+      if (this.busy) {
+        this.showToast("\u6B63\u5728\u8B80\u53D6\u6216\u6C42\u89E3\u4E2D\uFF0C\u8ACB\u7A0D\u5019...", "info");
+        return null;
+      }
+      const challenge = await this.deps.bridge.getCurrentChallenge();
+      if (!challenge) {
+        this.showToast("\u8ACB\u5148\u9032\u5165\u4EFB\u4F55 SBC \u6311\u6230\u9801\u9762", "warning");
+        return null;
+      }
+      const hadPendingRefresh = Boolean(this.autoRefreshTimer || this.autoRefreshInFlight);
+      const externalPitchCleared = challenge.kind === "traditional" && this.solvedChallengeId === challenge.id && Boolean(this.lastTradResult?.squad.some(Boolean)) && challenge.existingPlayers.every((p) => p === null);
+      const mustForceRefresh = this.poolStale || hadPendingRefresh || externalPitchCleared;
+      this.cancelPendingAutoRefresh();
+      this.busy = true;
+      this.setLiveStatus({
+        active: true,
+        stage: "pool",
+        message: mustForceRefresh ? "\u5075\u6E2C\u5230\u5361\u6C60\u8B8A\u52D5\uFF0C\u6B63\u5728\u5F37\u5236\u91CD\u65B0\u8B80\u53D6\u6700\u65B0\u7403\u6703\u8207\u5009\u5EAB..." : "\u6B63\u5728\u8B80\u53D6\u7403\u6703\u3001SBC \u5009\u5EAB\u53CA\u672A\u5206\u914D\u5361\u6C60...",
+        percent: 5,
+        resetTimer: true
+      });
+      try {
+        const activeIds = await this.deps.bridge.getActiveSquadPlayerIds();
+        const inventory = await this.deps.bridge.getAllInventory(
+          this.handleInventoryProgress,
+          mustForceRefresh
+        );
+        this.lastPoolCount = inventory.length;
+        this.lastPoolRefreshAt = Date.now();
+        this.poolStale = false;
+        this.solvedChallengeId = challenge.id;
+        this.lastSolvePool = inventory.slice();
+        this.lastSolveActiveIds = new Set(activeIds);
+        this.slotSwapHistory.clear();
+        this.excludedSwapIds.clear();
+        this.openSwapPickerSlot = null;
+        if (challenge.kind === "traditional") {
+          this.setLiveStatus({
+            active: true,
+            stage: "solve",
+            message: `\u5DF2\u53D6\u5F97 ${inventory.length} \u5F35\u5361\uFF0C\u958B\u59CB\u8A08\u7B97 6 \u500B SBC \u65B9\u6848...`,
+            percent: 10
+          });
+          const plans2 = await solveTraditionalSBCPlansAsync(
+            challenge,
+            inventory,
+            this.deps.lockManager,
+            this.deps.settings,
+            activeIds,
+            (sp) => {
+              this.setLiveStatus({
+                active: true,
+                stage: "solve",
+                message: sp.message,
+                percent: sp.percent
+              });
+            }
+          );
+          this.tradPlans = plans2;
+          this.streamPlans = [];
+          const preferred2 = plans2.find((p) => p.id === "balanced" && p.result.success) ?? plans2.find((p) => p.result.success) ?? plans2[0];
+          this.selectedPlanId = preferred2.id;
+          const res2 = preferred2.result;
+          this.lastTradResult = res2;
+          this.lastStreamResult = null;
+          this.setLiveStatus({
+            active: true,
+            stage: "save",
+            message: `\u6B63\u5728\u5C07\u300C${preferred2.badge} ${preferred2.name}\u300D\u5BEB\u5165 EA \u4F3A\u670D\u5668...`,
+            percent: 95
+          });
+          const saveRes = await this.deps.bridge.saveTraditionalSquad(challenge, res2.squad);
+          const validCount2 = plans2.filter((p) => p.result.success).length;
+          if (res2.success && saveRes.success) {
+            const msg = `\u2705 \u5DF2\u51FA ${validCount2}/${plans2.length} \u500B\u9054\u6A19\u65B9\u6848\uFF01\u5DF2\u5957\u7528\u300C${preferred2.name}\u300DOVR ${res2.evaluation.squadRating} / \u5316\u5B78 ${res2.evaluation.totalChem}`;
+            this.setLiveStatus({ active: false, stage: "done", message: msg, percent: 100 });
+            this.showToast(msg, "success");
+          } else {
+            const msg = res2.warnings[0] || saveRes.message || "\u672A\u80FD\u5B8C\u5168\u6EFF\u8DB3\u6240\u6709 SBC \u689D\u4EF6";
+            this.setLiveStatus({ active: false, stage: "warning", message: msg, percent: 100 });
+            this.showToast(msg, "warning");
+          }
+          this.deps.onStateChange?.();
+          if (this.isOpen) await this.renderDrawer();
+          return res2;
+        }
+        if (streamMode === "duplicates_only") {
+          this.setLiveStatus({
+            active: true,
+            stage: "solve",
+            message: `\u6B63\u5728\u7BE9\u9078\u91CD\u8907\u5361\uFF0F\u5009\u5EAB\u5361\uFF08\u5361\u6C60 ${inventory.length} \u5F35\uFF09...`,
+            percent: 60
+          });
+          await new Promise((r) => setTimeout(r, 0));
+          const res2 = solveStreamlinedSBC(
+            challenge,
+            inventory,
+            this.deps.lockManager,
+            this.deps.settings,
+            activeIds,
+            "duplicates_only"
+          );
+          this.streamPlans = [];
+          this.tradPlans = [];
+          this.lastStreamResult = res2;
+          this.lastTradResult = null;
+          const msg = res2.selectedItems.length > 0 ? `\u{1F4A7} \u91CD\u8907\u5361\u65B9\u6848\uFF1A\u9078\u4E2D ${res2.selectedItems.length} \u5F35 (+${res2.addedScore} \u5206)` : res2.warnings[0] || "\u6435\u5514\u5230\u53EF\u7528\u91CD\u8907\u5361";
+          this.setLiveStatus({
+            active: false,
+            stage: res2.selectedItems.length > 0 ? "done" : "warning",
+            message: msg,
+            percent: 100
+          });
+          this.showToast(msg, res2.selectedItems.length > 0 ? "info" : "warning");
+          this.deps.onStateChange?.();
+          if (this.isOpen) await this.renderDrawer();
+          return res2;
+        }
+        this.setLiveStatus({
+          active: true,
+          stage: "solve",
+          message: `\u5DF2\u53D6\u5F97 ${inventory.length} \u5F35\u5361\uFF0C\u8A08\u7B97 6 \u500B FC 27 Streamlined \u65B9\u6848...`,
+          percent: 15
+        });
+        const plans = await solveStreamlinedSBCPlansAsync(
+          challenge,
+          inventory,
+          this.deps.lockManager,
+          this.deps.settings,
+          activeIds,
+          (sp) => {
+            this.setLiveStatus({
+              active: true,
+              stage: "solve",
+              message: sp.message,
+              percent: sp.percent
+            });
+          }
+        );
+        this.streamPlans = plans;
+        this.tradPlans = [];
+        const preferred = plans.find((p) => p.id === "balanced" && p.result.success) ?? plans.find((p) => p.result.success) ?? plans.find((p) => p.result.selectedItems.length > 0) ?? plans[0];
+        this.selectedPlanId = preferred.id;
+        const res = preferred.result;
+        this.lastStreamResult = res;
+        this.lastTradResult = null;
+        const validCount = plans.filter((p) => p.result.success).length;
+        if (res.selectedItems.length > 0) {
+          const msg = res.success ? `\u2705 Streamlined \u5DF2\u51FA ${validCount}/${plans.length} \u500B\u9054\u6A19\u65B9\u6848\uFF01\u9810\u9078\u300C${preferred.name}\u300D(+${res.addedScore} \u5206)` : `\u{1F4A7} \u90E8\u5206\u9032\u5EA6\u300C${preferred.name}\u300D\uFF1A\u9078\u4E2D ${res.selectedItems.length} \u5F35 (+${res.addedScore} \u5206)`;
+          this.setLiveStatus({ active: false, stage: "done", message: msg, percent: 100 });
+          this.showToast(msg, res.success ? "success" : "info");
+        } else {
+          const msg = res.warnings[0] || "\u6435\u5514\u5230\u5408\u9069\u7403\u54E1";
+          this.setLiveStatus({ active: false, stage: "warning", message: msg, percent: 100 });
+          this.showToast(msg, "warning");
+        }
+        this.deps.onStateChange?.();
+        if (this.isOpen) await this.renderDrawer();
+        return res;
+      } catch (err) {
+        const msg = `\u6C42\u89E3\u767C\u751F\u932F\u8AA4\uFF1A${String(err)}`;
+        this.setLiveStatus({ active: false, stage: "error", message: msg, percent: 100 });
+        this.showToast(msg, "error");
+        return null;
+      } finally {
+        this.busy = false;
+        this.syncLiveStatusDom();
+      }
+    }
+    async handleSelectPlan(planId) {
+      if (this.busy) return;
+      const challenge = await this.deps.bridge.getCurrentChallenge();
+      if (!challenge) return;
+      if (this.solvedChallengeId && this.solvedChallengeId !== challenge.id) {
+        this.solvedChallengeId = null;
+        this.lastTradResult = null;
+        this.lastStreamResult = null;
+        this.tradPlans = [];
+        this.streamPlans = [];
+        await this.handleSolveCurrent("complete");
+        return;
+      }
+      if (challenge.kind === "traditional") {
+        const plan2 = this.tradPlans.find((p) => p.id === planId);
+        if (!plan2) return;
+        this.selectedPlanId = plan2.id;
+        this.lastTradResult = plan2.result;
+        this.lastStreamResult = null;
+        this.slotSwapHistory.clear();
+        this.excludedSwapIds.clear();
+        this.openSwapPickerSlot = null;
+        if (plan2.result.squad.filter(Boolean).length > 0) {
+          this.busy = true;
+          this.setLiveStatus({
+            active: true,
+            stage: "save",
+            message: `\u6B63\u5728\u5207\u63DB\u4E26\u5132\u5B58\u300C${plan2.badge} ${plan2.name}\u300D\u81F3 EA...`,
+            percent: 80,
+            resetTimer: true
+          });
+          try {
+            const saveRes = await this.deps.bridge.saveTraditionalSquad(challenge, plan2.result.squad);
+            const msg = saveRes.success ? `\u5DF2\u5207\u63DB\u81F3\u300C${plan2.badge} ${plan2.name}\u300DOVR ${plan2.result.evaluation.squadRating} / \u5316\u5B78 ${plan2.result.evaluation.totalChem}` : saveRes.message;
+            this.setLiveStatus({
+              active: false,
+              stage: saveRes.success ? "done" : "warning",
+              message: msg,
+              percent: 100
+            });
+            this.showToast(msg, saveRes.success ? "success" : "warning");
+          } finally {
+            this.busy = false;
+            this.syncLiveStatusDom();
+          }
+        }
+        this.deps.onStateChange?.();
+        if (this.isOpen) await this.renderDrawer();
+        return;
+      }
+      const plan = this.streamPlans.find((p) => p.id === planId);
+      if (!plan) return;
+      this.selectedPlanId = plan.id;
+      this.lastStreamResult = plan.result;
+      this.lastTradResult = null;
+      this.slotSwapHistory.clear();
+      this.excludedSwapIds.clear();
+      this.openSwapPickerSlot = null;
+      this.showToast(
+        `\u5DF2\u5207\u63DB\u81F3\u300C${plan.badge} ${plan.name}\u300D\uFF08${plan.result.selectedItems.length} \u5F35 \xB7 +${plan.result.addedScore} \u5206\uFF09`,
+        "info"
+      );
+      this.deps.onStateChange?.();
+      if (this.isOpen) await this.renderDrawer();
+    }
+    async handleSwapTraditionalSlot(slotIndex, specificPlayerId) {
+      if (this.busy) {
+        this.showToast("\u6B63\u5728\u8655\u7406\u4E2D\uFF0C\u8ACB\u7A0D\u5019...", "info");
+        return false;
+      }
+      const challenge = await this.deps.bridge.getCurrentChallenge();
+      if (!challenge || challenge.kind !== "traditional" || !this.lastTradResult) return false;
+      const oldPlayer = this.lastTradResult.squad[slotIndex];
+      if (!oldPlayer) return false;
+      if (this.lastSolvePool.length === 0) {
+        const [inv, activeIds] = await Promise.all([
+          this.deps.bridge.getAllInventory(this.handleInventoryProgress),
+          this.deps.bridge.getActiveSquadPlayerIds()
+        ]);
+        this.lastSolvePool = inv.slice();
+        this.lastSolveActiveIds = new Set(activeIds);
+      }
+      const history = this.slotSwapHistory.get(slotIndex) ?? /* @__PURE__ */ new Set();
+      const candidates = findTraditionalSlotReplacements(
+        challenge,
+        this.lastTradResult.squad,
+        slotIndex,
+        this.lastSolvePool,
+        this.deps.lockManager,
+        this.deps.settings,
+        this.lastSolveActiveIds,
+        {
+          planId: this.selectedPlanId,
+          excludedIds: specificPlayerId !== void 0 ? /* @__PURE__ */ new Set() : history,
+          limit: specificPlayerId !== void 0 ? 200 : 20
+        }
+      );
+      const chosen = specificPlayerId !== void 0 ? candidates.find((c) => c.player.id === specificPlayerId) : candidates[0];
+      if (!chosen) {
+        this.openSwapPickerSlot = slotIndex;
+        const activePlan = this.tradPlans.find((p) => p.id === this.selectedPlanId);
+        const planLabel = activePlan ? `\u300C${activePlan.name}\u300D` : "\u76EE\u524D\u65B9\u6848";
+        this.showToast(
+          `${planLabel} \u7121\u55AE\u63DB\u66FF\u4EE3\uFF08\u9700\u9023\u52D5\u8ABF\u6574\u8A55\u5206/\u5316\u5B78\uFF09\uFF0C\u5DF2\u5C55\u958B\u9078\u55AE\u53EF\u6309\u300C\u6392\u9664\u6B64\u5361\u91CD\u7B97\u300D`,
+          "warning"
+        );
+        if (this.isOpen) await this.renderDrawer();
+        return false;
+      }
+      if (specificPlayerId === void 0) {
+        history.add(oldPlayer.id);
+        if (history.has(chosen.player.id)) {
+          history.clear();
+          history.add(oldPlayer.id);
+        }
+        this.slotSwapHistory.set(slotIndex, history);
+      }
+      const newSquad = this.lastTradResult.squad.slice();
+      newSquad[slotIndex] = chosen.player;
+      const updatedResult = buildTraditionalResultFromSquad(
+        challenge,
+        newSquad,
+        this.deps.settings,
+        this.selectedPlanId,
+        this.lastTradResult.elapsedMs
+      );
+      this.lastTradResult = updatedResult;
+      const planEntry = this.tradPlans.find((p) => p.id === this.selectedPlanId);
+      if (planEntry) {
+        planEntry.result = updatedResult;
+        planEntry.totalStreamlinedScore = updatedResult.totalStreamlinedScore ?? 0;
+      }
+      this.openSwapPickerSlot = null;
+      this.busy = true;
+      this.setLiveStatus({
+        active: true,
+        stage: "save",
+        message: `\u6B63\u5728\u55AE\u9EDE\u63DB\u4EBA\uFF1A${oldPlayer.name} \u2192 ${chosen.player.name} (${chosen.player.rating})...`,
+        percent: 85,
+        resetTimer: true
+      });
+      try {
+        const saveRes = await this.deps.bridge.saveTraditionalSquad(challenge, newSquad);
+        const msg = saveRes.success ? `\u{1F504} \u5DF2\u63DB\u4EBA\uFF1A${oldPlayer.name} (${oldPlayer.rating}) \u2192 ${chosen.player.name} (${chosen.player.rating}) \xB7 OVR ${updatedResult.evaluation.squadRating}` : saveRes.message;
+        this.setLiveStatus({
+          active: false,
+          stage: saveRes.success ? "done" : "warning",
+          message: msg,
+          percent: 100
+        });
+        this.showToast(msg, saveRes.success ? "success" : "warning");
+        this.deps.onStateChange?.();
+        if (this.isOpen) await this.renderDrawer();
+        return saveRes.success;
+      } finally {
+        this.busy = false;
+        this.syncLiveStatusDom();
+      }
+    }
+    async handleExcludeAndResolveTraditional(slotIndex) {
+      if (this.busy) {
+        this.showToast("\u6B63\u5728\u8655\u7406\u4E2D\uFF0C\u8ACB\u7A0D\u5019...", "info");
+        return false;
+      }
+      const challenge = await this.deps.bridge.getCurrentChallenge();
+      if (!challenge || challenge.kind !== "traditional" || !this.lastTradResult) return false;
+      const oldPlayer = this.lastTradResult.squad[slotIndex];
+      if (!oldPlayer) return false;
+      if (this.lastSolvePool.length === 0) {
+        const [inv, activeIds] = await Promise.all([
+          this.deps.bridge.getAllInventory(this.handleInventoryProgress),
+          this.deps.bridge.getActiveSquadPlayerIds()
+        ]);
+        this.lastSolvePool = inv.slice();
+        this.lastSolveActiveIds = new Set(activeIds);
+      }
+      this.excludedSwapIds.add(oldPlayer.id);
+      const { filter, effectiveSettings, costStrategy } = getTraditionalPlanPolicy(
+        this.selectedPlanId,
+        this.deps.settings
+      );
+      const filteredPool = this.lastSolvePool.filter(
+        (p) => filter(p) && !this.excludedSwapIds.has(p.id)
+      );
+      this.busy = true;
+      this.setLiveStatus({
+        active: true,
+        stage: "solve",
+        message: `\u6B63\u5728\u6392\u9664 ${oldPlayer.name} (${oldPlayer.rating}) \u4E26\u5FAE\u8ABF\u91CD\u7B97\u9663\u5BB9...`,
+        percent: 55,
+        resetTimer: true
+      });
+      try {
+        const res = await solveTraditionalSBCAsync(
+          challenge,
+          filteredPool,
+          this.deps.lockManager,
+          effectiveSettings,
+          this.lastSolveActiveIds,
+          void 0,
+          costStrategy
+        );
+        if (!res.success) {
+          this.excludedSwapIds.delete(oldPlayer.id);
+          const msg2 = `\u6392\u9664 ${oldPlayer.name} \u5F8C\u76EE\u524D\u65B9\u6848\u5269\u9918\u5361\u6C60\u7121\u6CD5\u9054\u6A19\uFF08\u53EF\u5207\u63DB\u300C\u7D9C\u5408\u6700\u512A\u300D\u518D\u8A66\uFF09`;
+          this.setLiveStatus({ active: false, stage: "warning", message: msg2, percent: 100 });
+          this.showToast(msg2, "warning");
+          return false;
+        }
+        this.lastTradResult = res;
+        const planEntry = this.tradPlans.find((p) => p.id === this.selectedPlanId);
+        if (planEntry) {
+          planEntry.result = res;
+          planEntry.totalStreamlinedScore = res.totalStreamlinedScore ?? 0;
+        }
+        this.slotSwapHistory.clear();
+        this.openSwapPickerSlot = null;
+        const saveRes = await this.deps.bridge.saveTraditionalSquad(challenge, res.squad);
+        const msg = saveRes.success ? `\u{1F6AB} \u5DF2\u6392\u9664 ${oldPlayer.name} \u4E26\u91CD\u7B97\u9054\u6A19\uFF08OVR ${res.evaluation.squadRating} / \u5316\u5B78 ${res.evaluation.totalChem}\uFF09` : saveRes.message;
+        this.setLiveStatus({
+          active: false,
+          stage: saveRes.success ? "done" : "warning",
+          message: msg,
+          percent: 100
+        });
+        this.showToast(msg, saveRes.success ? "success" : "warning");
+        this.deps.onStateChange?.();
+        if (this.isOpen) await this.renderDrawer();
+        return saveRes.success;
+      } finally {
+        this.busy = false;
+        this.syncLiveStatusDom();
+      }
+    }
+    async handleSwapStreamlinedItem(itemIndex, specificPlayerId) {
+      if (this.busy) {
+        this.showToast("\u6B63\u5728\u8655\u7406\u4E2D\uFF0C\u8ACB\u7A0D\u5019...", "info");
+        return false;
+      }
+      const challenge = await this.deps.bridge.getCurrentChallenge();
+      if (!challenge || challenge.kind !== "streamlined" || !this.lastStreamResult) return false;
+      const oldItem = this.lastStreamResult.selectedItems[itemIndex];
+      if (!oldItem) return false;
+      if (this.lastSolvePool.length === 0) {
+        const [inv, activeIds] = await Promise.all([
+          this.deps.bridge.getAllInventory(this.handleInventoryProgress),
+          this.deps.bridge.getActiveSquadPlayerIds()
+        ]);
+        this.lastSolvePool = inv.slice();
+        this.lastSolveActiveIds = new Set(activeIds);
+      }
+      const history = this.slotSwapHistory.get(itemIndex) ?? /* @__PURE__ */ new Set();
+      const candidates = findStreamlinedItemReplacements(
+        challenge,
+        this.lastStreamResult.selectedItems,
+        itemIndex,
+        this.lastSolvePool,
+        this.deps.lockManager,
+        this.deps.settings,
+        this.lastSolveActiveIds,
+        {
+          planId: this.selectedPlanId,
+          excludedIds: specificPlayerId !== void 0 ? /* @__PURE__ */ new Set() : history,
+          limit: specificPlayerId !== void 0 ? 200 : 20
+        }
+      );
+      const chosen = specificPlayerId !== void 0 ? candidates.find((c) => c.player.id === specificPlayerId) : candidates[0];
+      if (!chosen) {
+        this.showToast("\u76EE\u524D\u65B9\u6848\u6C60\u5167\u6435\u5514\u5230\u5176\u4ED6\u9054\u6A19\u66FF\u4EE3\u7403\u54E1", "warning");
+        return false;
+      }
+      if (specificPlayerId === void 0) {
+        history.add(oldItem.id);
+        if (history.has(chosen.player.id)) {
+          history.clear();
+          history.add(oldItem.id);
+        }
+        this.slotSwapHistory.set(itemIndex, history);
+      }
+      const newItems = this.lastStreamResult.selectedItems.slice();
+      newItems[itemIndex] = chosen.player;
+      const updatedResult = buildStreamlinedResultFromItems(
+        challenge,
+        newItems,
+        this.deps.settings,
+        this.selectedPlanId,
+        this.lastStreamResult.elapsedMs
+      );
+      this.lastStreamResult = updatedResult;
+      const planEntry = this.streamPlans.find((p) => p.id === this.selectedPlanId);
+      if (planEntry) {
+        planEntry.result = updatedResult;
+      }
+      this.openSwapPickerSlot = null;
+      this.showToast(
+        `\u{1F504} \u5DF2\u63DB\u4EBA\uFF1A${oldItem.name} (${oldItem.rating}) \u2192 ${chosen.player.name} (${chosen.player.rating}) \xB7 +${updatedResult.addedScore} \u5206`,
+        "success"
+      );
+      this.deps.onStateChange?.();
+      if (this.isOpen) await this.renderDrawer();
+      return true;
+    }
+    async handleClearCurrent() {
+      const challenge = await this.deps.bridge.getCurrentChallenge();
+      if (!challenge) return;
+      if (challenge.kind === "traditional") {
+        const empty = new Array(11).fill(null);
+        await this.deps.bridge.saveTraditionalSquad(challenge, empty);
+        this.lastTradResult = null;
+        this.tradPlans = [];
+      } else {
+        this.lastStreamResult = null;
+        this.streamPlans = [];
+      }
+      this.slotSwapHistory.clear();
+      this.excludedSwapIds.clear();
+      this.openSwapPickerSlot = null;
+      this.showToast("\u5DF2\u6E05\u7A7A\u76EE\u524D SBC \u9810\u9078\u9663\u5BB9", "info");
+      this.deps.onStateChange?.();
+      if (this.isOpen) await this.renderDrawer();
+    }
+    async handleSubmitStreamlined() {
+      const challenge = await this.deps.bridge.getCurrentChallenge();
+      if (!challenge || challenge.kind !== "streamlined" || !this.lastStreamResult) return;
+      if (this.lastStreamResult.selectedItems.length === 0) return;
+      const selectedItems = this.lastStreamResult.selectedItems.slice();
+      const prevScore = challenge.currentScore;
+      this.setLiveStatus({
+        active: true,
+        stage: "save",
+        message: `\u6B63\u5728\u5957\u7528 ${selectedItems.length} \u4F4D\u7403\u54E1\u5230 Streamlined SBC...`,
+        percent: 85,
+        resetTimer: true
+      });
+      const submitRes = await this.deps.bridge.submitStreamlinedItems(
+        challenge,
+        selectedItems
+      );
+      this.setLiveStatus({
+        active: false,
+        stage: submitRes.success ? "done" : "warning",
+        message: submitRes.message,
+        percent: 100
+      });
+      this.showToast(submitRes.message, submitRes.success ? "success" : "warning");
+      if (submitRes.success) {
+        this.lastStreamResult = null;
+        this.streamPlans = [];
+        if (this.deps.bridge.isMock || submitRes.newScore > prevScore) {
+          this.handlePoolMutated({
+            reason: "sbc_submit",
+            removedIds: selectedItems.map((p) => p.id),
+            label: `Streamlined SBC \u5DF2\u63D0\u4EA4\uFF08\u6D88\u8017 ${selectedItems.length} \u5F35\u5361\uFF09\uFF0C\u6B63\u5728\u81EA\u52D5\u5237\u65B0\u5361\u6C60...`
+          });
+        }
+      }
+      this.deps.onStateChange?.();
+      if (this.isOpen) await this.renderDrawer();
+    }
+    async handleApplyTemplate(template) {
+      if (this.busy) {
+        this.showToast("\u6B63\u5728\u8B80\u53D6\u6216\u6C42\u89E3\u4E2D\uFF0C\u8ACB\u7A0D\u5019...", "info");
+        return;
+      }
+      const challenge = await this.deps.bridge.getCurrentChallenge();
+      if (!challenge) {
+        this.showToast("\u8ACB\u5148\u9032\u5165\u4EFB\u4F55 SBC \u6311\u6230\u9801\u9762", "warning");
+        return;
+      }
+      this.cancelPendingAutoRefresh();
+      this.busy = true;
+      this.setLiveStatus({
+        active: true,
+        stage: "pool",
+        message: `\u6B63\u5728\u8B80\u53D6\u5361\u6C60\u4EE5\u5957\u7528\u6A21\u677F\u300C${template.name}\u300D...`,
+        percent: 10,
+        resetTimer: true
+      });
+      try {
+        const activeIds = await this.deps.bridge.getActiveSquadPlayerIds();
+        const inventory = await this.deps.bridge.getAllInventory(this.handleInventoryProgress);
+        this.lastPoolCount = inventory.length;
+        this.lastPoolRefreshAt = Date.now();
+        this.poolStale = false;
+        this.lastSolvePool = inventory.slice();
+        this.lastSolveActiveIds = new Set(activeIds);
+        this.selectedPlanId = "balanced";
+        this.slotSwapHistory.clear();
+        this.excludedSwapIds.clear();
+        this.openSwapPickerSlot = null;
+        this.setLiveStatus({
+          active: true,
+          stage: "solve",
+          message: `\u6B63\u5728\u5957\u7528\u6A21\u677F\u300C${template.name}\u300D\u7BE9\u9078 ${inventory.length} \u5F35\u5361...`,
+          percent: 65
+        });
+        await new Promise((r) => setTimeout(r, 0));
+        const res = applyTemplate(
+          template,
+          challenge,
+          inventory,
+          this.deps.lockManager,
+          this.deps.settings,
+          activeIds
+        );
+        if (challenge.kind === "traditional") {
+          this.lastTradResult = res;
+          this.lastStreamResult = null;
+          this.setLiveStatus({
+            active: true,
+            stage: "save",
+            message: "\u6B63\u5728\u5132\u5B58\u6A21\u677F\u9663\u5BB9\u5230 EA...",
+            percent: 90
+          });
+          await this.deps.bridge.saveTraditionalSquad(challenge, this.lastTradResult.squad);
+          const msg = `\u{1F4CB} \u5DF2\u5957\u7528\u6A21\u677F\u300C${template.name}\u300D`;
+          this.setLiveStatus({ active: false, stage: "done", message: msg, percent: 100 });
+          this.showToast(msg, "success");
+        } else {
+          this.lastStreamResult = res;
+          this.lastTradResult = null;
+          const msg = `\u{1F4CB} \u5DF2\u5957\u7528\u6A21\u677F\u300C${template.name}\u300D\uFF1A+${this.lastStreamResult.addedScore} \u5206`;
+          this.setLiveStatus({ active: false, stage: "done", message: msg, percent: 100 });
+          this.showToast(msg, "success");
+        }
+        this.activeTab = "sbc";
+        this.deps.onStateChange?.();
+        if (this.isOpen) await this.renderDrawer();
+      } catch (err) {
+        const msg = `\u5957\u7528\u6A21\u677F\u932F\u8AA4\uFF1A${String(err)}`;
+        this.setLiveStatus({ active: false, stage: "error", message: msg, percent: 100 });
+        this.showToast(msg, "error");
+      } finally {
+        this.busy = false;
+        this.syncLiveStatusDom();
+      }
+    }
+    async handleOrganizeUnassigned(mode) {
+      if (this.busy) {
+        this.showToast("\u6B63\u5728\u8655\u7406\u4E2D\uFF0C\u8ACB\u7A0D\u5019...", "info");
+        return;
+      }
+      this.cancelPendingAutoRefresh();
+      this.busy = true;
+      this.setLiveStatus({
+        active: true,
+        stage: "pool",
+        message: "\u6B63\u5728\u8B80\u53D6\u672A\u5206\u914D\u5340\u8207 SBC \u5009\u5EAB\u5BB9\u91CF...",
+        percent: 15,
+        resetTimer: true
+      });
+      try {
+        const [unassigned, cap] = await Promise.all([
+          this.deps.bridge.getUnassignedPlayers(this.handleInventoryProgress),
+          this.deps.bridge.getStorageCapacity()
+        ]);
+        if (unassigned.length === 0) {
+          const msg = "\u76EE\u524D\u672A\u5206\u914D\u5340\u5187\u7403\u54E1\u5361";
+          this.setLiveStatus({ active: false, stage: "done", message: msg, percent: 100 });
+          this.showToast(msg, "info");
+          return;
+        }
+        const plan = planUnassignedActions(
+          unassigned,
+          cap.used,
+          cap.max,
+          this.deps.lockManager,
+          mode
+        );
+        const totalMoves = plan.toStorageCount + plan.toClubCount + plan.toTransferCount;
+        if (totalMoves === 0) {
+          const msg = "\u5187\u9700\u8981\u79FB\u52D5\u5605\u5361\u724C\uFF08\u53EF\u80FD\u5168\u90E8\u5DF2\u9396\u5B9A\u6216\u5009\u5EAB\u5DF2\u6EFF\uFF09";
+          this.setLiveStatus({ active: false, stage: "warning", message: msg, percent: 100 });
+          this.showToast(msg, "warning");
+          return;
+        }
+        this.statusText = `\u6B63\u5728\u6574\u7406 ${totalMoves} \u5F35\u672A\u5206\u914D\u5361...`;
+        this.setLiveStatus({
+          active: true,
+          stage: "pack",
+          message: this.statusText,
+          percent: 0
+        });
+        if (this.isOpen) await this.renderDrawer();
+        let liveSyncedBatches = 0;
+        const summary = await executeUnassignedPlan(
+          plan,
+          this.deps.bridge,
+          this.deps.actionQueue,
+          (p) => {
+            this.statusText = `\u8655\u7406\u4E2D ${p.done}/${p.total}\uFF1A${p.currentLabel}`;
+            const pct = p.total > 0 ? Math.round(p.done / p.total * 100) : 100;
+            this.setLiveStatus({
+              active: true,
+              stage: "pack",
+              message: this.statusText,
+              percent: pct
+            });
+            const statusEl = this.drawer?.querySelector(".fc27e-queue-status");
+            if (statusEl) statusEl.textContent = this.statusText;
+          },
+          async (batch) => {
+            this.deps.bridge.invalidateCache?.();
+            this.poolStale = true;
+            liveSyncedBatches += 1;
+            await this.deps.bridge.syncMainView?.({
+              movedDestinations: [batch.destination],
+              movedIds: batch.movedIds
+            });
+          }
+        );
+        const movedTotal = summary.movedToStorage + summary.movedToClub + summary.movedToTransfer;
+        if (movedTotal > 0) {
+          this.deps.bridge.invalidateCache?.();
+          this.poolStale = true;
+          if (liveSyncedBatches === 0) {
+            const movedDestinations = [];
+            if (summary.movedToStorage > 0) movedDestinations.push("storage");
+            if (summary.movedToClub > 0) movedDestinations.push("club");
+            if (summary.movedToTransfer > 0) movedDestinations.push("transfer");
+            this.setLiveStatus({
+              active: true,
+              stage: "pack",
+              message: "\u79FB\u52D5\u5B8C\u6210\uFF0C\u6B63\u5728\u540C\u6B65\u66F4\u65B0 EA \u4E3B\u4ECB\u9762...",
+              percent: 95
+            });
+            await this.deps.bridge.syncMainView?.({
+              movedDestinations,
+              movedIds: summary.movedIds
+            });
+          }
+          if (this.deps.settings.autoRefreshPool) {
+            this.setLiveStatus({
+              active: true,
+              stage: "pool",
+              message: "\u6574\u7406\u5B8C\u6210\uFF0C\u6B63\u5728\u81EA\u52D5\u5237\u65B0\u7403\u6703\u8207\u5009\u5EAB\u5361\u6C60...",
+              percent: null
+            });
+            const refreshed = await this.deps.bridge.getAllInventory(
+              this.handleInventoryProgress,
+              true
+            );
+            this.lastPoolCount = refreshed.length;
+            this.lastPoolRefreshAt = Date.now();
+            this.poolStale = false;
+          }
+        }
+        this.statusText = summary.aborted ? "\u5DF2\u53D6\u6D88\u57F7\u884C" : `\u5B8C\u6210\uFF1A\u5009\u5EAB ${summary.movedToStorage}\u3001\u7403\u6703 ${summary.movedToClub}\u3001\u8F49\u6703 ${summary.movedToTransfer}${movedTotal > 0 && this.deps.settings.autoRefreshPool ? "\uFF08\u5361\u6C60\u5DF2\u540C\u6B65\uFF09" : ""}`;
+        this.setLiveStatus({
+          active: false,
+          stage: summary.aborted ? "warning" : "done",
+          message: this.statusText,
+          percent: 100
+        });
+        this.showToast(this.statusText, summary.aborted ? "warning" : "success");
+        this.deps.onStateChange?.();
+        if (this.isOpen) await this.renderDrawer();
+      } finally {
+        this.busy = false;
+        this.syncLiveStatusDom();
+      }
+    }
+    async renderDrawer() {
+      if (!this.drawer) return;
+      const isMock = this.deps.bridge.isMock;
+      const tabs = [
+        { id: "sbc", label: "\u4E00\u9375 SBC" },
+        { id: "templates", label: "\u689D\u4EF6\u6A21\u677F" },
+        { id: "locks", label: "\u9396\u5B9A\u9632\u5446" },
+        { id: "fodder", label: "Fodder \u5206\u6790" },
+        { id: "pack", label: "\u958B\u5305 & \u8A2D\u5B9A" }
+      ];
+      this.drawer.innerHTML = `
+      <div class="fc27e-drawer-header">
+        <div class="fc27e-brand">
+          <span>\u26A1 FC27 Enhancer</span>
+          <span class="fc27e-version-tag" data-el="plugin-version">v${PLUGIN_VERSION}</span>
+          <span class="fc27e-mode-badge ${isMock ? "is-mock" : ""}">${isMock ? "SANDBOX" : "LIVE EA"}</span>
+        </div>
+        <div class="fc27e-row">
+          <button type="button" class="fc27e-btn fc27e-btn-sm" data-action="reload" title="\u71B1\u91CD\u8F09\u63D2\u4EF6">\u21BB \u91CD\u8F09</button>
+          <button type="button" class="fc27e-btn fc27e-btn-sm" data-action="close" aria-label="\u95DC\u9589">\u2715</button>
+        </div>
+      </div>
+      <div class="fc27e-tabs">
+        ${tabs.map(
+        (t) => `<button type="button" class="fc27e-tab-btn ${this.activeTab === t.id ? "is-active" : ""}" data-tab="${t.id}">${t.label}</button>`
+      ).join("")}
+      </div>
+      <div id="fc27e-live-status" aria-live="polite"></div>
+      <div class="fc27e-drawer-body"></div>
+    `;
+      this.syncLiveStatusDom();
+      this.drawer.querySelector('[data-action="close"]')?.addEventListener("click", () => {
+        this.closeDrawer();
+      });
+      this.drawer.querySelector('[data-action="reload"]')?.addEventListener("click", () => {
+        this.deps.onHotReload?.();
+      });
+      this.drawer.querySelectorAll("[data-tab]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          this.activeTab = btn.dataset.tab;
+          void this.renderDrawer();
+        });
+      });
+      const body = this.drawer.querySelector(".fc27e-drawer-body");
+      switch (this.activeTab) {
+        case "sbc":
+          await this.renderSbcTab(body);
+          break;
+        case "templates":
+          this.renderTemplatesTab(body);
+          break;
+        case "locks":
+          await this.renderLocksTab(body);
+          break;
+        case "fodder":
+          await this.renderFodderTab(body);
+          break;
+        case "pack":
+          await this.renderPackAndSettingsTab(body);
+          break;
+      }
+    }
+    async renderSbcTab(body) {
+      const challenges = await this.deps.bridge.listChallenges?.() ?? [];
+      const current = await this.deps.bridge.getCurrentChallenge();
+      const selectorHtml = challenges.length > 0 ? `
+      <div class="fc27e-card">
+        <div class="fc27e-card-title"><span>\u5207\u63DB SBC \u6311\u6230\uFF08\u6A21\u64EC/\u5FEB\u6377\uFF09</span></div>
+        <select class="fc27e-select" data-el="challenge-select">
+          ${challenges.map(
+        (c) => `<option value="${c.id}" ${current?.id === c.id ? "selected" : ""}>[${c.kind === "streamlined" ? "\u5206\u6578\u5236" : "\u50B3\u7D71 11 \u4EBA"}] ${c.name}</option>`
+      ).join("")}
+        </select>
+      </div>` : "";
+      if (!current) {
+        body.innerHTML = `${selectorHtml}
+        <div class="fc27e-card">
+          <div class="fc27e-card-title">\u5C1A\u672A\u5075\u6E2C\u5230 SBC \u6311\u6230</div>
+          <p style="margin:0;color:#94a3b8;">\u8ACB\u5148\u55BA FC 27 Web App \u6253\u958B\u4EFB\u4F55\u50B3\u7D71\u6216 Streamlined SBC \u756B\u9762\uFF0C\u518D\u6309\u300C\u667A\u80FD\u4E00\u9375\u586B\u9663\u300D\u3002</p>
+        </div>`;
+        return;
+      }
+      if (this.solvedChallengeId && current.id !== this.solvedChallengeId) {
+        this.solvedChallengeId = null;
+        this.lastTradResult = null;
+        this.lastStreamResult = null;
+        this.tradPlans = [];
+        this.streamPlans = [];
+        this.slotSwapHistory.clear();
+        this.excludedSwapIds.clear();
+        this.openSwapPickerSlot = null;
+      }
+      const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+      const renderBadges = (p) => {
+        const rb = getNonCommonRarityBadge(p);
+        const rarityHtml = rb ? `<span class="fc27e-rarity-badge is-inline is-${rb.variant}" title="${esc(rb.title)}">${esc(rb.label)}</span>` : "";
+        const utBadge = p.isTradeable ? '<span class="fc27e-ut-badge is-trd" title="\u53EF\u4EA4\u6613">TRD</span>' : '<span class="fc27e-ut-badge is-ut" title="\u4E0D\u53EF\u4EA4\u6613">\u2298UT</span>';
+        const origin = p.sourceTag !== "UT" && p.sourceTag !== "TRD" ? `<span class="fc27e-source-tag fc27e-tag-${p.sourceTag.toLowerCase()}">${p.sourceTag}</span>` : "";
+        return `<span class="fc27e-row" style="gap:3px;">${rarityHtml}${utBadge}${origin}</span>`;
+      };
+      const renderVerdictCardHtml = (assessment) => {
+        const marketStr = assessment.estimatedMarketCost !== null ? formatCompactPrice(assessment.estimatedMarketCost) : "\u2014";
+        let cashValHtml;
+        let cashLblHtml;
+        if (assessment.personalCashCost === 0) {
+          cashValHtml = `<div class="fc27e-stat-val is-free" data-el="verdict-cash">0 \u91D1\u5E63</div>`;
+          cashLblHtml = `<div class="fc27e-stat-lbl">\u4F60\u5BE6\u4ED8 (${assessment.untradeableCoveragePct ?? 100}% UT)</div>`;
+        } else if (assessment.personalCashCost !== null && assessment.personalCashCost > 0) {
+          cashValHtml = `<div class="fc27e-stat-val" data-el="verdict-cash">${formatCompactPrice(
+            assessment.personalCashCost
+          )}</div>`;
+          cashLblHtml = `<div class="fc27e-stat-lbl">\u4F60\u5BE6\u4ED8 (${assessment.untradeableCoveragePct ?? 0}% UT)</div>`;
+        } else {
+          cashValHtml = `<div class="fc27e-stat-val" data-el="verdict-cash" style="font-size:12px;color:#94a3b8;">\u5F85\u6C42\u89E3</div>`;
+          cashLblHtml = `<div class="fc27e-stat-lbl">\u6309\u6C42\u89E3\u8A08\u5BE6\u4ED8</div>`;
+        }
+        const rewardValText = assessment.estimatedRewardValue !== null ? formatCompactPrice(assessment.estimatedRewardValue) : assessment.rewardMetaTier ? `Meta ${assessment.rewardMetaTier}` : "\u67E5\u793E\u7FA4";
+        const rewardLblText = assessment.estimatedRewardValue !== null && assessment.roiRatio !== null ? `\u734E\u52F5\u4F30\u503C (${assessment.roiRatio.toFixed(2)}\xD7)` : assessment.rewardMetaTier ? "\u7403\u54E1\u5F37\u5EA6" : "\u734E\u52F5\u4F30\u503C";
+        const flagsHtml = assessment.flags.length > 0 ? `<div class="fc27e-verdict-flags">${assessment.flags.map((f) => `<span class="fc27e-chip">${esc(f)}</span>`).join("")}</div>` : "";
+        const reasonsHtml = assessment.reasons.length > 0 ? `<ul class="fc27e-verdict-reasons">${assessment.reasons.map((r) => `<li>${esc(r)}</li>`).join("")}</ul>` : "";
+        return `
+        <div class="fc27e-card fc27e-verdict-card is-${assessment.verdict}" data-el="sbc-verdict-card" data-verdict="${assessment.verdict}">
+          <div class="fc27e-verdict-head">
+            <div class="fc27e-verdict-head-main">
+              <span class="fc27e-verdict-pill is-${assessment.verdict}" data-el="verdict-pill">${esc(assessment.badgeText)}</span>
+              <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(assessment.verdictLabel)}">${esc(assessment.verdictLabel)}</span>
+            </div>
+            <span class="fc27e-verdict-score" data-el="verdict-score">${assessment.score}/100</span>
+          </div>
+          <div class="fc27e-verdict-metrics">
+            <div class="fc27e-stat"><div class="fc27e-stat-val">${marketStr}</div><div class="fc27e-stat-lbl">\u9810\u4F30\u5E02\u50F9</div></div>
+            <div class="fc27e-stat">${cashValHtml}${cashLblHtml}</div>
+            <div class="fc27e-stat"><div class="fc27e-stat-val">${esc(rewardValText)}</div><div class="fc27e-stat-lbl">${esc(rewardLblText)}</div></div>
+          </div>
+          <div class="fc27e-verdict-reward">\u{1F381} <strong>\u734E\u52F5\uFF1A</strong>${esc(assessment.rewardSummary)}</div>
+          ${flagsHtml}
+          ${reasonsHtml}
+          <div class="fc27e-ext-links">
+            <a class="fc27e-ext-link" href="${esc(assessment.futGgUrl)}" target="_blank" rel="noopener noreferrer" data-ext-link="futgg">\u{1F310} FUT.GG \u67E5\u8A55\u50F9</a>
+            <a class="fc27e-ext-link" href="${esc(assessment.futbinUrl)}" target="_blank" rel="noopener noreferrer" data-ext-link="futbin">\u{1F4CA} FUTBIN \u67E5\u8B9A\u597D\u7387</a>
+          </div>
+        </div>`;
+      };
+      if (current.kind === "traditional") {
+        const trad = current;
+        const ev = this.lastTradResult?.evaluation;
+        const activePlan = this.tradPlans.find((p) => p.id === this.selectedPlanId);
+        const tradVerdictHtml = renderVerdictCardHtml(
+          evaluateSBCChallengeValue(trad, { traditional: this.lastTradResult })
+        );
+        const sbsCost = this.lastTradResult?.totalStreamlinedScore ?? activePlan?.totalStreamlinedScore ?? this.lastTradResult?.squad.reduce((s, p) => s + (p ? calcStreamlinedItemScore(p) : 0), 0) ?? 0;
+        const plansHtml = this.tradPlans.length > 0 ? `
+        <div class="fc27e-card">
+          <div class="fc27e-card-title">
+            <span>\u591A\u65B9\u6848\u5C0D\u6BD4\uFF08\u9EDE\u64CA\u5373\u6642\u5207\u63DB\u586B\u5165\uFF09</span>
+            <span class="fc27e-chip is-pass">${this.tradPlans.filter((p) => p.result.success).length}/${this.tradPlans.length} \u9054\u6A19</span>
+          </div>
+          <div class="fc27e-plan-grid">
+            ${this.tradPlans.map((plan) => {
+          const ok = plan.result.success;
+          const sel = plan.id === this.selectedPlanId;
+          return `<button type="button" class="fc27e-plan-card ${sel ? "is-selected" : ""} ${ok ? "" : "is-failed"}" data-plan-id="${plan.id}" title="${esc(plan.description)}">
+                  <div class="fc27e-plan-head">
+                    <span>${plan.badge} ${plan.name}</span>
+                    <span class="fc27e-chip ${ok ? "is-pass" : "is-fail"}">${ok ? "\u9054\u6A19" : "\u4E0D\u8DB3"}</span>
+                  </div>
+                  <div class="fc27e-plan-metrics">
+                    <span>OVR <strong>${plan.result.evaluation.squadRating}</strong></span>
+                    <span>\u{1F4B0} <strong>${formatCompactPrice(plan.result.totalCoinValue)}</strong></span>
+                    <span>\u{1F48E} <strong>${plan.totalStreamlinedScore}</strong>\u5206</span>
+                  </div>
+                </button>`;
+        }).join("")}
+          </div>
+        </div>` : "";
+        const poolBadgeHtml = this.lastPoolCount !== null ? `<span class="fc27e-chip ${this.poolStale ? "is-fail" : "is-pass"}">${this.poolStale ? "\u5361\u6C60\u5F85\u66F4\u65B0" : `\u5361\u6C60 ${this.lastPoolCount} \u5F35 \xB7 \u5DF2\u540C\u6B65`}</span>` : "";
+        const tradRowsHtml = this.lastTradResult ? this.lastTradResult.squad.map((p, i) => {
+          if (!p) return "";
+          const pickerOpen = this.openSwapPickerSlot === i;
+          let pickerHtml = "";
+          if (pickerOpen) {
+            const cands = findTraditionalSlotReplacements(
+              trad,
+              this.lastTradResult.squad,
+              i,
+              this.lastSolvePool,
+              this.deps.lockManager,
+              this.deps.settings,
+              this.lastSolveActiveIds,
+              { planId: this.selectedPlanId, limit: 8 }
+            );
+            pickerHtml = `
+                  <div class="fc27e-swap-picker" data-picker-slot="${i}">
+                    <div class="fc27e-swap-picker-head">
+                      <span>\u66FF\u63DB <strong>${trad.formation[i]} ${esc(p.name)}</strong>\uFF08\u5408\u898F\u5019\u9078 ${cands.length} \u4F4D\uFF09</span>
+                      <button type="button" class="fc27e-swap-btn" data-close-picker="1">\u2715</button>
+                    </div>
+                    ${cands.length === 0 ? '<div style="font-size:11px;color:#f59e0b;padding:4px 2px;">\u6B64\u4F4D\u5C6C\u8A55\u5206\uFF0F\u5316\u5B78\u95DC\u9375\u4F4D\uFF0C\u7121\u6CD5\u55AE\u63DB\u800C\u4E0D\u5F71\u97FF\u5176\u4ED6\u4F4D\u7F6E\uFF1B\u53EF\u6309\u4E0B\u65B9\u6392\u9664\u6B64\u5361\u4E26\u5FAE\u8ABF\u91CD\u7B97\uFF1A</div>' : cands.map(
+              (c) => `
+                          <button type="button" class="fc27e-swap-option" data-pick-trad-slot="${i}" data-pick-trad-id="${c.player.id}">
+                            <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+                              <strong>${c.player.rating}</strong> ${esc(c.player.name)}
+                              <span style="color:#94a3b8;font-size:10px;">${c.player.preferredPosition}${c.inPosition ? "\xB7\u5C0D\u4F4D" : ""}</span>
+                            </span>
+                            <span class="fc27e-row" style="gap:3px;flex-shrink:0;">
+                              ${renderBadges(c.player)}
+                              <span style="color:#94a3b8;font-size:10px;">OVR ${c.squadRating} \xB7 \u{1F4B0}${formatCompactPrice(
+                c.coinValue
+              )}</span>
+                            </span>
+                          </button>`
+            ).join("")}
+                    <button type="button" class="fc27e-btn fc27e-btn-sm" style="margin-top:2px;width:100%;" data-exclude-slot="${i}">
+                      \u{1F6AB} \u6392\u9664 ${esc(p.name)} \u4E26\u5FAE\u8ABF\u91CD\u7B97\uFF08\u53EF\u9023\u52D5\u8ABF\u6574\u5176\u4ED6\u4F4D\u7F6E\uFF09
+                    </button>
+                  </div>`;
+          }
+          return `<div class="fc27e-player-row" data-squad-slot="${i}">
+                <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+                  <strong>${trad.formation[i]}</strong> ${esc(p.name)} (${p.rating})
+                </span>
+                <span class="fc27e-row" style="gap:3px;flex-shrink:0;">
+                  ${renderBadges(p)}
+                  <button type="button" class="fc27e-swap-btn" data-swap-slot="${i}" title="\u55AE\u9EDE\u5373\u6642\u63DB\u8D70\u5462\u4F4D\u7403\u54E1\uFF08\u4FDD\u6301\u76EE\u524D\u65B9\u6848\u898F\u5247\u53CA\u9054\u6A19\uFF09">\u{1F504} \u63DB</button>
+                  <button type="button" class="fc27e-swap-btn ${pickerOpen ? "is-active" : ""}" data-pick-slot="${i}" title="\u5C55\u958B\u5019\u9078\u66FF\u4EE3\u7403\u54E1\u6E05\u55AE">\u25BE</button>
+                </span>
+              </div>${pickerHtml}`;
+        }).join("") : "";
+        body.innerHTML = `
+        ${selectorHtml}
+        <div class="fc27e-card">
+          <div class="fc27e-card-title">
+            <span>${esc(trad.name)}</span>
+            <span class="fc27e-row" style="gap:4px;">${poolBadgeHtml}<span class="fc27e-chip">${trad.formationName}</span></span>
+          </div>
+          <div class="fc27e-row" style="margin-bottom:8px;">
+            <button type="button" class="fc27e-btn fc27e-btn-primary" data-el="btn-solve">\u26A1 \u591A\u65B9\u6848\u4E00\u9375\u6C42\u89E3</button>
+            <button type="button" class="fc27e-btn" data-el="btn-clear">\u{1F9F9} \u6E05\u7A7A</button>
+            <button type="button" class="fc27e-btn fc27e-btn-sm" data-el="btn-refresh-pool" title="\u7ACB\u5373\u91CD\u65B0\u8B80\u53D6\u7403\u6703\u3001\u5009\u5EAB\u8207\u672A\u5206\u914D\u5361\u6C60">\u21BB \u5237\u65B0\u5361\u6C60</button>
+          </div>
+          <div style="display:flex;flex-wrap:wrap;gap:5px;">
+            ${ev ? ev.details.map(
+          (d) => `<span class="fc27e-chip ${d.passed ? "is-pass" : "is-fail"}">${d.passed ? "\u2713" : "\u2717"} ${esc(d.message)}</span>`
+        ).join("") : trad.constraints.map((c) => {
+          if (c.label) return `<span class="fc27e-chip">${esc(c.label)}</span>`;
+          const val = c.count > 0 ? c.count : c.eligibilityValues[0] ?? "\u5168\u54E1";
+          return `<span class="fc27e-chip">${c.requirementKey} ${c.scope === "GREATER" ? "\u2265" : c.scope === "LOWER" ? "\u2264" : "="} ${val}</span>`;
+        }).join("")}
+          </div>
+        </div>
+        ${tradVerdictHtml}
+        ${plansHtml}
+        ${this.lastTradResult ? `
+        <div class="fc27e-card">
+          <div class="fc27e-card-title">
+            <span>${activePlan ? `${activePlan.badge} ${activePlan.name}` : "\u6C42\u89E3\u7D50\u679C"} ${this.lastTradResult.success ? "\u2705 \u9054\u6A19" : "\u26A0\uFE0F \u90E8\u5206\u7B26\u5408"}</span>
+            <span style="font-size:11px;color:#94a3b8;">${this.lastTradResult.elapsedMs}ms</span>
+          </div>
+          <div style="display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:5px;margin-bottom:8px;">
+            <div class="fc27e-stat" title="EA \u5B98\u65B9 11 \u4EBA\u516C\u5F0F\uFF08\u78DA\u584A/\u7A7A\u4F4D\u8A08 0 \u5206\uFF0C\u518D\u52A0\u9AD8\u65BC\u5747\u5206\u5605\u8D85\u984D\uFF09"><div class="fc27e-stat-val">${this.lastTradResult.evaluation.squadRating}</div><div class="fc27e-stat-lbl">${trad.brickIndices.length > 0 ? `\u8A55\u5206(\u542B${trad.brickIndices.length}\u78DA)` : "\u8A55\u5206"}</div></div>
+            <div class="fc27e-stat"><div class="fc27e-stat-val">${this.lastTradResult.evaluation.totalChem}</div><div class="fc27e-stat-lbl">\u5316\u5B78</div></div>
+            <div class="fc27e-stat"><div class="fc27e-stat-val">${formatCompactPrice(this.lastTradResult.totalCoinValue)}</div><div class="fc27e-stat-lbl">\u9810\u4F30\u91D1\u5E63</div></div>
+            <div class="fc27e-stat"><div class="fc27e-stat-val">${sbsCost}</div><div class="fc27e-stat-lbl">Streamline\u5206</div></div>
+          </div>
+          <div style="font-size:11px;color:#94a3b8;margin-bottom:4px;">
+            \u4F86\u6E90\uFF1A\u5009\u5EAB ${this.lastTradResult.usedScopesSummary.storage} \xB7 \u91CD\u8907\u5361 ${this.lastTradResult.usedScopesSummary.duplicate} \xB7 \u7403\u6703 ${this.lastTradResult.usedScopesSummary.club} \xB7 \u672A\u5206\u914D ${this.lastTradResult.usedScopesSummary.unassigned}
+          </div>
+          <div style="font-size:10px;color:#64748b;margin-bottom:6px;">
+            \u{1F4A1} \u6309\u300C\u{1F504} \u63DB\u300D\u55AE\u9EDE\u5373\u6642\u63DB\u8D70\u8A72\u7403\u54E1\uFF08\u4FDD\u6301\u5176\u9918\u4F4D\u7F6E\u4E0D\u8B8A\uFF09\uFF0C\u6309\u300C\u25BE\u300D\u81EA\u9078\u66FF\u4EE3\u5361
+          </div>
+          ${tradRowsHtml}
+        </div>` : ""}
+      `;
+      } else {
+        const st = current;
+        const pct = Math.min(100, Math.round(st.currentScore / Math.max(1, st.targetScore) * 100));
+        const preview = this.lastStreamResult;
+        const activePlan = this.streamPlans.find((p) => p.id === this.selectedPlanId);
+        const streamVerdictHtml = renderVerdictCardHtml(
+          evaluateSBCChallengeValue(st, { streamlined: preview })
+        );
+        const poolBadgeHtml = this.lastPoolCount !== null ? `<span class="fc27e-chip ${this.poolStale ? "is-fail" : "is-pass"}">${this.poolStale ? "\u5361\u6C60\u5F85\u66F4\u65B0" : `\u5361\u6C60 ${this.lastPoolCount} \u5F35 \xB7 \u5DF2\u540C\u6B65`}</span>` : "";
+        const streamPlansHtml = this.streamPlans.length > 0 ? `
+        <div class="fc27e-card">
+          <div class="fc27e-card-title">
+            <span>Streamlined \u591A\u65B9\u6848\uFF08\u9EDE\u64CA\u5207\u63DB\uFF09</span>
+            <span class="fc27e-chip is-pass">${this.streamPlans.filter((p) => p.result.success).length}/${this.streamPlans.length} \u9054\u6A19</span>
+          </div>
+          <div class="fc27e-plan-grid">
+            ${this.streamPlans.map((plan) => {
+          const ok = plan.result.success;
+          const partial = plan.result.partial;
+          const sel = plan.id === this.selectedPlanId;
+          return `<button type="button" class="fc27e-plan-card ${sel ? "is-selected" : ""} ${ok || partial ? "" : "is-failed"}" data-plan-id="${plan.id}" title="${esc(plan.description)}">
+                  <div class="fc27e-plan-head">
+                    <span>${plan.badge} ${plan.name}</span>
+                    <span class="fc27e-chip ${ok ? "is-pass" : "is-fail"}">${ok ? "\u9054\u6A19" : partial ? "\u90E8\u5206" : "\u7121\u5361"}</span>
+                  </div>
+                  <div class="fc27e-plan-metrics">
+                    <span>+<strong>${plan.result.addedScore}</strong>\u5206</span>
+                    <span>\u6EA2\u51FA <strong>${plan.result.overshoot}</strong></span>
+                    <span>\u{1F4B0} <strong>${formatCompactPrice(plan.result.totalCoinValue)}</strong></span>
+                  </div>
+                </button>`;
+        }).join("")}
+          </div>
+        </div>` : "";
+        const streamRowsHtml = preview ? preview.selectedItems.map((p, idx) => {
+          const pickerOpen = this.openSwapPickerSlot === idx;
+          let pickerHtml = "";
+          if (pickerOpen) {
+            const cands = findStreamlinedItemReplacements(
+              st,
+              preview.selectedItems,
+              idx,
+              this.lastSolvePool,
+              this.deps.lockManager,
+              this.deps.settings,
+              this.lastSolveActiveIds,
+              { planId: this.selectedPlanId, limit: 8 }
+            );
+            pickerHtml = `
+                  <div class="fc27e-swap-picker" data-picker-stream="${idx}">
+                    <div class="fc27e-swap-picker-head">
+                      <span>\u66FF\u63DB <strong>${esc(p.name)} (${p.rating})</strong>\uFF08\u5408\u898F\u5019\u9078 ${cands.length} \u4F4D\uFF09</span>
+                      <button type="button" class="fc27e-swap-btn" data-close-picker="1">\u2715</button>
+                    </div>
+                    ${cands.length === 0 ? '<div style="font-size:11px;color:#f59e0b;padding:4px 2px;">\u6B64\u65B9\u6848\u6C60\u5167\u7121\u5176\u4ED6\u9054\u6A19\u66FF\u4EE3\u7403\u54E1</div>' : cands.map(
+              (c) => `
+                          <button type="button" class="fc27e-swap-option" data-pick-stream-idx="${idx}" data-pick-stream-id="${c.player.id}">
+                            <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+                              <strong>${c.player.rating}</strong> ${esc(c.player.name)}
+                            </span>
+                            <span class="fc27e-row" style="gap:3px;flex-shrink:0;">
+                              ${renderBadges(c.player)}
+                              <strong style="color:#38bdf8;font-size:10px;">+${calcStreamlinedItemScore(c.player)}</strong>
+                              <span style="color:#94a3b8;font-size:10px;">\u{1F4B0}${formatCompactPrice(c.coinValue)}</span>
+                            </span>
+                          </button>`
+            ).join("")}
+                  </div>`;
+          }
+          return `<div class="fc27e-player-row" data-stream-slot="${idx}">
+                <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+                  ${esc(p.name)} (${p.rating})
+                </span>
+                <span class="fc27e-row" style="gap:3px;flex-shrink:0;">
+                  ${renderBadges(p)}
+                  <strong style="color:#38bdf8;font-size:11px;">+${calcStreamlinedItemScore(p)}</strong>
+                  <button type="button" class="fc27e-swap-btn" data-swap-stream="${idx}" title="\u55AE\u9EDE\u5373\u6642\u66F4\u63DB\u6B64\u5F35\u5361">\u{1F504} \u63DB</button>
+                  <button type="button" class="fc27e-swap-btn ${pickerOpen ? "is-active" : ""}" data-pick-stream="${idx}" title="\u5C55\u958B\u5019\u9078\u66FF\u4EE3\u7403\u54E1\u6E05\u55AE">\u25BE</button>
+                </span>
+              </div>${pickerHtml}`;
+        }).join("") : "";
+        body.innerHTML = `
+        ${selectorHtml}
+        <div class="fc27e-card">
+          <div class="fc27e-card-title">
+            <span>${esc(st.name)}</span>
+            <span class="fc27e-row" style="gap:4px;">${poolBadgeHtml}<span class="fc27e-chip is-pass">FC 27 \u5206\u6578\u5236</span></span>
+          </div>
+          <div style="display:flex;justify-content:space-between;font-size:11px;margin-bottom:4px;color:#cbd5e1;">
+            <span>\u76EE\u524D\u9032\u5EA6\uFF1A<strong>${st.currentScore}</strong> / ${st.targetScore}</span>
+            <span>${pct}%</span>
+          </div>
+          <div class="fc27e-bar-track" style="margin-bottom:10px;">
+            <div class="fc27e-bar-fill" style="width:${pct}%"></div>
+          </div>
+          <div class="fc27e-row">
+            <button type="button" class="fc27e-btn fc27e-btn-primary" data-el="btn-solve">\u26A1 \u591A\u65B9\u6848\u4E00\u9375\u8A08\u7B97</button>
+            <button type="button" class="fc27e-btn" data-el="btn-solve-dups">\u{1F4A7} \u53EA\u4EA4\u91CD\u8907\u5361</button>
+            <button type="button" class="fc27e-btn" data-el="btn-clear">\u{1F9F9} \u91CD\u7F6E</button>
+            <button type="button" class="fc27e-btn fc27e-btn-sm" data-el="btn-refresh-pool" title="\u7ACB\u5373\u91CD\u65B0\u8B80\u53D6\u7403\u6703\u3001\u5009\u5EAB\u8207\u672A\u5206\u914D\u5361\u6C60">\u21BB \u5237\u65B0\u5361\u6C60</button>
+          </div>
+        </div>
+        ${streamVerdictHtml}
+        ${streamPlansHtml}
+        ${preview ? `
+        <div class="fc27e-card">
+          <div class="fc27e-card-title">
+            <span>${activePlan ? `${activePlan.badge} ${activePlan.name}\uFF1A` : ""}\u9810\u9078 ${preview.selectedItems.length} \u5F35 (+${preview.addedScore} \u5206)</span>
+            <span class="fc27e-chip ${preview.success ? "is-pass" : "is-fail"}">${preview.success ? `\u9054\u6A19 (\u8D85\u51FA ${preview.overshoot})` : "\u90E8\u5206\u9032\u5EA6"}</span>
+          </div>
+          <div style="font-size:10px;color:#64748b;margin-bottom:6px;">
+            \u{1F4A1} \u6309\u300C\u{1F504} \u63DB\u300D\u55AE\u9EDE\u66F4\u63DB\u55AE\u5F35\u5361\uFF0C\u6216\u6309\u300C\u25BE\u300D\u81EA\u9078\u66FF\u4EE3\u5361
+          </div>
+          <div style="margin-bottom:8px;">
+            ${streamRowsHtml}
+          </div>
+          <button type="button" class="fc27e-btn fc27e-btn-success" style="width:100%;" data-el="btn-submit-stream">
+            \u2713 \u63D0\u4EA4\u5462 ${preview.selectedItems.length} \u5F35\u7403\u54E1\u9032\u5EA6
+          </button>
+        </div>` : ""}
+      `;
+      }
+      body.querySelector('[data-el="challenge-select"]')?.addEventListener("change", async (e) => {
+        const id = e.target.value;
+        await this.deps.bridge.selectChallenge?.(id);
+        this.lastTradResult = null;
+        this.lastStreamResult = null;
+        this.tradPlans = [];
+        this.streamPlans = [];
+        this.slotSwapHistory.clear();
+        this.excludedSwapIds.clear();
+        this.openSwapPickerSlot = null;
+        this.deps.onStateChange?.();
+        void this.renderDrawer();
+      });
+      body.querySelectorAll("[data-plan-id]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const pid = btn.dataset.planId;
+          if (pid) void this.handleSelectPlan(pid);
+        });
+      });
+      body.querySelectorAll("[data-swap-slot]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const idx = Number(btn.dataset.swapSlot);
+          if (Number.isInteger(idx)) void this.handleSwapTraditionalSlot(idx);
+        });
+      });
+      body.querySelectorAll("[data-exclude-slot]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const idx = Number(btn.dataset.excludeSlot);
+          if (Number.isInteger(idx)) void this.handleExcludeAndResolveTraditional(idx);
+        });
+      });
+      body.querySelectorAll("[data-pick-slot]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const idx = Number(btn.dataset.pickSlot);
+          if (!Number.isInteger(idx)) return;
+          if (this.openSwapPickerSlot === idx) {
+            this.openSwapPickerSlot = null;
+            void this.renderDrawer();
+            return;
+          }
+          if (this.lastSolvePool.length === 0) {
+            const [inv, activeIds] = await Promise.all([
+              this.deps.bridge.getAllInventory(this.handleInventoryProgress),
+              this.deps.bridge.getActiveSquadPlayerIds()
+            ]);
+            this.lastSolvePool = inv.slice();
+            this.lastSolveActiveIds = new Set(activeIds);
+          }
+          this.openSwapPickerSlot = idx;
+          void this.renderDrawer();
+        });
+      });
+      body.querySelectorAll("[data-pick-trad-id]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const el = btn;
+          const slotIdx = Number(el.dataset.pickTradSlot);
+          const playerId = Number(el.dataset.pickTradId);
+          if (Number.isInteger(slotIdx) && Number.isFinite(playerId)) {
+            void this.handleSwapTraditionalSlot(slotIdx, playerId);
+          }
+        });
+      });
+      body.querySelectorAll("[data-swap-stream]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const idx = Number(btn.dataset.swapStream);
+          if (Number.isInteger(idx)) void this.handleSwapStreamlinedItem(idx);
+        });
+      });
+      body.querySelectorAll("[data-pick-stream]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const idx = Number(btn.dataset.pickStream);
+          if (!Number.isInteger(idx)) return;
+          if (this.openSwapPickerSlot === idx) {
+            this.openSwapPickerSlot = null;
+            void this.renderDrawer();
+            return;
+          }
+          if (this.lastSolvePool.length === 0) {
+            const [inv, activeIds] = await Promise.all([
+              this.deps.bridge.getAllInventory(this.handleInventoryProgress),
+              this.deps.bridge.getActiveSquadPlayerIds()
+            ]);
+            this.lastSolvePool = inv.slice();
+            this.lastSolveActiveIds = new Set(activeIds);
+          }
+          this.openSwapPickerSlot = idx;
+          void this.renderDrawer();
+        });
+      });
+      body.querySelectorAll("[data-pick-stream-id]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const el = btn;
+          const itemIdx = Number(el.dataset.pickStreamIdx);
+          const playerId = Number(el.dataset.pickStreamId);
+          if (Number.isInteger(itemIdx) && Number.isFinite(playerId)) {
+            void this.handleSwapStreamlinedItem(itemIdx, playerId);
+          }
+        });
+      });
+      body.querySelectorAll("[data-close-picker]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          this.openSwapPickerSlot = null;
+          void this.renderDrawer();
+        });
+      });
+      body.querySelector('[data-el="btn-solve"]')?.addEventListener("click", () => {
+        void this.handleSolveCurrent("complete");
+      });
+      body.querySelector('[data-el="btn-solve-dups"]')?.addEventListener("click", () => {
+        void this.handleSolveCurrent("duplicates_only");
+      });
+      body.querySelector('[data-el="btn-clear"]')?.addEventListener("click", () => {
+        void this.handleClearCurrent();
+      });
+      body.querySelector('[data-el="btn-refresh-pool"]')?.addEventListener("click", () => {
+        void this.handleManualRefreshPool();
+      });
+      body.querySelector('[data-el="btn-submit-stream"]')?.addEventListener("click", () => {
+        void this.handleSubmitStreamlined();
+      });
+    }
+    renderTemplatesTab(body) {
+      const templates = this.deps.templateStore.getAll();
+      body.innerHTML = `
+      <div class="fc27e-card">
+        <div class="fc27e-card-title"><span>\u9810\u8A2D\u8207\u81EA\u8A02 SBC \u6A21\u677F</span></div>
+        ${templates.map(
+        (t) => `
+          <div class="fc27e-player-row" style="align-items:flex-start;flex-direction:column;gap:5px;margin-bottom:6px;">
+            <div style="display:flex;width:100%;justify-content:space-between;align-items:center;gap:6px;">
+              <strong>${t.name}</strong>
+              <span class="fc27e-chip">${t.targetMode === "streamlined" ? "\u5206\u6578\u5236" : "11 \u4EBA"}</span>
+            </div>
+            <div style="font-size:11px;color:#94a3b8;">${t.description}</div>
+            <div class="fc27e-row">
+              <button type="button" class="fc27e-btn fc27e-btn-primary fc27e-btn-sm" data-tpl-apply="${t.id}">\u5957\u7528\u6A21\u677F</button>
+              ${!t.isPreset ? `<button type="button" class="fc27e-btn fc27e-btn-danger fc27e-btn-sm" data-tpl-del="${t.id}">\u522A\u9664</button>` : ""}
+            </div>
+          </div>`
+      ).join("")}
+      </div>
+      <div class="fc27e-card">
+        <div class="fc27e-card-title"><span>\u65B0\u589E\u81EA\u8A02\u6A21\u677F</span></div>
+        <div style="display:flex;flex-direction:column;gap:6px;">
+          <input class="fc27e-input" data-el="tpl-name" placeholder="\u6A21\u677F\u540D\u7A31\uFF0C\u4F8B\u5982\uFF1A82-84 \u5009\u5132\u6E05\u5009" />
+          <div class="fc27e-grid-2">
+            <input class="fc27e-input" data-el="tpl-min" type="number" min="45" max="99" placeholder="\u6700\u4F4E OVR" value="81" />
+            <input class="fc27e-input" data-el="tpl-max" type="number" min="45" max="99" placeholder="\u6700\u9AD8 OVR" value="84" />
+          </div>
+          <label class="fc27e-toggle-row">
+            <span>\u53EA\u7528\u4E0D\u53EF\u4EA4\u6613\u5361</span>
+            <input type="checkbox" data-el="tpl-ut" checked />
+          </label>
+          <button type="button" class="fc27e-btn fc27e-btn-success" data-el="tpl-create">\uFF0B \u5132\u5B58\u6A21\u677F</button>
+        </div>
+      </div>
+      <div class="fc27e-card">
+        <div class="fc27e-card-title"><span>\u532F\u5165 / \u532F\u51FA JSON</span></div>
+        <textarea class="fc27e-textarea" rows="3" data-el="tpl-json" placeholder="\u8CBC\u4E0A\u6A21\u677F JSON \u9663\u5217..."></textarea>
+        <div class="fc27e-row" style="margin-top:6px;">
+          <button type="button" class="fc27e-btn fc27e-btn-sm" data-el="tpl-export">\u532F\u51FA\u5230\u6587\u5B57\u6846</button>
+          <button type="button" class="fc27e-btn fc27e-btn-sm" data-el="tpl-import">\u532F\u5165 JSON</button>
+        </div>
+      </div>
+    `;
+      body.querySelectorAll("[data-tpl-apply]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const id = btn.dataset.tplApply;
+          const tpl = templates.find((t) => t.id === id);
+          if (tpl) void this.handleApplyTemplate(tpl);
+        });
+      });
+      body.querySelectorAll("[data-tpl-del]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const id = btn.dataset.tplDel;
+          if (id) {
+            this.deps.templateStore.deleteTemplate(id);
+            void this.renderDrawer();
+          }
+        });
+      });
+      body.querySelector('[data-el="tpl-create"]')?.addEventListener("click", () => {
+        const name = body.querySelector('[data-el="tpl-name"]').value.trim();
+        const minR = Number(body.querySelector('[data-el="tpl-min"]').value) || void 0;
+        const maxR = Number(body.querySelector('[data-el="tpl-max"]').value) || void 0;
+        const ut = body.querySelector('[data-el="tpl-ut"]').checked;
+        if (!name) {
+          this.showToast("\u8ACB\u8F38\u5165\u6A21\u677F\u540D\u7A31", "warning");
+          return;
+        }
+        this.deps.templateStore.saveTemplate({
+          id: `custom-${Date.now()}`,
+          name,
+          description: `\u81EA\u8A02 ${minR ?? 45}\u2013${maxR ?? 99} OVR ${ut ? "\u4E0D\u53EF\u4EA4\u6613" : "\u5168\u90E8"} \u6A21\u677F`,
+          targetMode: "traditional",
+          includeScopes: ["storage", "unassigned", "club"],
+          minRating: minR,
+          maxRating: maxR,
+          untradeableOnly: ut,
+          duplicatesFirst: true,
+          ignorePosition: true,
+          sortOrder: "rating_asc",
+          maxCards: 11
+        });
+        this.showToast(`\u5DF2\u65B0\u589E\u6A21\u677F\u300C${name}\u300D`, "success");
+        void this.renderDrawer();
+      });
+      body.querySelector('[data-el="tpl-export"]')?.addEventListener("click", () => {
+        body.querySelector('[data-el="tpl-json"]').value = this.deps.templateStore.exportJson();
+        this.showToast("\u5DF2\u532F\u51FA\u81EA\u8A02\u6A21\u677F JSON", "info");
+      });
+      body.querySelector('[data-el="tpl-import"]')?.addEventListener("click", () => {
+        const txt = body.querySelector('[data-el="tpl-json"]').value;
+        const res = this.deps.templateStore.importJson(txt);
+        if (res.error) this.showToast(res.error, "error");
+        else {
+          this.showToast(`\u5DF2\u6210\u529F\u532F\u5165 ${res.imported} \u500B\u6A21\u677F`, "success");
+          void this.renderDrawer();
+        }
+      });
+    }
+    async renderLocksTab(body) {
+      if (!body.querySelector('[data-el="lock-search"]')) {
+        body.innerHTML = `<div class="fc27e-card"><div class="fc27e-live-status-main"><span class="fc27e-spinner"></span><span>\u6B63\u5728\u8B80\u53D6\u7403\u6703\u8207\u5009\u5EAB\u5361\u6C60...</span></div></div>`;
+      }
+      const [inventory, activeIds] = await Promise.all([
+        this.deps.bridge.getAllInventory(this.handleInventoryProgress),
+        this.deps.bridge.getActiveSquadPlayerIds()
+      ]);
+      const p = this.deps.settings.protection;
+      const query = this.lockSearch.trim().toLowerCase();
+      const filtered = inventory.filter((it) => !query || it.name.toLowerCase().includes(query) || String(it.rating).includes(query)).sort((a, b) => b.rating - a.rating).slice(0, 35);
+      body.innerHTML = `
+      <div class="fc27e-card">
+        <div class="fc27e-card-title"><span>\u9632\u5446\u4FDD\u8B77\u898F\u5247</span></div>
+        <label class="fc27e-toggle-row"><span>\u4FDD\u8B77\u73FE\u5F79\u4E3B\u529B\u9663\u5BB9</span><input type="checkbox" data-p="protectActiveSquad" ${p.protectActiveSquad ? "checked" : ""} /></label>
+        <label class="fc27e-toggle-row"><span>\u4FDD\u8B77 FC 27 Holographic \u9583\u5361</span><input type="checkbox" data-p="protectHolographic" ${p.protectHolographic ? "checked" : ""} /></label>
+        <label class="fc27e-toggle-row"><span>\u4FDD\u8B77 Evolution \u9032\u5316\u5361</span><input type="checkbox" data-p="protectEvo" ${p.protectEvo ? "checked" : ""} /></label>
+        <label class="fc27e-toggle-row"><span>\u4FDD\u8B77 SBC / OBJ / SP \u734E\u52F5\u5361</span><input type="checkbox" data-p="protectRewardCards" ${p.protectRewardCards ? "checked" : ""} /></label>
+        <label class="fc27e-toggle-row"><span>\u5141\u8A31\u4F7F\u7528\u4E0D\u53EF\u4EA4\u6613\u91CD\u8907\u7279\u6B8A\u5361</span><input type="checkbox" data-p="allowDuplicateSpecial" ${p.allowDuplicateSpecial ? "checked" : ""} /></label>
+        <label class="fc27e-toggle-row"><span>\u50C5\u7528\u4E0D\u53EF\u4EA4\u6613\u5361\uFF08\u4FDD\u8B77\u91D1\u5E63\u5361\uFF09</span><input type="checkbox" data-p="untradeableOnly" ${p.untradeableOnly ? "checked" : ""} /></label>
+        <div class="fc27e-toggle-row">
+          <span>\u9AD8\u50F9\u4FDD\u8B77\u4E0A\u9650\uFF08Coins\uFF09</span>
+          <input type="number" class="fc27e-input" style="width:120px;" data-p="maxCardPrice" value="${p.maxCardPrice}" min="0" step="1000" />
+        </div>
+      </div>
+      <div class="fc27e-card">
+        <div class="fc27e-card-title">
+          <span>\u624B\u52D5\u9396\u5B9A\u540D\u55AE (${this.deps.lockManager.getStats().itemCount})</span>
+          <button type="button" class="fc27e-btn fc27e-btn-sm" data-el="clear-locks">\u6E05\u7A7A\u9396\u5B9A</button>
+        </div>
+        <input class="fc27e-input" data-el="lock-search" placeholder="\u641C\u5C0B\u7403\u54E1\u540D\u7A31\u6216 OVR..." value="${this.lockSearch}" style="margin-bottom:8px;" />
+        ${filtered.map((item) => {
+        const locked = this.deps.lockManager.isLocked(item);
+        const reason = getProtectionReason(item, p, this.deps.lockManager, activeIds);
+        const meta = computeMetaBadge(item);
+        const rb = getNonCommonRarityBadge(item);
+        const rarityHtml = rb ? `<span class="fc27e-rarity-badge is-inline is-${rb.variant}" title="${rb.title.replace(/"/g, "&quot;")}">${rb.label}</span>` : "";
+        const price = this.deps.priceService.getDisplayPrice(item);
+        return `<div class="fc27e-player-row">
+              <div style="min-width:0;">
+                <div style="font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
+                  [${meta.tier}] ${item.name} (${item.rating}) ${item.preferredPosition}
+                </div>
+                <div style="font-size:10px;color:${reason ? "#fca5a5" : "#34d399"};display:flex;align-items:center;gap:4px;flex-wrap:wrap;">
+                  ${rarityHtml}
+                  <span class="fc27e-ut-badge ${item.isTradeable ? "is-trd" : "is-ut"}">${item.isTradeable ? "TRD" : "\u2298UT"}</span>
+                  <span>${item.sourceTag} \xB7 ${formatCompactPrice(price.price)} \xB7 ${reason ?? "\u53EF\u7528\u4F5C SBC"}</span>
+                </div>
+              </div>
+              <button type="button" class="fc27e-btn fc27e-btn-sm ${locked ? "fc27e-btn-danger" : ""}" data-lock-id="${item.id}">
+                ${locked ? "\u{1F512} \u5DF2\u9396" : "\u{1F513} \u9396\u5B9A"}
+              </button>
+            </div>`;
+      }).join("")}
+      </div>
+    `;
+      body.querySelectorAll("[data-p]").forEach((input) => {
+        input.addEventListener("change", () => {
+          const key = input.dataset.p;
+          if (key === "maxCardPrice") {
+            this.deps.settings.protection.maxCardPrice = Math.max(0, Number(input.value) || 0);
+            this.redecorateVisibleCards();
+          } else {
+            this.deps.settings.protection[key] = input.checked;
+          }
+          this.persistSettings();
+          void this.renderDrawer();
+        });
+      });
+      body.querySelector('[data-el="clear-locks"]')?.addEventListener("click", () => {
+        this.deps.lockManager.clearAll();
+        this.showToast("\u5DF2\u6E05\u7A7A\u624B\u52D5\u9396\u5B9A\u540D\u55AE", "info");
+      });
+      const searchInput = body.querySelector('[data-el="lock-search"]');
+      searchInput?.addEventListener("input", () => {
+        this.lockSearch = searchInput.value;
+        void this.renderLocksTab(body);
+      });
+      body.querySelectorAll("[data-lock-id]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const id = Number(btn.dataset.lockId);
+          const item = inventory.find((it) => it.id === id);
+          if (item) {
+            this.deps.lockManager.toggleLock(item);
+            this.deps.onStateChange?.();
+          }
+        });
+      });
+    }
+    async renderFodderTab(body) {
+      body.innerHTML = `<div class="fc27e-card"><div class="fc27e-live-status-main"><span class="fc27e-spinner"></span><span>\u6B63\u5728\u8B80\u53D6\u5361\u6C60\u4E26\u7D71\u8A08\u5404 OVR \u80A5\u6599\u5EAB\u5B58...</span></div></div>`;
+      const [inventory, activeIds] = await Promise.all([
+        this.deps.bridge.getAllInventory(this.handleInventoryProgress),
+        this.deps.bridge.getActiveSquadPlayerIds()
+      ]);
+      const renderReport = () => {
+        const mode = this.fodderRarityFilter;
+        const report = analyzeFodderInventory(
+          inventory,
+          this.deps.lockManager,
+          this.deps.settings,
+          activeIds,
+          { rarityFilter: mode }
+        );
+        const excludedParts = [];
+        if (report.excludedNonMatchingRarity > 0) {
+          excludedParts.push(
+            mode === "common_only" ? `\u975ECommon ${report.excludedNonMatchingRarity}` : `\u7279\u6B8A\u5361 ${report.excludedNonMatchingRarity}`
+          );
+        }
+        if (report.excludedLoans > 0) {
+          excludedParts.push(`\u79DF\u501F ${report.excludedLoans}`);
+        }
+        const excludedChipText = excludedParts.length > 0 ? `\u5DF2\u5254\u9664 ${excludedParts.join(" \xB7 ")}` : mode === "common_only" ? "\u53EA\u8A08\u7D14 Common \u666E\u91D1\u9280\u9285" : "\u5DF2\u5254\u9664\u7279\u6B8A\u5361\uFF0F\u79DF\u501F";
+        const nonEmptyBuckets = report.buckets.filter((b) => b.total > 0);
+        body.innerHTML = `
+        <div class="fc27e-card">
+          <div class="fc27e-card-title">
+            <span>\u7403\u6703\u80A5\u6599\u7E3D\u89BD</span>
+            <span class="fc27e-chip">${excludedChipText}</span>
+          </div>
+          <div class="fc27e-seg-toggle" role="tablist" aria-label="Fodder \u7A00\u6709\u5EA6\u7BE9\u9078">
+            <button type="button" class="fc27e-seg-btn ${mode === "standard_gsb" ? "is-active" : ""}" data-fodder-mode="standard_gsb" title="\u6A19\u6E96\u91D1\u9280\u9285\uFF08Common + Rare \u9583\u5361\uFF09\uFF0C\u5254\u9664 TOTW / Icon / Hero / \u6D3B\u52D5\u5361 / EVO / \u9583\u5149\u5361">
+              \u{1F947} \u6A19\u6E96\u91D1\u9280\u9285 (\u542BRare)
+            </button>
+            <button type="button" class="fc27e-seg-btn ${mode === "common_only" ? "is-active" : ""}" data-fodder-mode="common_only" title="\u56B4\u683C\u53EA\u8A08\u7D14 Common \u666E\u91D1\uFF0F\u666E\u9280\uFF0F\u666E\u9285\uFF08rarityId = 0\uFF09\uFF0C\u5254\u9664 Rare \u8207\u6240\u6709\u7279\u6B8A\u5361">
+              \u26AA \u7D14 Common \u666E\u91D1\u9280\u9285
+            </button>
+          </div>
+          <div class="fc27e-grid-3">
+            <div class="fc27e-stat"><div class="fc27e-stat-val">${report.totalUnlocked}</div><div class="fc27e-stat-lbl">\u53EF\u7528\u80A5\u6599</div></div>
+            <div class="fc27e-stat"><div class="fc27e-stat-val">${report.totalStorage}</div><div class="fc27e-stat-lbl">SBC \u5009\u5EAB</div></div>
+            <div class="fc27e-stat"><div class="fc27e-stat-val">${report.totalDuplicates}</div><div class="fc27e-stat-lbl">\u91CD\u8907\u5361</div></div>
+          </div>
+          <div style="font-size:11px;color:#94a3b8;margin-top:8px;">
+            \u7B26\u5408\u7E3D\u5361\u6578\uFF1A${report.totalCards}\uFF08\u4FDD\u8B77\u9396\u5B9A ${report.totalProtected}\u3001\u672A\u5206\u914D ${report.totalUnassigned}${excludedParts.length > 0 ? `\uFF1B\u5DF2\u5254\u9664 ${excludedParts.join("\u3001")}` : ""}\uFF09\xB7 \u4F30\u7B97\u7E3D\u503C\uFF1A${formatCompactPrice(report.totalEstimatedValue)}
+          </div>
+        </div>
+        <div class="fc27e-card">
+          <div class="fc27e-card-title"><span>\u53EF\u7D44 SBC \u9663\u5BB9\u4F30\u7B97\uFF08\u89E3\u9396\u80A5\u6599\uFF09</span></div>
+          <div style="display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:5px;">
+            ${report.squadReadiness.map(
+          (r) => `<div class="fc27e-stat">
+                  <div class="fc27e-stat-val">${r.possibleSquads}</div>
+                  <div class="fc27e-stat-lbl">${r.targetRating} \u968A</div>
+                </div>`
+        ).join("")}
+          </div>
+        </div>
+        <div class="fc27e-card">
+          <div class="fc27e-card-title"><span>\u8A55\u5206\u6BB5\u660E\u7D30</span></div>
+          <table class="fc27e-table">
+            <thead><tr><th>OVR</th><th>\u53EF\u7528</th><th>\u9396\u5B9A</th><th>\u5009\u5EAB</th><th>\u91CD\u8907</th><th>\u4F30\u503C</th></tr></thead>
+            <tbody>
+              ${nonEmptyBuckets.length > 0 ? nonEmptyBuckets.map(
+          (b) => `<tr>
+                          <td><strong>${b.bucket}</strong></td>
+                          <td style="color:#34d399;">${b.unlocked}</td>
+                          <td style="color:#fca5a5;">${b.lockedOrProtected}</td>
+                          <td>${b.storage}</td>
+                          <td>${b.duplicates}</td>
+                          <td>${formatCompactPrice(b.estimatedValue)}</td>
+                        </tr>`
+        ).join("") : '<tr><td colspan="6" style="text-align:center;color:#94a3b8;padding:10px;">\u76EE\u524D\u7BE9\u9078\u7BC4\u570D\u4E0B\u7121\u7B26\u5408\u5605\u80A5\u6599\u5361</td></tr>'}
+            </tbody>
+          </table>
+        </div>
+      `;
+        body.querySelectorAll("[data-fodder-mode]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const next = btn.dataset.fodderMode;
+            if (next && next !== this.fodderRarityFilter) {
+              this.fodderRarityFilter = next;
+              renderReport();
+            }
+          });
+        });
+      };
+      renderReport();
+    }
+    async renderPackAndSettingsTab(body) {
+      const [unassigned, cap] = await Promise.all([
+        this.deps.bridge.getUnassignedPlayers(),
+        this.deps.bridge.getStorageCapacity()
+      ]);
+      const s = this.deps.settings;
+      body.innerHTML = `
+      <div class="fc27e-card">
+        <div class="fc27e-card-title">
+          <span>\u958B\u5305\u91CD\u8907\u5361 & \u672A\u5206\u914D\u6574\u7406</span>
+          <span class="fc27e-chip">\u5009\u5EAB ${cap.used}/${cap.max}</span>
+        </div>
+        <div style="font-size:12px;color:#cbd5e1;margin-bottom:8px;">
+          \u672A\u5206\u914D\u7403\u54E1\uFF1A<strong>${unassigned.length}</strong> \u5F35\uFF08\u91CD\u8907\u5361 ${unassigned.filter((i) => i.isDuplicate).length} \u5F35\uFF09
+        </div>
+        <div class="fc27e-row" style="margin-bottom:6px;">
+          <button type="button" class="fc27e-btn fc27e-btn-primary" data-el="btn-dup-storage">\u{1F4E6} \u91CD\u8907\u5361\u9001\u5165 SBC \u5009\u5EAB</button>
+          <button type="button" class="fc27e-btn" data-el="btn-smart-org">\u{1F9F9} \u4E00\u9375\u6574\u7406\u672A\u5206\u914D</button>
+          ${this.deps.actionQueue.isRunning() ? `<button type="button" class="fc27e-btn fc27e-btn-danger fc27e-btn-sm" data-el="btn-abort">\u505C\u6B62</button>` : ""}
+        </div>
+        <div class="fc27e-queue-status" style="font-size:11px;color:#38bdf8;">${this.statusText}</div>
+      </div>
+      <div class="fc27e-card">
+        <div class="fc27e-card-title"><span>\u986F\u793A\u8207\u5B89\u5168\u8A2D\u5B9A\uFF08\u9632 Softban\uFF09</span></div>
+        <label class="fc27e-toggle-row"><span>SBC \u63D0\u4EA4\uFF0F\u958B\u5305\u5F8C\u81EA\u52D5\u5237\u65B0\u5361\u6C60</span><input type="checkbox" data-s="autoRefreshPool" ${s.autoRefreshPool ? "checked" : ""} /></label>
+        <label class="fc27e-toggle-row"><span>\u986F\u793A\u5361\u9762\u5FBD\u7AE0 / \u50F9\u683C\u53CA SBC \u8A55\u7D1A\u6A19\u7C64</span><input type="checkbox" data-s="showCardBadges" ${s.showCardBadges ? "checked" : ""} /></label>
+        <label class="fc27e-toggle-row"><span>\u512A\u5148\u6D88\u8017\u91CD\u8907\u5361\u8207 SBC \u5009\u5EAB</span><input type="checkbox" data-s="preferStorageAndDuplicates" ${s.preferStorageAndDuplicates ? "checked" : ""} /></label>
+        <label class="fc27e-toggle-row"><span>\u555F\u7528\u9375\u76E4\u5FEB\u6377\u9375\uFF08Alt+S / T / D / P\uFF09</span><input type="checkbox" data-s="enableKeyboardShortcuts" ${s.enableKeyboardShortcuts ? "checked" : ""} /></label>
+        <div class="fc27e-toggle-row">
+          <span>\u6BCF\u5206\u9418\u64CD\u4F5C\u4E0A\u9650\uFF08\u9632 Softban\uFF09</span>
+          <input type="number" class="fc27e-input" style="width:90px;" data-s="rateLimitMaxPerMinute" value="${s.rateLimitMaxPerMinute}" min="10" max="60" />
+        </div>
+        <div class="fc27e-grid-2" style="margin-top:6px;">
+          <div>
+            <div style="font-size:10px;color:#94a3b8;margin-bottom:2px;">\u6700\u5C0F\u5EF6\u9072 (ms)</div>
+            <input type="number" class="fc27e-input" data-s="rateLimitMinDelayMs" value="${s.rateLimitMinDelayMs}" min="100" max="3000" />
+          </div>
+          <div>
+            <div style="font-size:10px;color:#94a3b8;margin-bottom:2px;">\u6700\u5927\u5EF6\u9072 (ms)</div>
+            <input type="number" class="fc27e-input" data-s="rateLimitMaxDelayMs" value="${s.rateLimitMaxDelayMs}" min="100" max="5000" />
+          </div>
+        </div>
+      </div>
+      <div class="fc27e-card">
+        <div class="fc27e-card-title">
+          <span>\u{1F504} \u7248\u672C\u8207\u81EA\u52D5\u66F4\u65B0</span>
+          <span class="fc27e-version-tag">v${PLUGIN_VERSION}</span>
+        </div>
+        <div style="font-size:11px;color:#cbd5e1;line-height:1.45;margin-bottom:8px;">
+          Tampermonkey / Violentmonkey \u6703\u81EA\u52D5\u7D93 GitHub \u6AA2\u67E5\u65B0\u7248\u672C\uFF1B\u5982\u679C\u60F3\u5373\u6642\u624B\u52D5\u62C9\u53D6\u6700\u65B0\u66F4\u65B0\uFF0C\u76F4\u63A5\u6309\u4E0B\u65B9\u6309\u9215\uFF08\u6703\u5F48\u51FA\u64F4\u5145\u5957\u4EF6\u66F4\u65B0\u8996\u7A97\uFF09\uFF1A
+        </div>
+        <div class="fc27e-row">
+          <a class="fc27e-btn fc27e-btn-primary fc27e-btn-sm" style="text-decoration:none;" href="${USERSCRIPT_DOWNLOAD_URL}" target="_blank" rel="noopener noreferrer" data-el="btn-check-update">\u{1F504} \u4E00\u9375\u6AA2\u67E5\uFF0F\u66F4\u65B0\u81F3\u6700\u65B0\u7248</a>
+          <a class="fc27e-btn fc27e-btn-sm" style="text-decoration:none;" href="${REPO_HOMEPAGE_URL}" target="_blank" rel="noopener noreferrer" data-el="btn-github-repo">\u{1F4E6} GitHub</a>
+        </div>
+      </div>
+      <div class="fc27e-card">
+        <div style="font-size:11px;color:#94a3b8;line-height:1.5;">
+          \u26A0\uFE0F <strong>\u5B89\u5168\u8072\u660E</strong>\uFF1A\u672C\u63D2\u4EF6\u53EA\u8F14\u52A9\u4F60\u5DF2\u767B\u5165\u5605 Companion / Web App \u64CD\u4F5C\uFF0C\u4E0D\u542B\u4EFB\u4F55\u81EA\u52D5\u6436\u5361\uFF08Sniping\uFF09\u6216\u9A57\u8B49\u78BC\u7E5E\u904E\u529F\u80FD\u3002\u6240\u6709\u6279\u91CF\u79FB\u52D5\u6703\u7D93\u7531\u901F\u7387\u9650\u5236\u4F47\u5217\u57F7\u884C\u3002
+        </div>
+      </div>
+    `;
+      body.querySelector('[data-el="btn-dup-storage"]')?.addEventListener("click", () => {
+        void this.handleOrganizeUnassigned("duplicates_to_storage");
+      });
+      body.querySelector('[data-el="btn-smart-org"]')?.addEventListener("click", () => {
+        void this.handleOrganizeUnassigned("smart_organize");
+      });
+      body.querySelector('[data-el="btn-abort"]')?.addEventListener("click", () => {
+        this.deps.actionQueue.abort();
+      });
+      body.querySelectorAll("[data-s]").forEach((input) => {
+        input.addEventListener("change", () => {
+          const key = input.dataset.s;
+          if (key === "rateLimitMaxPerMinute" || key === "rateLimitMinDelayMs" || key === "rateLimitMaxDelayMs") {
+            this.deps.settings[key] = Math.max(0, Number(input.value) || 0);
+          } else {
+            this.deps.settings[key] = input.checked;
+            if (key === "showCardBadges") {
+              this.redecorateVisibleCards();
+            }
+          }
+          this.persistSettings();
+        });
+      });
+    }
+  };
+
+  // src/ui/styles.ts
+  var PLUGIN_CSS = `
+/* \u2500\u2500\u2500 FC 27 Companion Enhancer Styles \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500 */
+.fc27e-card-host {
+  position: relative !important;
+  isolation: isolate;
+}
+
+.fc27e-card-overlay {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 10;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang HK", "Noto Sans TC", sans-serif;
+}
+
+.fc27e-meta-badge {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 800;
+  line-height: 18px;
+  text-align: center;
+  letter-spacing: 0.02em;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.45);
+  color: #fff;
+}
+.fc27e-meta-s { background: linear-gradient(135deg, #f59e0b, #d97706); color: #111; }
+.fc27e-meta-a { background: linear-gradient(135deg, #ec4899, #9333ea); }
+.fc27e-meta-b { background: linear-gradient(135deg, #3b82f6, #0284c7); }
+.fc27e-meta-c { background: linear-gradient(135deg, #10b981, #059669); }
+.fc27e-meta-d { background: rgba(71, 85, 105, 0.9); }
+.fc27e-meta-e { background: rgba(51, 65, 85, 0.85); color: #cbd5e1; }
+
+.fc27e-lock-btn {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  border-radius: 6px;
+  background: rgba(15, 23, 42, 0.68);
+  color: #f8fafc;
+  font-size: 11px;
+  line-height: 20px;
+  text-align: center;
+  cursor: pointer;
+  pointer-events: auto;
+  transition: transform 0.12s ease, background 0.12s ease;
+}
+.fc27e-lock-btn:hover { transform: scale(1.08); background: rgba(15, 23, 42, 0.9); }
+.fc27e-lock-btn.is-locked {
+  background: rgba(239, 68, 68, 0.9);
+  border-color: rgba(254, 202, 202, 0.8);
+}
+
+.fc27e-price-pill {
+  position: absolute;
+  bottom: 4px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: rgba(10, 15, 28, 0.88);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 14px;
+  white-space: nowrap;
+  color: #fde047;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.45);
+}
+.fc27e-price-pill.is-precious {
+  background: rgba(185, 28, 28, 0.94);
+  border-color: rgba(252, 165, 165, 0.7);
+  color: #fff;
+}
+
+.fc27e-ut-badge {
+  font-size: 9px;
+  font-weight: 800;
+  padding: 0 4px;
+  border-radius: 3px;
+  letter-spacing: 0.01em;
+}
+.fc27e-ut-badge.is-ut {
+  background: rgba(234, 88, 12, 0.92);
+  color: #fff7ed;
+  border: 1px solid rgba(253, 186, 116, 0.55);
+}
+.fc27e-ut-badge.is-trd {
+  background: rgba(2, 132, 199, 0.92);
+  color: #f0f9ff;
+  border: 1px solid rgba(125, 211, 252, 0.55);
+}
+
+.fc27e-source-tag {
+  font-size: 9px;
+  font-weight: 800;
+  padding: 0 3px;
+  border-radius: 3px;
+  color: #fff;
+  background: #475569;
+}
+.fc27e-tag-ut { background: #334155; }
+.fc27e-tag-trd { background: #0284c7; }
+.fc27e-tag-sbc { background: #b45309; }
+.fc27e-tag-obj { background: #2563eb; }
+.fc27e-tag-sp { background: #7c3aed; }
+.fc27e-tag-evo { background: #059669; }
+.fc27e-tag-dup { background: #dc2626; }
+.fc27e-tag-sto { background: #0d9488; }
+.fc27e-tag-holo { background: linear-gradient(90deg, #ec4899, #8b5cf6, #06b6d4); }
+
+.fc27e-card-locked {
+  box-shadow: 0 0 0 2px rgba(239, 68, 68, 0.85) !important;
+}
+.fc27e-card-holo {
+  box-shadow: 0 0 0 1px rgba(168, 85, 247, 0.7), 0 0 10px rgba(56, 189, 248, 0.35);
+}
+
+/* \u2500\u2500\u2500 In-page SBC Quick Action Bar \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500 */
+.fc27e-inline-sbc-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 8px;
+  margin: 6px 0;
+  border-radius: 10px;
+  background: rgba(15, 23, 42, 0.92);
+  border: 1px solid rgba(56, 189, 248, 0.32);
+  color: #f8fafc;
+  font-size: 12px;
+}
+
+/* \u2500\u2500\u2500 Floating Pill Dock \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500 */
+#fc27e-fab {
+  position: fixed;
+  right: 16px;
+  bottom: 18px;
+  z-index: 99980;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 10px 14px;
+  border: 1px solid rgba(56, 189, 248, 0.55);
+  border-radius: 999px;
+  background: linear-gradient(135deg, #0f172a, #1e293b);
+  color: #f8fafc;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang HK", "Noto Sans TC", sans-serif;
+  font-size: 13px;
+  font-weight: 700;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.42);
+  cursor: pointer;
+  user-select: none;
+  touch-action: none;
+  transition: transform 0.14s ease, box-shadow 0.14s ease;
+}
+#fc27e-fab:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 12px 28px rgba(14, 165, 233, 0.35);
+}
+#fc27e-fab .fc27e-fab-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #10b981;
+}
+
+/* \u2500\u2500\u2500 Slide-over Drawer \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500 */
+#fc27e-drawer {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 99990;
+  width: min(440px, 100vw);
+  background: #0b1120;
+  color: #e2e8f0;
+  border-left: 1px solid rgba(148, 163, 184, 0.25);
+  box-shadow: -12px 0 40px rgba(0, 0, 0, 0.55);
+  display: flex;
+  flex-direction: column;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang HK", "Noto Sans TC", sans-serif;
+  font-size: 13px;
+  transform: translateX(102%);
+  transition: transform 0.2s ease;
+}
+#fc27e-drawer.is-open {
+  transform: translateX(0);
+}
+
+.fc27e-drawer-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 12px 14px;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.2);
+  background: #0f172a;
+}
+.fc27e-brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 800;
+  font-size: 14px;
+  color: #f8fafc;
+}
+.fc27e-mode-badge {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: rgba(16, 185, 129, 0.18);
+  color: #34d399;
+  border: 1px solid rgba(16, 185, 129, 0.35);
+}
+.fc27e-mode-badge.is-mock {
+  background: rgba(245, 158, 11, 0.18);
+  color: #fbbf24;
+  border-color: rgba(245, 158, 11, 0.35);
+}
+.fc27e-version-tag {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: rgba(56, 189, 248, 0.14);
+  color: #7dd3fc;
+  border: 1px solid rgba(56, 189, 248, 0.32);
+  font-variant-numeric: tabular-nums;
+}
+
+.fc27e-tabs {
+  display: flex;
+  overflow-x: auto;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.2);
+  background: #0f172a;
+  scrollbar-width: none;
+}
+.fc27e-tabs::-webkit-scrollbar { display: none; }
+.fc27e-tab-btn {
+  flex: 0 0 auto;
+  padding: 10px 12px;
+  border: none;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: #94a3b8;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.fc27e-tab-btn.is-active {
+  color: #38bdf8;
+  border-bottom-color: #38bdf8;
+}
+
+.fc27e-drawer-body {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.fc27e-card {
+  background: #111a2e;
+  border: 1px solid rgba(148, 163, 184, 0.18);
+  border-radius: 10px;
+  padding: 10px 12px;
+}
+.fc27e-card-title {
+  font-size: 12px;
+  font-weight: 800;
+  color: #f8fafc;
+  margin-bottom: 6px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.fc27e-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 7px 11px;
+  border-radius: 8px;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  background: #1e293b;
+  color: #f8fafc;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: opacity 0.12s ease, background 0.12s ease;
+}
+.fc27e-btn:hover { background: #334155; }
+.fc27e-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+.fc27e-btn-primary {
+  background: linear-gradient(135deg, #0284c7, #0ea5e9);
+  border-color: rgba(125, 211, 252, 0.5);
+  color: #fff;
+}
+.fc27e-btn-primary:hover { background: linear-gradient(135deg, #0369a1, #0284c7); }
+.fc27e-btn-success {
+  background: linear-gradient(135deg, #059669, #10b981);
+  border-color: rgba(110, 231, 183, 0.5);
+  color: #fff;
+}
+.fc27e-btn-danger {
+  background: rgba(185, 28, 28, 0.85);
+  border-color: rgba(252, 165, 165, 0.4);
+  color: #fff;
+}
+.fc27e-btn-sm { padding: 4px 8px; font-size: 11px; border-radius: 6px; }
+
+.fc27e-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.fc27e-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.fc27e-grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+
+.fc27e-stat {
+  background: #0b1120;
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  border-radius: 8px;
+  padding: 6px 8px;
+  text-align: center;
+}
+.fc27e-stat-val { font-size: 15px; font-weight: 800; color: #f8fafc; font-variant-numeric: tabular-nums; }
+.fc27e-stat-lbl { font-size: 10px; color: #94a3b8; margin-top: 2px; }
+
+.fc27e-input, .fc27e-select, .fc27e-textarea {
+  width: 100%;
+  background: #0b1120;
+  color: #f8fafc;
+  border: 1px solid rgba(148, 163, 184, 0.3);
+  border-radius: 7px;
+  padding: 6px 8px;
+  font-size: 12px;
+  box-sizing: border-box;
+}
+
+.fc27e-toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 0;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.1);
+  font-size: 12px;
+}
+.fc27e-toggle-row:last-child { border-bottom: none; }
+
+.fc27e-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  background: rgba(148, 163, 184, 0.16);
+  color: #cbd5e1;
+}
+.fc27e-chip.is-pass { background: rgba(16, 185, 129, 0.18); color: #34d399; }
+.fc27e-chip.is-fail { background: rgba(239, 68, 68, 0.18); color: #f87171; }
+
+.fc27e-player-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: #0b1120;
+  border: 1px solid rgba(148, 163, 184, 0.14);
+  font-size: 12px;
+}
+.fc27e-player-row + .fc27e-player-row { margin-top: 5px; }
+
+.fc27e-toast {
+  position: fixed;
+  left: 50%;
+  bottom: 72px;
+  transform: translateX(-50%);
+  z-index: 99999;
+  padding: 8px 14px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.96);
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  color: #f8fafc;
+  font-size: 12px;
+  font-weight: 700;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+  pointer-events: none;
+  max-width: 90vw;
+  text-align: center;
+}
+.fc27e-toast.is-success { border-color: rgba(16, 185, 129, 0.7); color: #6ee7b7; }
+.fc27e-toast.is-error { border-color: rgba(239, 68, 68, 0.7); color: #fca5a5; }
+.fc27e-toast.is-warning { border-color: rgba(245, 158, 11, 0.7); color: #fde68a; }
+
+.fc27e-bar-track {
+  height: 8px;
+  border-radius: 999px;
+  background: #1e293b;
+  overflow: hidden;
+}
+.fc27e-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #0ea5e9, #10b981);
+  transition: width 0.25s ease;
+}
+
+.fc27e-table { width: 100%; border-collapse: collapse; font-size: 11px; }
+.fc27e-table th, .fc27e-table td {
+  padding: 4px 5px;
+  text-align: right;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+  font-variant-numeric: tabular-nums;
+}
+.fc27e-table th:first-child, .fc27e-table td:first-child { text-align: left; }
+
+/* \u2500\u2500\u2500 Live Status Banner, Spinner & Indeterminate Progress \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500 */
+@keyframes fc27e-spin {
+  to { transform: rotate(360deg); }
+}
+@keyframes fc27e-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.4; }
+}
+@keyframes fc27e-indeterminate {
+  0% { transform: translateX(-100%); width: 42%; }
+  50% { transform: translateX(70%); width: 55%; }
+  100% { transform: translateX(250%); width: 42%; }
+}
+
+.fc27e-spinner {
+  display: inline-block;
+  width: 13px;
+  height: 13px;
+  border: 2px solid rgba(56, 189, 248, 0.25);
+  border-top-color: #38bdf8;
+  border-radius: 50%;
+  animation: fc27e-spin 0.7s linear infinite;
+  flex-shrink: 0;
+}
+
+#fc27e-live-status {
+  display: none;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 14px;
+  background: rgba(14, 165, 233, 0.12);
+  border-bottom: 1px solid rgba(56, 189, 248, 0.3);
+  color: #e0f2fe;
+  font-size: 12px;
+}
+#fc27e-live-status.is-visible { display: flex; }
+#fc27e-live-status.is-done {
+  background: rgba(16, 185, 129, 0.12);
+  border-bottom-color: rgba(16, 185, 129, 0.35);
+  color: #d1fae5;
+}
+#fc27e-live-status.is-warning {
+  background: rgba(245, 158, 11, 0.14);
+  border-bottom-color: rgba(245, 158, 11, 0.4);
+  color: #fef3c7;
+}
+#fc27e-live-status.is-error {
+  background: rgba(239, 68, 68, 0.15);
+  border-bottom-color: rgba(239, 68, 68, 0.4);
+  color: #fee2e2;
+}
+
+.fc27e-live-status-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.fc27e-live-status-main {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  font-weight: 700;
+}
+.fc27e-live-status-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fc27e-live-status-time {
+  font-size: 11px;
+  color: #94a3b8;
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+.fc27e-live-stage {
+  font-size: 10px;
+  font-weight: 800;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(56, 189, 248, 0.22);
+  color: #7dd3fc;
+  flex-shrink: 0;
+}
+.fc27e-bar-fill.is-indeterminate {
+  width: 45%;
+  animation: fc27e-indeterminate 1.25s ease-in-out infinite;
+}
+
+.fc27e-inline-status {
+  display: none;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: rgba(14, 165, 233, 0.18);
+  border: 1px solid rgba(56, 189, 248, 0.4);
+  color: #bae6fd;
+  font-size: 11px;
+  font-weight: 700;
+}
+.fc27e-inline-status.is-visible { display: inline-flex; }
+
+#fc27e-fab.is-busy {
+  border-color: rgba(250, 204, 21, 0.75);
+  box-shadow: 0 8px 24px rgba(14, 165, 233, 0.45);
+}
+#fc27e-fab.is-busy .fc27e-fab-dot {
+  background: #38bdf8;
+  animation: fc27e-pulse 0.8s ease-in-out infinite;
+}
+
+.fc27e-toast.is-loading {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  border-color: rgba(56, 189, 248, 0.7);
+  color: #e0f2fe;
+}
+
+/* \u2500\u2500\u2500 Multi-Plan Selector Cards \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500 */
+.fc27e-plan-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 7px;
+}
+.fc27e-plan-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 9px;
+  border-radius: 9px;
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  background: #0b1120;
+  color: #e2e8f0;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease, transform 0.1s ease;
+}
+.fc27e-plan-card:hover {
+  border-color: rgba(56, 189, 248, 0.65);
+  background: #132038;
+}
+.fc27e-plan-card.is-selected {
+  border-color: #38bdf8;
+  background: rgba(14, 165, 233, 0.16);
+  box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.45);
+}
+.fc27e-plan-card.is-failed {
+  opacity: 0.62;
+}
+.fc27e-plan-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 800;
+}
+.fc27e-plan-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  font-size: 10px;
+  color: #94a3b8;
+  font-variant-numeric: tabular-nums;
+}
+.fc27e-plan-metrics strong { color: #f8fafc; }
+
+/* \u2500\u2500\u2500 Non-Common Rarity Badges (Card Overlay & Drawer Rows) \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500 */
+.fc27e-rarity-badge {
+  position: absolute;
+  top: 2px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 0 4px;
+  height: 15px;
+  line-height: 15px;
+  border-radius: 4px;
+  font-size: 9px;
+  font-weight: 900;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+  box-shadow: 0 2px 5px rgba(0, 0, 0, 0.55);
+  border: 1px solid rgba(255, 255, 255, 0.25);
+}
+.fc27e-rarity-badge.is-inline {
+  position: static;
+  transform: none;
+  height: auto;
+  line-height: 13px;
+  padding: 1px 4px;
+  box-shadow: none;
+}
+.fc27e-rarity-badge.is-rare {
+  background: linear-gradient(135deg, #ca8a04, #eab308);
+  color: #111827;
+  border-color: rgba(254, 240, 138, 0.8);
+}
+.fc27e-rarity-badge.is-totw {
+  background: linear-gradient(135deg, #09090b, #27272a);
+  color: #fde047;
+  border-color: rgba(250, 204, 21, 0.85);
+}
+.fc27e-rarity-badge.is-icon {
+  background: linear-gradient(135deg, #fef3c7, #f5d08a);
+  color: #451a03;
+  border-color: rgba(217, 119, 6, 0.85);
+}
+.fc27e-rarity-badge.is-hero {
+  background: linear-gradient(135deg, #06b6d4, #6366f1);
+  color: #fff;
+  border-color: rgba(165, 243, 252, 0.75);
+}
+.fc27e-rarity-badge.is-special {
+  background: linear-gradient(135deg, #a855f7, #ec4899);
+  color: #fff;
+  border-color: rgba(244, 114, 182, 0.75);
+}
+
+/* \u2500\u2500\u2500 Single-Player Swap Controls & Candidate Picker \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500 */
+.fc27e-swap-btn {
+  padding: 2px 6px;
+  border-radius: 5px;
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  background: rgba(14, 165, 233, 0.16);
+  color: #bae6fd;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 14px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+.fc27e-swap-btn:hover {
+  background: rgba(14, 165, 233, 0.32);
+  border-color: rgba(56, 189, 248, 0.85);
+  color: #fff;
+}
+.fc27e-swap-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.fc27e-swap-btn.is-active {
+  background: #0284c7;
+  color: #fff;
+  border-color: #38bdf8;
+}
+
+.fc27e-swap-picker {
+  margin: 4px 0 8px 0;
+  padding: 6px;
+  border-radius: 8px;
+  background: #080e1c;
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.fc27e-swap-picker-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 10px;
+  color: #94a3b8;
+  padding: 0 2px 2px;
+}
+.fc27e-swap-option {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 7px;
+  border-radius: 6px;
+  border: 1px solid rgba(148, 163, 184, 0.18);
+  background: #0f172a;
+  color: #e2e8f0;
+  font-size: 11px;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.12s ease, background 0.12s ease;
+}
+.fc27e-swap-option:hover {
+  border-color: #38bdf8;
+  background: #172554;
+}
+
+/* \u2500\u2500\u2500 Segmented Filter Toggle (Fodder Rarity Mode) \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500 */
+.fc27e-seg-toggle {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px;
+  padding: 3px;
+  border-radius: 8px;
+  background: #080e1c;
+  border: 1px solid rgba(148, 163, 184, 0.2);
+  margin-bottom: 8px;
+}
+.fc27e-seg-btn {
+  padding: 5px 6px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: #94a3b8;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+.fc27e-seg-btn:hover {
+  color: #e2e8f0;
+  background: rgba(56, 189, 248, 0.08);
+}
+.fc27e-seg-btn.is-active {
+  background: rgba(14, 165, 233, 0.22);
+  border-color: rgba(56, 189, 248, 0.55);
+  color: #e0f2fe;
+}
+
+/* \u2500\u2500\u2500 SBC Hub Tile Verdict Badges (UTSBCSetTileView) \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500 */
+.fc27e-sbc-tile-host {
+  position: relative !important;
+}
+.fc27e-sbc-tile-badge {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  z-index: 12;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang HK", "Noto Sans TC", sans-serif;
+  font-size: 11px;
+  font-weight: 800;
+  line-height: 16px;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  cursor: help;
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.55);
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  backdrop-filter: blur(4px);
+}
+.fc27e-sbc-tile-sub {
+  font-size: 9px;
+  font-weight: 800;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: rgba(0, 0, 0, 0.34);
+  color: inherit;
+}
+
+/* Shared 5-tier verdict color themes */
+.fc27e-sbc-tile-badge.is-must_do,
+.fc27e-verdict-pill.is-must_do {
+  background: linear-gradient(135deg, #059669, #10b981);
+  color: #ecfdf5;
+  border-color: rgba(110, 231, 183, 0.75);
+}
+.fc27e-sbc-tile-badge.is-worth_it,
+.fc27e-verdict-pill.is-worth_it {
+  background: linear-gradient(135deg, #0284c7, #0ea5e9);
+  color: #f0f9ff;
+  border-color: rgba(125, 211, 252, 0.72);
+}
+.fc27e-sbc-tile-badge.is-gamble,
+.fc27e-verdict-pill.is-gamble {
+  background: linear-gradient(135deg, #7c3aed, #db2777);
+  color: #fdf4ff;
+  border-color: rgba(244, 114, 182, 0.72);
+}
+.fc27e-sbc-tile-badge.is-situational,
+.fc27e-verdict-pill.is-situational {
+  background: rgba(51, 65, 85, 0.95);
+  color: #fde68a;
+  border-color: rgba(251, 191, 36, 0.55);
+}
+.fc27e-sbc-tile-badge.is-skip,
+.fc27e-verdict-pill.is-skip {
+  background: rgba(153, 27, 27, 0.95);
+  color: #fee2e2;
+  border-color: rgba(252, 165, 165, 0.65);
+}
+
+/* \u2500\u2500\u2500 Drawer SBC Value Verdict Card \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500 */
+.fc27e-verdict-card {
+  border-left-width: 3px;
+}
+.fc27e-verdict-card.is-must_do { border-left-color: #10b981; }
+.fc27e-verdict-card.is-worth_it { border-left-color: #0ea5e9; }
+.fc27e-verdict-card.is-gamble { border-left-color: #c026d3; }
+.fc27e-verdict-card.is-situational { border-left-color: #f59e0b; }
+.fc27e-verdict-card.is-skip { border-left-color: #ef4444; }
+
+.fc27e-verdict-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 7px;
+}
+.fc27e-verdict-head-main {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  font-size: 12px;
+  font-weight: 700;
+  color: #f8fafc;
+}
+.fc27e-verdict-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  font-size: 11px;
+  font-weight: 800;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.fc27e-verdict-score {
+  font-size: 12px;
+  font-weight: 800;
+  color: #38bdf8;
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+.fc27e-verdict-metrics {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  margin-bottom: 7px;
+}
+.fc27e-stat-val.is-free {
+  color: #34d399;
+}
+.fc27e-verdict-reward {
+  font-size: 11px;
+  color: #cbd5e1;
+  margin-bottom: 6px;
+  line-height: 1.4;
+}
+.fc27e-verdict-flags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-bottom: 6px;
+}
+.fc27e-verdict-reasons {
+  margin: 4px 0 8px 0;
+  padding-left: 16px;
+  font-size: 11px;
+  color: #cbd5e1;
+  line-height: 1.45;
+}
+.fc27e-verdict-reasons li + li {
+  margin-top: 2px;
+}
+.fc27e-ext-links {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+.fc27e-ext-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  background: rgba(15, 23, 42, 0.9);
+  color: #bae6fd;
+  font-size: 11px;
+  font-weight: 700;
+  text-decoration: none;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+.fc27e-ext-link:hover {
+  background: rgba(14, 165, 233, 0.22);
+  border-color: rgba(56, 189, 248, 0.75);
+  color: #fff;
+}
+`;
+
+  // src/index.ts
+  var SETTINGS_LS_KEY2 = "fc27_enhancer_settings_v1";
+  var STYLE_ID = "fc27e-styles";
+  function loadSettings() {
+    const merged = {
+      ...DEFAULT_SETTINGS,
+      protection: { ...DEFAULT_SETTINGS.protection }
+    };
+    const raw = safeLocalStorageGet(SETTINGS_LS_KEY2);
+    if (!raw) return merged;
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed.protection && typeof parsed.protection === "object") {
+        merged.protection = { ...merged.protection, ...parsed.protection };
+      }
+      if (typeof parsed.showCardBadges === "boolean") merged.showCardBadges = parsed.showCardBadges;
+      if (typeof parsed.enableKeyboardShortcuts === "boolean") {
+        merged.enableKeyboardShortcuts = parsed.enableKeyboardShortcuts;
+      }
+      if (typeof parsed.autoRefreshPool === "boolean") {
+        merged.autoRefreshPool = parsed.autoRefreshPool;
+      }
+      if (typeof parsed.preferStorageAndDuplicates === "boolean") {
+        merged.preferStorageAndDuplicates = parsed.preferStorageAndDuplicates;
+      }
+      if (typeof parsed.rateLimitMinDelayMs === "number") {
+        merged.rateLimitMinDelayMs = parsed.rateLimitMinDelayMs;
+      }
+      if (typeof parsed.rateLimitMaxDelayMs === "number") {
+        merged.rateLimitMaxDelayMs = parsed.rateLimitMaxDelayMs;
+      }
+      if (typeof parsed.rateLimitMaxPerMinute === "number") {
+        merged.rateLimitMaxPerMinute = parsed.rateLimitMaxPerMinute;
+      }
+    } catch {
+    }
+    return merged;
+  }
+  function bootstrapEnhancer(options = {}) {
+    const pw = getPageWindow();
+    if (pw.__FC27_ENHANCER__?.unmount) {
+      try {
+        pw.__FC27_ENHANCER__.unmount();
+      } catch {
+      }
+    }
+    injectStyles(STYLE_ID, PLUGIN_CSS);
+    const settings = loadSettings();
+    const lockManager = new LockManager(true);
+    const priceService = new PriceService();
+    void priceService.init();
+    const templateStore = new TemplateStore(true);
+    const actionQueue = new ActionQueue({
+      minDelayMs: settings.rateLimitMinDelayMs,
+      maxDelayMs: settings.rateLimitMaxDelayMs,
+      maxPerMinute: settings.rateLimitMaxPerMinute
+    });
+    const useMock = Boolean(options.forceMock || pw.__FC27_FORCE_MOCK__ || !pw.services?.Club);
+    const bridge = options.customBridge ?? (useMock ? new MockEABridge() : new RealEABridge());
+    const ui = new AppUI({
+      bridge,
+      lockManager,
+      priceService,
+      templateStore,
+      actionQueue,
+      settings,
+      onHotReload: () => {
+        const next = bootstrapEnhancer(options);
+        next.ui.openDrawer();
+      },
+      onStateChange: () => {
+        try {
+          pw.__FC27_ENHANCER_ON_CHANGE__?.();
+        } catch {
+        }
+      }
+    });
+    ui.mount();
+    let hookRetryTimer = null;
+    if (!bridge.isMock) {
+      const handlersRef = {
+        current: {
+          onRenderCard: (rootEl, item) => ui.decorateCard(rootEl, item),
+          onSBCPanelReady: (containerEl) => ui.injectInlineSBCBar(containerEl),
+          onRenderSBCTile: (rootEl, setSummary) => ui.decorateSBCTile(rootEl, setSummary),
+          onPoolMutated: (ev) => ui.handlePoolMutated(ev)
+        }
+      };
+      installEAPrototypeHooks(handlersRef);
+      let attempts = 0;
+      hookRetryTimer = setInterval(() => {
+        attempts += 1;
+        installEAPrototypeHooks(handlersRef);
+        const allReady = Boolean(
+          pw.services?.SBC && pw.services?.Item && pw.UTSBCSetTileView?.prototype && (pw.services?.Store || pw.UTStorePackEntity?.prototype)
+        );
+        if (allReady || attempts >= 8) {
+          if (hookRetryTimer) clearInterval(hookRetryTimer);
+          hookRetryTimer = null;
+        }
+      }, 2500);
+    }
+    const instance = {
+      version: PLUGIN_VERSION,
+      bridge,
+      lockManager,
+      priceService,
+      templateStore,
+      actionQueue,
+      settings,
+      ui,
+      unmount: () => {
+        if (hookRetryTimer) {
+          clearInterval(hookRetryTimer);
+          hookRetryTimer = null;
+        }
+        actionQueue.abort();
+        ui.unmount();
+      },
+      reload: () => bootstrapEnhancer(options)
+    };
+    pw.__FC27_ENHANCER__ = instance;
+    return instance;
+  }
+  if (typeof window !== "undefined" && typeof document !== "undefined") {
+    const start = () => {
+      const pw = getPageWindow();
+      if (!pw.__FC27_DISABLE_AUTO_MOUNT__) {
+        bootstrapEnhancer();
+      }
+    };
+    if (document.readyState === "loading") {
+      document.addEventListener("DOMContentLoaded", start, { once: true });
+    } else {
+      start();
+    }
+  }
+})();

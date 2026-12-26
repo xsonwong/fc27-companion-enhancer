@@ -1,0 +1,368 @@
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { JSDOM } from 'jsdom';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const minBundlePath = path.resolve(__dirname, '../dist/fc27-companion-enhancer.min.js');
+
+test('Built min bundle mounts idempotently in jsdom and runs SBC solve, Streamlined solve, Lock toggle, and duplicate move', async () => {
+  const bundleCode = await readFile(minBundlePath, 'utf8');
+  const dom = new JSDOM(`<!DOCTYPE html><html><head></head><body><div id="card-host"></div></body></html>`, {
+    runScripts: 'dangerously',
+    url: 'https://www.ea.com/ea-sports-fc/ultimate-team/web-app/',
+  });
+
+  const win = dom.window as unknown as Window & typeof globalThis & Record<string, any>;
+  win.__FC27_FORCE_MOCK__ = true;
+  if (win.document.readyState === 'loading') {
+    await new Promise<void>((r) => win.document.addEventListener('DOMContentLoaded', () => r(), { once: true }));
+  }
+
+  // Execute twice to verify Bookmarklet idempotency (must not duplicate FAB or Drawer)
+  win.eval(bundleCode);
+  win.eval(bundleCode);
+
+  assert.equal(win.document.querySelectorAll('#fc27e-fab').length, 1);
+  assert.equal(win.document.querySelectorAll('#fc27e-drawer').length, 1);
+
+  const api = win.__FC27_ENHANCER__;
+  assert.ok(api);
+  assert.equal(api.bridge.isMock, true);
+
+  // Card decoration + explicit UT/TRD badge check + lock toggle
+  const cardHost = win.document.getElementById('card-host')!;
+  const inv = await api.bridge.getAllInventory();
+  const storageCard = inv.find((p: any) => p.isStorage)!;
+  api.ui.decorateCard(cardHost, storageCard);
+  api.ui.decorateCard(cardHost, storageCard); // idempotent re-render
+  assert.equal(cardHost.querySelectorAll('.fc27e-card-overlay').length, 1);
+  // Even for STO cards, explicit UT badge must be rendered
+  const utBadge = cardHost.querySelector('.fc27e-ut-badge') as HTMLElement;
+  assert.ok(utBadge && utBadge.classList.contains('is-ut') && utBadge.textContent?.includes('UT'));
+  assert.equal(cardHost.dataset.tradeable, 'false');
+
+  const tradeableCard = inv.find((p: any) => p.isTradeable)!;
+  const trdHost = win.document.createElement('div');
+  win.document.body.appendChild(trdHost);
+  api.ui.decorateCard(trdHost, tradeableCard);
+  const trdBadge = trdHost.querySelector('.fc27e-ut-badge') as HTMLElement;
+  assert.ok(trdBadge && trdBadge.classList.contains('is-trd') && trdBadge.textContent?.includes('TRD'));
+  assert.equal(trdHost.dataset.tradeable, 'true');
+
+  // Verify non-Common card overlay badges: Common hidden, Rare/Icon/Special visible
+  const commonCard = inv.find(
+    (p: any) =>
+      p.rarityId === 0 &&
+      !p.isSpecial &&
+      !p.isIcon &&
+      !p.isHero &&
+      p.holographic === 'none' &&
+      !['EVO', 'SBC', 'OBJ', 'SP'].includes(p.sourceTag)
+  )!;
+  const rareCard = inv.find((p: any) => p.rarityId === 1 && !p.isSpecial && !p.isIcon && !p.isHero)!;
+  const specialCard = inv.find((p: any) => p.isSpecial || p.isIcon || p.isHero)!;
+  assert.ok(commonCard && rareCard && specialCard, 'Mock inventory should include Common, Rare, and Special cards');
+
+  const commonHost = win.document.createElement('div');
+  win.document.body.appendChild(commonHost);
+  api.ui.decorateCard(commonHost, commonCard);
+  assert.equal(commonHost.dataset.nonCommon, 'false');
+  assert.equal((commonHost.querySelector('.fc27e-rarity-badge') as HTMLElement).style.display, 'none');
+
+  const rareHost = win.document.createElement('div');
+  win.document.body.appendChild(rareHost);
+  api.ui.decorateCard(rareHost, rareCard);
+  assert.equal(rareHost.dataset.nonCommon, 'true');
+  const rareEl = rareHost.querySelector('.fc27e-rarity-badge') as HTMLElement;
+  assert.equal(rareEl.style.display, '');
+  assert.equal(rareEl.textContent, '★RARE');
+
+  const specHost = win.document.createElement('div');
+  win.document.body.appendChild(specHost);
+  api.ui.decorateCard(specHost, specialCard);
+  assert.equal(specHost.dataset.nonCommon, 'true');
+  const specEl = specHost.querySelector('.fc27e-rarity-badge') as HTMLElement;
+  assert.equal(specEl.style.display, '');
+  assert.ok(specEl.textContent && specEl.textContent.length > 0);
+
+  const sampleCard = inv.find((p: any) => p.id === 1105)!;
+  api.ui.decorateCard(cardHost, sampleCard);
+  const lockBtn = cardHost.querySelector('.fc27e-lock-btn') as HTMLButtonElement;
+  lockBtn.click();
+  assert.equal(api.lockManager.isLocked(sampleCard), true);
+
+  // Traditional SBC multi-plan one-click solve
+  const tradRes = await api.ui.handleSolveCurrent('complete');
+  assert.ok(tradRes && tradRes.success === true);
+  assert.ok(!tradRes.squad.some((p: any) => p?.id === sampleCard.id));
+
+  // Verify Drawer shows 6 plan cards and clicking no_storage switches cleanly
+  api.ui.openDrawer('sbc');
+  await new Promise((r) => setTimeout(r, 20));
+  const planCards = win.document.querySelectorAll('.fc27e-plan-card');
+  assert.equal(planCards.length, 6);
+  const noStorageBtn = win.document.querySelector('[data-plan-id="no_storage"]') as HTMLButtonElement;
+  assert.ok(noStorageBtn);
+  noStorageBtn.click();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.ok(win.document.querySelector('[data-plan-id="no_storage"]')?.classList.contains('is-selected'));
+
+  // Verify Drawer renders inline non-Common rarity badges on solved squad rows
+  assert.ok(
+    win.document.querySelectorAll('#fc27e-drawer .fc27e-rarity-badge.is-inline').length > 0,
+    'Drawer SBC squad rows should display inline non-Common rarity badges'
+  );
+
+  // Verify 1-click single-player swap ([data-swap-slot="1"]) swaps ONLY slot 1 and preserves compliance
+  const beforeSwapChallenge = await api.bridge.getCurrentChallenge();
+  const beforeSquadIds = beforeSwapChallenge.existingPlayers.map((p: any) => p?.id ?? null);
+  const swapSlotBtn = win.document.querySelector('[data-swap-slot="1"]') as HTMLButtonElement;
+  assert.ok(swapSlotBtn, 'Expected 1-click swap button on slot 1');
+  swapSlotBtn.click();
+  await new Promise((r) => setTimeout(r, 40));
+  const afterSwapChallenge = await api.bridge.getCurrentChallenge();
+  const afterSquadIds = afterSwapChallenge.existingPlayers.map((p: any) => p?.id ?? null);
+  assert.notEqual(afterSquadIds[1], beforeSquadIds[1], 'Slot 1 should swap to a different player');
+  for (let i = 0; i < 11; i++) {
+    if (i === 1) continue;
+    assert.equal(afterSquadIds[i], beforeSquadIds[i], `Slot ${i} must stay untouched on single-slot swap`);
+  }
+  // Because active plan is no_storage, swapped player must also NOT be from storage
+  assert.equal(afterSwapChallenge.existingPlayers[1].isStorage, false);
+
+  // Verify candidate picker dropdown ([data-pick-slot="4"]) opens and selects an exact player
+  const pickSlotBtn = win.document.querySelector('[data-pick-slot="4"]') as HTMLButtonElement;
+  assert.ok(pickSlotBtn, 'Expected candidate picker button on slot 4');
+  pickSlotBtn.click();
+  await new Promise((r) => setTimeout(r, 30));
+  const pickerOption = win.document.querySelector('[data-pick-trad-slot="4"]') as HTMLButtonElement;
+  assert.ok(pickerOption, 'Expected inline swap candidate options for slot 4');
+  const expectedPickedId = Number(pickerOption.dataset.pickTradId);
+  pickerOption.click();
+  await new Promise((r) => setTimeout(r, 40));
+  const afterPickChallenge = await api.bridge.getCurrentChallenge();
+  assert.equal(afterPickChallenge.existingPlayers[4]?.id, expectedPickedId);
+  assert.equal(win.document.querySelector('.fc27e-swap-picker'), null, 'Picker should close after selection');
+
+  // Verify load-bearing slot fallback: clicking swap on slot 0 auto-opens picker with exclude-and-rebalance button
+  const slot0BeforeExclude = afterPickChallenge.existingPlayers[0]?.id;
+  const swapSlot0Btn = win.document.querySelector('[data-swap-slot="0"]') as HTMLButtonElement;
+  assert.ok(swapSlot0Btn);
+  swapSlot0Btn.click();
+  await new Promise((r) => setTimeout(r, 30));
+  const excludeBtn = win.document.querySelector('[data-exclude-slot="0"]') as HTMLButtonElement;
+  if (excludeBtn) {
+    excludeBtn.click();
+    await new Promise((r) => setTimeout(r, 250));
+    const afterExcludeChallenge = await api.bridge.getCurrentChallenge();
+    assert.ok(
+      !afterExcludeChallenge.existingPlayers.some((p: any) => p?.id === slot0BeforeExclude),
+      'Excluded player should no longer appear in the rebalanced squad'
+    );
+  }
+
+  // Switch to FC 27 Streamlined SBC, solve multi-plan, and test single-item swap before submit
+  await api.bridge.selectChallenge('streamlined-potm');
+  const streamRes = await api.ui.handleSolveCurrent('complete');
+  assert.ok(streamRes && streamRes.success === true);
+  assert.ok(streamRes.selectedItems.length > 0);
+  await new Promise((r) => setTimeout(r, 20));
+  const streamSlot0LabelBefore = win.document
+    .querySelector('[data-stream-slot="0"] > span')
+    ?.textContent?.trim();
+  const swapStreamBtn = win.document.querySelector('[data-swap-stream="0"]') as HTMLButtonElement;
+  assert.ok(swapStreamBtn, 'Expected 1-click swap button on streamlined item 0');
+  swapStreamBtn.click();
+  await new Promise((r) => setTimeout(r, 30));
+  const streamSlot0LabelAfter = win.document
+    .querySelector('[data-stream-slot="0"] > span')
+    ?.textContent?.trim();
+  assert.ok(streamSlot0LabelBefore && streamSlot0LabelAfter);
+  assert.notEqual(streamSlot0LabelAfter, streamSlot0LabelBefore, 'Streamlined item 0 should swap to a new card');
+  await api.ui.handleSubmitStreamlined();
+  const updatedChallenge = await api.bridge.getCurrentChallenge();
+  assert.ok(updatedChallenge.currentScore >= updatedChallenge.targetScore);
+
+  // Unassigned duplicate move + smart organize to Club with fast delay for test
+  api.settings.rateLimitMinDelayMs = 0;
+  api.settings.rateLimitMaxDelayMs = 0;
+  api.actionQueue.updateOptions({ minDelayMs: 0, maxDelayMs: 0 });
+  const beforeUnassigned = (await api.bridge.getUnassignedPlayers()).length;
+  assert.ok(beforeUnassigned > 0);
+  const beforeSyncCount = api.bridge.syncMainViewCount;
+  await api.ui.handleOrganizeUnassigned('duplicates_to_storage');
+  const afterDupMove = (await api.bridge.getUnassignedPlayers()).length;
+  assert.ok(afterDupMove < beforeUnassigned);
+  assert.equal(api.bridge.syncMainViewCount, beforeSyncCount + 1);
+  assert.deepEqual(
+    Array.from(api.bridge.syncMainViewHistory.at(-1)?.movedDestinations ?? []),
+    ['storage']
+  );
+
+  // Now move remaining new unassigned card (3004 M. Merino) to Club and verify live Club syncMainView fires
+  await api.ui.handleOrganizeUnassigned('smart_organize');
+  assert.equal((await api.bridge.getUnassignedPlayers()).length, 0);
+  assert.ok(
+    api.bridge.syncMainViewHistory.some(
+      (h: any) => Array.isArray(h.movedDestinations) && h.movedDestinations.includes('club')
+    ),
+    'Moving cards to Club must trigger live syncMainView for club destination'
+  );
+
+  // Verify live status banner + Fodder tab render
+  const liveBanner = win.document.getElementById('fc27e-live-status');
+  assert.ok(liveBanner);
+  assert.ok(liveBanner.classList.contains('is-visible'));
+  assert.ok(liveBanner.textContent && liveBanner.textContent.length > 0);
+
+  // Verify locking/unlocking from Drawer immediately updates visible card overlays on main page
+  assert.equal(cardHost.classList.contains('fc27e-card-locked'), true);
+  api.lockManager.toggleLock(sampleCard);
+  assert.equal(cardHost.classList.contains('fc27e-card-locked'), false);
+  assert.equal(cardHost.querySelector('.fc27e-lock-btn')?.textContent, '🔓');
+
+  api.ui.openDrawer('fodder');
+  await new Promise((r) => setTimeout(r, 30));
+  const drawerEl = win.document.getElementById('fc27e-drawer')!;
+  assert.ok(drawerEl.innerHTML.includes('評分段明細'));
+  const stdBtn = drawerEl.querySelector('[data-fodder-mode="standard_gsb"]') as HTMLButtonElement;
+  const commonBtn = drawerEl.querySelector('[data-fodder-mode="common_only"]') as HTMLButtonElement;
+  assert.ok(stdBtn && stdBtn.classList.contains('is-active'));
+  assert.ok(commonBtn && !commonBtn.classList.contains('is-active'));
+  const stdUnlocked = Number(drawerEl.querySelector('.fc27e-stat-val')?.textContent ?? 0);
+  assert.ok(drawerEl.textContent?.includes('特殊卡'));
+
+  commonBtn.click();
+  const commonBtnAfter = drawerEl.querySelector('[data-fodder-mode="common_only"]') as HTMLButtonElement;
+  assert.ok(commonBtnAfter && commonBtnAfter.classList.contains('is-active'));
+  const commonUnlocked = Number(drawerEl.querySelector('.fc27e-stat-val')?.textContent ?? 0);
+  assert.ok(commonUnlocked < stdUnlocked, 'Common-only mode must exclude Rare gold fodder cards');
+  assert.ok(drawerEl.textContent?.includes('非Common'));
+
+  // Switch back to standard_gsb
+  (drawerEl.querySelector('[data-fodder-mode="standard_gsb"]') as HTMLButtonElement).click();
+  assert.equal(Number(drawerEl.querySelector('.fc27e-stat-val')?.textContent ?? 0), stdUnlocked);
+
+  // Verify SBC Hub Tile verdict badge decoration (idempotent + reacts to showCardBadges toggle)
+  const sbcTileEl = win.document.createElement('div');
+  sbcTileEl.className = 'ut-sbc-set-tile-view';
+  win.document.body.appendChild(sbcTileEl);
+  const dailyGoldTile = {
+    id: 'set-daily-gold',
+    name: 'Daily Gold Upgrade',
+    description: '每日金卡升級',
+    challengesCount: 1,
+    challengesCompletedCount: 0,
+    repeatable: true,
+    timesCompleted: 0,
+    awards: [{ kind: 'pack', label: 'Daily Gold Upgrade Pack', isTradeable: false, isGroupReward: true }],
+  };
+  api.ui.decorateSBCTile(sbcTileEl, dailyGoldTile);
+  api.ui.decorateSBCTile(sbcTileEl, dailyGoldTile); // idempotent re-render
+  assert.equal(sbcTileEl.querySelectorAll('.fc27e-sbc-tile-badge').length, 1);
+  const tileBadge = sbcTileEl.querySelector('.fc27e-sbc-tile-badge') as HTMLElement;
+  assert.equal(tileBadge.dataset.sbcVerdict, 'must_do');
+  assert.ok(tileBadge.textContent?.includes('必做'));
+  assert.ok(tileBadge.title.includes('Daily Gold Upgrade'));
+
+  // Verify autoRefreshPool, showCardBadges, version badge & 1-click GitHub auto-update link in Pack & Settings tab
+  assert.equal(api.settings.autoRefreshPool, true);
+  api.ui.openDrawer('pack');
+  await new Promise((r) => setTimeout(r, 30));
+  const versionPill = win.document.querySelector('[data-el="plugin-version"]') as HTMLElement;
+  assert.equal(versionPill?.textContent?.trim(), `v${api.version}`);
+  const updateLink = win.document.querySelector('[data-el="btn-check-update"]') as HTMLAnchorElement;
+  assert.ok(updateLink?.href.includes('raw.githubusercontent.com/xsonwong/fc27-companion-enhancer/main/dist/fc27-companion-enhancer.user.js'));
+  assert.equal(updateLink?.target, '_blank');
+  const metaCode = await readFile(path.resolve('dist/fc27-companion-enhancer.meta.js'), 'utf8');
+  const userCode = await readFile(path.resolve('dist/fc27-companion-enhancer.user.js'), 'utf8');
+  assert.ok(metaCode.includes(`@version      ${api.version}`));
+  assert.ok(metaCode.includes('@updateURL    https://raw.githubusercontent.com/xsonwong/fc27-companion-enhancer/main/dist/fc27-companion-enhancer.meta.js'));
+  assert.ok(metaCode.includes('@downloadURL  https://raw.githubusercontent.com/xsonwong/fc27-companion-enhancer/main/dist/fc27-companion-enhancer.user.js'));
+  assert.ok(userCode.startsWith(metaCode));
+  const autoRefreshCheckbox = win.document.querySelector('[data-s="autoRefreshPool"]') as HTMLInputElement;
+  assert.ok(autoRefreshCheckbox && autoRefreshCheckbox.checked === true);
+  const showBadgesCheckbox = win.document.querySelector('[data-s="showCardBadges"]') as HTMLInputElement;
+  assert.ok(showBadgesCheckbox && showBadgesCheckbox.checked === true);
+  showBadgesCheckbox.checked = false;
+  showBadgesCheckbox.dispatchEvent(new win.Event('change'));
+  assert.equal(cardHost.querySelector('.fc27e-card-overlay'), null, 'Turning off badges hides visible overlays immediately');
+  assert.equal(sbcTileEl.querySelector('.fc27e-sbc-tile-badge'), null, 'Turning off badges hides SBC Hub tile badges immediately');
+  showBadgesCheckbox.checked = true;
+  showBadgesCheckbox.dispatchEvent(new win.Event('change'));
+  assert.ok(cardHost.querySelector('.fc27e-card-overlay'), 'Turning on badges restores visible overlays immediately');
+  assert.ok(sbcTileEl.querySelector('.fc27e-sbc-tile-badge'), 'Turning on badges restores SBC Hub tile badges immediately');
+
+  // Verify SBC Verdict Card renders pre-solve & updates live personal cash cost post-solve + external links
+  await api.bridge.selectChallenge('trad-84-hybrid');
+  api.ui.openDrawer('sbc');
+  await new Promise((r) => setTimeout(r, 20));
+  const verdictPre = win.document.querySelector('[data-el="sbc-verdict-card"]') as HTMLElement;
+  assert.ok(verdictPre, 'Drawer SBC tab must display verdict card before solving');
+  assert.ok(verdictPre.querySelector('[data-el="verdict-pill"]')?.textContent);
+  assert.ok(verdictPre.querySelector('[data-el="verdict-cash"]')?.textContent?.includes('待求解'));
+  const futggLink = verdictPre.querySelector('[data-ext-link="futgg"]') as HTMLAnchorElement;
+  const futbinLink = verdictPre.querySelector('[data-ext-link="futbin"]') as HTMLAnchorElement;
+  assert.ok(futggLink?.href.includes('fut.gg/sbc/'));
+  assert.equal(futggLink?.target, '_blank');
+  assert.ok(futbinLink?.href.includes('futbin.com/squad-building-challenges'));
+  assert.equal(futbinLink?.target, '_blank');
+
+  await api.ui.handleSolveCurrent('complete');
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(win.document.querySelectorAll('.fc27e-plan-card').length, 6);
+  // Switch to untradeable_only plan and confirm personal cash outlay becomes 0 金幣 (.is-free)
+  await api.ui.handleSelectPlan('untradeable_only');
+  await new Promise((r) => setTimeout(r, 20));
+  const cashAfterUt = win.document.querySelector('[data-el="verdict-cash"]') as HTMLElement;
+  assert.ok(cashAfterUt?.classList.contains('is-free'), '100% untradeable solution must highlight 0 金幣');
+  assert.ok(cashAfterUt?.textContent?.includes('0 金幣'));
+
+  api.ui.setAutoRefreshTimings({ sbcSubmitMs: 20, packOpenMs: 30, itemMoveMs: 30, minGapMs: 0 });
+  let inventoryFetchCount = 0;
+  const origGetAll = api.bridge.getAllInventory.bind(api.bridge);
+  api.bridge.getAllInventory = async (onProgress?: any, forceRefresh?: boolean) => {
+    inventoryFetchCount += 1;
+    return origGetAll(onProgress, forceRefresh);
+  };
+
+  const countBeforeSubmit = (await origGetAll()).length;
+  api.ui.handlePoolMutated({
+    reason: 'sbc_submit',
+    removedIds: [1101, 1102],
+    label: 'SBC 已提交（消耗 2 張卡），正在自動刷新卡池...',
+  });
+  // Old plans cleared immediately upon SBC submit
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal(win.document.querySelectorAll('.fc27e-plan-card').length, 0);
+
+  // Wait for debounced auto-refresh to complete
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(inventoryFetchCount, 1);
+  const syncAfterSbc = api.ui.getPoolSyncState();
+  assert.equal(syncAfterSbc.poolStale, false);
+  assert.equal(syncAfterSbc.lastPoolCount, countBeforeSubmit - 2);
+  assert.ok(win.document.getElementById('fc27e-live-status')!.textContent!.includes('SBC 提交後卡池已自動更新'));
+
+  // Verify pack_open followed rapidly by item_move coalesces into ONE single auto-refresh
+  inventoryFetchCount = 0;
+  api.ui.handlePoolMutated({
+    reason: 'pack_open',
+    label: '開包完成，正在自動刷新卡池...',
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  api.ui.handlePoolMutated({
+    reason: 'item_move',
+    label: '卡片移動完成，正在自動刷新卡池...',
+  });
+  await new Promise((r) => setTimeout(r, 70));
+  assert.equal(inventoryFetchCount, 1);
+  assert.equal(api.ui.getPoolSyncState().poolStale, false);
+
+  api.unmount();
+  assert.equal(sbcTileEl.querySelector('.fc27e-sbc-tile-badge'), null, 'unmount must remove SBC Hub tile badges');
+  dom.window.close();
+});
