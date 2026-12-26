@@ -129,6 +129,10 @@ export function bootstrapEnhancer(options: { forceMock?: boolean; customBridge?:
         onRenderCard: (rootEl: HTMLElement, item: import('./types').NormalizedPlayerItem) =>
           ui.decorateCard(rootEl, item),
         onSBCPanelReady: (containerEl: HTMLElement) => ui.injectInlineSBCBar(containerEl),
+        onPackResultsReady: (
+          containerEl: HTMLElement,
+          stats?: { totalCount?: number; duplicateCount?: number; hasItems: boolean }
+        ) => ui.injectInlinePackBar(containerEl, stats),
         onRenderSBCTile: (rootEl: HTMLElement, setSummary: import('./types').SBCSetSummary) =>
           ui.decorateSBCTile(rootEl, setSummary),
         onPoolMutated: (ev: import('./types').PoolMutationEvent) => ui.handlePoolMutated(ev),
@@ -145,6 +149,7 @@ export function bootstrapEnhancer(options: { forceMock?: boolean; customBridge?:
         pw.services?.SBC &&
           pw.services?.Item &&
           pw.UTSBCSetTileView?.prototype &&
+          pw.UTUnassignedItemsView?.prototype &&
           (pw.services?.Store || pw.UTStorePackEntity?.prototype)
       );
       if (allReady || attempts >= 8) {

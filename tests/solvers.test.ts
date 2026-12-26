@@ -1783,6 +1783,110 @@ test('RealEABridge incremental cache: 0ms warm fast-path, Unassigned-only pack r
   }
 });
 
+test('EA Pack Results / Unassigned hooks fire onPackResultsReady idempotently with player/duplicate stats and clear when empty', () => {
+  const origWindow = (globalThis as Record<string, unknown>).window;
+  const calls: Array<{ root: any; stats: any }> = [];
+
+  const packItems = [
+    { id: 1, isPlayer: () => true, isDuplicate: () => false },
+    { id: 2, isPlayer: () => true, isDuplicate: () => true },
+    { id: 3, isPlayer: () => true, isDuplicate: () => true },
+    { id: 4, isPlayer: () => false, isDuplicate: () => false }, // consumable ignored in player count
+  ];
+
+  const mainRoot = { tagName: 'DIV', isConnected: true };
+  const modalRoot = { tagName: 'DIV', isConnected: true };
+
+  class MockUnassignedView {
+    public sections: any[] = [{ items: packItems }];
+    getRealElement() {
+      return mainRoot;
+    }
+    renderSection() {
+      return mainRoot;
+    }
+  }
+
+  class MockUnassignedCtrl {
+    public viewmodel: any = { items: packItems, length: packItems.length };
+    public view = new MockUnassignedView();
+    getView() {
+      return this.view;
+    }
+    renderView() {
+      return this.view;
+    }
+  }
+
+  class MockStoreRevealModal {
+    public viewmodel: any = { items: packItems.slice(0, 2), length: 2 };
+    getRootElement() {
+      return modalRoot;
+    }
+    render() {
+      return modalRoot;
+    }
+  }
+
+  const mountedCtrl = new MockUnassignedCtrl();
+
+  const fakeWin: Record<string, any> = {
+    UTUnassignedItemsView: MockUnassignedView,
+    UTUnassignedItemsViewController: MockUnassignedCtrl,
+    UTStoreRevealModalListView: MockStoreRevealModal,
+    getAppMain: () => ({
+      getRootViewController: () => ({
+        currentController: mountedCtrl,
+      }),
+    }),
+  };
+
+  (globalThis as Record<string, unknown>).window = fakeWin;
+  try {
+    const handlersRef = {
+      current: {
+        onRenderCard: () => {},
+        onSBCPanelReady: () => {},
+        onPackResultsReady: (root: any, stats: any) => {
+          calls.push({ root, stats });
+        },
+      },
+    };
+
+    // First install detects already-mounted Pack Results screen immediately
+    installEAPrototypeHooks(handlersRef);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].root, mainRoot);
+    assert.deepEqual(calls[0].stats, { totalCount: 3, duplicateCount: 2, hasItems: true });
+
+    // Second install stays strictly idempotent on prototype hooks
+    calls.length = 0;
+    installEAPrototypeHooks(handlersRef);
+    calls.length = 0;
+
+    // 1. renderSection fires ONCE with exact counts
+    mountedCtrl.view.renderSection();
+    assert.equal(calls.length, 1);
+    assert.deepEqual(calls[0].stats, { totalCount: 3, duplicateCount: 2, hasItems: true });
+
+    // 2. renderView with 0 remaining items fires hasItems: false so bar auto-removes
+    mountedCtrl.viewmodel = { items: [], length: 0 };
+    mountedCtrl.renderView();
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1].stats.hasItems, false);
+
+    // 3. Store Reveal Modal render fires onPackResultsReady cleanly
+    const modal = new MockStoreRevealModal();
+    modal.render();
+    assert.equal(calls.length, 3);
+    assert.equal(calls[2].root, modalRoot);
+    assert.deepEqual(calls[2].stats, { totalCount: 2, duplicateCount: 1, hasItems: true });
+  } finally {
+    if (origWindow === undefined) delete (globalThis as Record<string, unknown>).window;
+    else (globalThis as Record<string, unknown>).window = origWindow;
+  }
+});
+
 
 
 

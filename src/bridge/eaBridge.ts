@@ -1980,6 +1980,10 @@ function collectMountedControllers(pw: any): any[] {
 export interface CardHookHandlers {
   onRenderCard: (rootEl: HTMLElement, item: NormalizedPlayerItem) => void;
   onSBCPanelReady: (containerEl: HTMLElement) => void;
+  onPackResultsReady?: (
+    containerEl: HTMLElement,
+    stats?: { totalCount?: number; duplicateCount?: number; hasItems: boolean }
+  ) => void;
   onRenderSBCTile?: (rootEl: HTMLElement, setSummary: SBCSetSummary) => void;
   onPoolMutated?: (event: PoolMutationEvent) => void;
 }
@@ -2357,6 +2361,159 @@ export function installEAPrototypeHooks(handlersRef: { current: CardHookHandlers
       }
       return res;
     });
+  }
+
+  // 1b. Pack Results / Unassigned main-screen quick action overlay hooks
+  const inspectPackStats = (
+    viewOrCtrl: any,
+    root: HTMLElement
+  ): { totalCount?: number; duplicateCount?: number; hasItems: boolean } => {
+    const rawList: any[] = [];
+    const seen = new Set<any>();
+    const addItems = (arr: any) => {
+      if (!Array.isArray(arr)) return;
+      for (const entry of arr) {
+        const it = entry?._item ?? entry?.item ?? entry;
+        if (!it || typeof it !== 'object' || seen.has(it)) continue;
+        seen.add(it);
+        rawList.push(it);
+      }
+    };
+
+    const vm = viewOrCtrl?.viewmodel ?? viewOrCtrl?._viewmodel ?? safeCall(viewOrCtrl, 'getViewModel');
+    addItems(safeCall(vm, 'getItems') ?? vm?.items ?? vm?._items ?? vm?._collection);
+
+    const sections = viewOrCtrl?.sections ?? viewOrCtrl?._sections;
+    if (Array.isArray(sections)) {
+      for (const sec of sections) {
+        addItems(
+          sec?.items ??
+            sec?._items ??
+            sec?.data ??
+            sec?._data ??
+            safeCall(sec, 'getItems')
+        );
+      }
+    }
+
+    if (rawList.length > 0) {
+      const players = rawList.filter((it) =>
+        typeof it.isPlayer === 'function' ? Boolean(safeCall(it, 'isPlayer')) : true
+      );
+      const dupCount = players.filter((it) =>
+        typeof it.isDuplicate === 'function'
+          ? Boolean(safeCall(it, 'isDuplicate'))
+          : Boolean((Number(it.duplicateId) || 0) > 0 || it.isDuplicate === true)
+      ).length;
+      return {
+        totalCount: players.length,
+        duplicateCount: dupCount,
+        hasItems: rawList.length > 0,
+      };
+    }
+
+    const domItems =
+      typeof root?.querySelectorAll === 'function'
+        ? root.querySelectorAll('.listFUTItem').length
+        : 0;
+    const vmLen = typeof vm?.length === 'number' ? vm.length : 0;
+    const secLen = Array.isArray(sections) ? sections.length : 0;
+    const totalCount = domItems > 0 ? domItems : vmLen > 0 ? vmLen : undefined;
+    return {
+      totalCount,
+      hasItems: Boolean((totalCount && totalCount > 0) || secLen > 0),
+    };
+  };
+
+  const notifyPackContainer = (viewOrCtrl: any, rootEl: HTMLElement | null | undefined) => {
+    if (!rootEl) return;
+    const stats = inspectPackStats(viewOrCtrl, rootEl);
+    pw.__FC27E_HOOK_HANDLERS__?.current?.onPackResultsReady?.(rootEl, stats);
+  };
+
+  if (pw.UTUnassignedItemsView?.prototype) {
+    hookOnce(
+      pw.UTUnassignedItemsView.prototype,
+      'renderSection',
+      (orig) =>
+        function (this: any, ...args: any[]) {
+          const res = orig.apply(this, args);
+          try {
+            const root =
+              safeCall(this, 'getRealElement') ||
+              safeCall(this, 'getRootElement') ||
+              this.__root;
+            notifyPackContainer(this, root);
+          } catch {
+            // Never break EA Unassigned / Pack Result rendering
+          }
+          return res;
+        }
+    );
+  }
+
+  if (pw.UTUnassignedItemsViewController?.prototype) {
+    hookOnce(
+      pw.UTUnassignedItemsViewController.prototype,
+      'renderView',
+      (orig) =>
+        function (this: any, ...args: any[]) {
+          const res = orig.apply(this, args);
+          try {
+            const view = safeCall(this, 'getView') ?? this._view;
+            const root =
+              safeCall(view, 'getRealElement') ||
+              safeCall(view, 'getRootElement') ||
+              view?.__root;
+            notifyPackContainer(this, root);
+          } catch {
+            // ignore
+          }
+          return res;
+        }
+    );
+  }
+
+  if (pw.UTStoreRevealModalListView?.prototype) {
+    hookOnce(
+      pw.UTStoreRevealModalListView.prototype,
+      'render',
+      (orig) =>
+        function (this: any, ...args: any[]) {
+          const res = orig.apply(this, args);
+          try {
+            const root =
+              safeCall(this, 'getRealElement') ||
+              safeCall(this, 'getRootElement') ||
+              this.__root;
+            notifyPackContainer(this, root);
+          } catch {
+            // ignore
+          }
+          return res;
+        }
+    );
+  }
+
+  // If user loads/reloads plugin while already on Pack Results / Unassigned screen, inject immediately
+  try {
+    for (const ctrl of collectMountedControllers(pw)) {
+      const clsName = String(ctrl?.className ?? ctrl?.constructor?.name ?? '');
+      const isUnassigned =
+        (pw.UTUnassignedItemsViewController && ctrl instanceof pw.UTUnassignedItemsViewController) ||
+        (/UnassignedItemsViewController/i.test(clsName) && !/Split/i.test(clsName));
+      if (!isUnassigned) continue;
+      const view = safeCall(ctrl, 'getView') ?? ctrl._view;
+      const root =
+        safeCall(view, 'getRealElement') ||
+        safeCall(view, 'getRootElement') ||
+        view?.__root;
+      if (root) {
+        notifyPackContainer(ctrl, root);
+      }
+    }
+  } catch {
+    // ignore
   }
 
   // 2. SBC Submission hooks (Traditional & FC 27 Streamlined / One-Click SBC)

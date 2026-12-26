@@ -1,4 +1,4 @@
-export const PLUGIN_VERSION = '1.3.1';
+export const PLUGIN_VERSION = '1.3.2';
 export const REPO_HOMEPAGE_URL = 'https://github.com/xsonwong/fc27-companion-enhancer';
 export const USERSCRIPT_DOWNLOAD_URL =
   'https://raw.githubusercontent.com/xsonwong/fc27-companion-enhancer/main/dist/fc27-companion-enhancer.user.js';

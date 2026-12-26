@@ -128,7 +128,7 @@ export const PLUGIN_CSS = `
   box-shadow: 0 0 0 1px rgba(168, 85, 247, 0.7), 0 0 10px rgba(56, 189, 248, 0.35);
 }
 
-/* ─── In-page SBC Quick Action Bar ─────────────────────────────────────────── */
+/* ─── In-page SBC & Pack Results Quick Action Bars ─────────────────────────── */
 .fc27e-inline-sbc-bar {
   display: flex;
   flex-wrap: wrap;
@@ -140,6 +140,45 @@ export const PLUGIN_CSS = `
   border: 1px solid rgba(56, 189, 248, 0.32);
   color: #f8fafc;
   font-size: 12px;
+}
+
+.fc27e-inline-pack-bar {
+  position: sticky;
+  top: 0;
+  z-index: 25;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+  margin: 0 0 8px 0;
+  border-radius: 10px;
+  background: rgba(11, 17, 32, 0.95);
+  backdrop-filter: blur(8px);
+  border: 1px solid rgba(16, 185, 129, 0.42);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+  color: #f8fafc;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang HK", "Noto Sans TC", sans-serif;
+  font-size: 12px;
+}
+.fc27e-inline-pack-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 800;
+  color: #a7f3d0;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(16, 185, 129, 0.16);
+  border: 1px solid rgba(16, 185, 129, 0.35);
+  white-space: nowrap;
+}
+.fc27e-inline-pack-bar [data-act="abort"] {
+  display: none;
+}
+.fc27e-inline-pack-bar [data-act="abort"].is-visible {
+  display: inline-flex;
 }
 
 /* ─── Floating Pill Dock ───────────────────────────────────────────────────── */

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FC 27 Companion Enhancer (SBC 一鍵填陣 / fut.to 卡面增強)
 // @namespace    https://github.com/xsonwong/fc27-companion-enhancer
-// @version      1.3.1
+// @version      1.3.2
 // @description  EA SPORTS FC 27 Web App / Companion 插件：支援傳統 11 人及 FC 27 Streamlined 分數制一鍵 SBC、SBC 性價比「值唔值得做」評級與 FUT.GG/FUTBIN 快速查評、條件模板、卡面價格/Meta 徽章、Holographic/主力防呆鎖定、Fodder 庫存分析及重複卡整理。
 // @author       FC 27 Community
 // @license      MIT
@@ -2142,6 +2142,114 @@
         }
         return res;
       });
+    }
+    const inspectPackStats = (viewOrCtrl, root) => {
+      const rawList = [];
+      const seen = /* @__PURE__ */ new Set();
+      const addItems = (arr) => {
+        if (!Array.isArray(arr)) return;
+        for (const entry of arr) {
+          const it = entry?._item ?? entry?.item ?? entry;
+          if (!it || typeof it !== "object" || seen.has(it)) continue;
+          seen.add(it);
+          rawList.push(it);
+        }
+      };
+      const vm = viewOrCtrl?.viewmodel ?? viewOrCtrl?._viewmodel ?? safeCall(viewOrCtrl, "getViewModel");
+      addItems(safeCall(vm, "getItems") ?? vm?.items ?? vm?._items ?? vm?._collection);
+      const sections = viewOrCtrl?.sections ?? viewOrCtrl?._sections;
+      if (Array.isArray(sections)) {
+        for (const sec of sections) {
+          addItems(
+            sec?.items ?? sec?._items ?? sec?.data ?? sec?._data ?? safeCall(sec, "getItems")
+          );
+        }
+      }
+      if (rawList.length > 0) {
+        const players = rawList.filter(
+          (it) => typeof it.isPlayer === "function" ? Boolean(safeCall(it, "isPlayer")) : true
+        );
+        const dupCount = players.filter(
+          (it) => typeof it.isDuplicate === "function" ? Boolean(safeCall(it, "isDuplicate")) : Boolean((Number(it.duplicateId) || 0) > 0 || it.isDuplicate === true)
+        ).length;
+        return {
+          totalCount: players.length,
+          duplicateCount: dupCount,
+          hasItems: rawList.length > 0
+        };
+      }
+      const domItems = typeof root?.querySelectorAll === "function" ? root.querySelectorAll(".listFUTItem").length : 0;
+      const vmLen = typeof vm?.length === "number" ? vm.length : 0;
+      const secLen = Array.isArray(sections) ? sections.length : 0;
+      const totalCount = domItems > 0 ? domItems : vmLen > 0 ? vmLen : void 0;
+      return {
+        totalCount,
+        hasItems: Boolean(totalCount && totalCount > 0 || secLen > 0)
+      };
+    };
+    const notifyPackContainer = (viewOrCtrl, rootEl) => {
+      if (!rootEl) return;
+      const stats = inspectPackStats(viewOrCtrl, rootEl);
+      pw.__FC27E_HOOK_HANDLERS__?.current?.onPackResultsReady?.(rootEl, stats);
+    };
+    if (pw.UTUnassignedItemsView?.prototype) {
+      hookOnce(
+        pw.UTUnassignedItemsView.prototype,
+        "renderSection",
+        (orig) => function(...args) {
+          const res = orig.apply(this, args);
+          try {
+            const root = safeCall(this, "getRealElement") || safeCall(this, "getRootElement") || this.__root;
+            notifyPackContainer(this, root);
+          } catch {
+          }
+          return res;
+        }
+      );
+    }
+    if (pw.UTUnassignedItemsViewController?.prototype) {
+      hookOnce(
+        pw.UTUnassignedItemsViewController.prototype,
+        "renderView",
+        (orig) => function(...args) {
+          const res = orig.apply(this, args);
+          try {
+            const view = safeCall(this, "getView") ?? this._view;
+            const root = safeCall(view, "getRealElement") || safeCall(view, "getRootElement") || view?.__root;
+            notifyPackContainer(this, root);
+          } catch {
+          }
+          return res;
+        }
+      );
+    }
+    if (pw.UTStoreRevealModalListView?.prototype) {
+      hookOnce(
+        pw.UTStoreRevealModalListView.prototype,
+        "render",
+        (orig) => function(...args) {
+          const res = orig.apply(this, args);
+          try {
+            const root = safeCall(this, "getRealElement") || safeCall(this, "getRootElement") || this.__root;
+            notifyPackContainer(this, root);
+          } catch {
+          }
+          return res;
+        }
+      );
+    }
+    try {
+      for (const ctrl of collectMountedControllers(pw)) {
+        const clsName = String(ctrl?.className ?? ctrl?.constructor?.name ?? "");
+        const isUnassigned = pw.UTUnassignedItemsViewController && ctrl instanceof pw.UTUnassignedItemsViewController || /UnassignedItemsViewController/i.test(clsName) && !/Split/i.test(clsName);
+        if (!isUnassigned) continue;
+        const view = safeCall(ctrl, "getView") ?? ctrl._view;
+        const root = safeCall(view, "getRealElement") || safeCall(view, "getRootElement") || view?.__root;
+        if (root) {
+          notifyPackContainer(ctrl, root);
+        }
+      }
+    } catch {
     }
     const sbcTargets = [pw.UTSBCService?.prototype, pw.services?.SBC].filter(Boolean);
     for (const target of sbcTargets) {
@@ -5096,7 +5204,7 @@
   }
 
   // src/types.ts
-  var PLUGIN_VERSION = "1.3.1";
+  var PLUGIN_VERSION = "1.3.2";
   var REPO_HOMEPAGE_URL = "https://github.com/xsonwong/fc27-companion-enhancer";
   var USERSCRIPT_DOWNLOAD_URL = "https://raw.githubusercontent.com/xsonwong/fc27-companion-enhancer/main/dist/fc27-companion-enhancer.user.js";
   var DEFAULT_SETTINGS = {
@@ -6586,6 +6694,7 @@
       document.getElementById("fc27e-drawer")?.remove();
       document.querySelectorAll(".fc27e-toast").forEach((el) => el.remove());
       document.querySelectorAll(".fc27e-inline-sbc-bar").forEach((el) => el.remove());
+      document.querySelectorAll(".fc27e-inline-pack-bar").forEach((el) => el.remove());
       document.querySelectorAll(".fc27e-sbc-tile-badge").forEach((el) => el.remove());
       if (this.keyHandler) {
         window.removeEventListener("keydown", this.keyHandler);
@@ -6688,7 +6797,7 @@
           labelEl.textContent = st.active ? `\u26A1 ${stageText}...` : "\u26A1 FC27";
         }
       }
-      document.querySelectorAll(".fc27e-inline-sbc-bar").forEach((bar) => {
+      document.querySelectorAll(".fc27e-inline-sbc-bar, .fc27e-inline-pack-bar").forEach((bar) => {
         const pill = bar.querySelector(".fc27e-inline-status");
         if (pill) {
           pill.classList.toggle("is-visible", st.active);
@@ -6696,9 +6805,15 @@
             pill.innerHTML = `<span class="fc27e-spinner"></span><span>${st.message} (${elapsedSec}s)</span>`;
           }
         }
-        bar.querySelectorAll('button[data-act="solve"], button[data-act="dups"]').forEach((b) => {
+        bar.querySelectorAll(
+          'button[data-act="solve"], button[data-act="dups"], button[data-act="smart-org"], button[data-act="dup-storage"]'
+        ).forEach((b) => {
           b.disabled = this.busy;
         });
+        const abortBtn = bar.querySelector('button[data-act="abort"]');
+        if (abortBtn) {
+          abortBtn.classList.toggle("is-visible", this.deps.actionQueue.isRunning());
+        }
       });
       this.drawer?.querySelectorAll(
         '[data-el="btn-solve"], [data-el="btn-solve-dups"], [data-tpl-apply], [data-swap-slot], [data-swap-stream], [data-pick-slot], [data-pick-stream], [data-exclude-slot]'
@@ -7084,6 +7199,54 @@
         this.openDrawer("sbc");
       });
       containerEl.prepend(bar);
+      this.syncLiveStatusDom();
+    }
+    injectInlinePackBar(containerEl, stats) {
+      if (!containerEl) return;
+      const existing = containerEl.querySelector(".fc27e-inline-pack-bar");
+      if (stats && stats.hasItems === false) {
+        existing?.remove();
+        return;
+      }
+      let bar = existing;
+      if (!bar) {
+        bar = document.createElement("div");
+        bar.className = "fc27e-inline-pack-bar";
+        bar.innerHTML = `
+        <span class="fc27e-inline-pack-meta" data-el="pack-bar-meta">\u{1F381} \u958B\u5305\uFF0F\u672A\u5206\u914D</span>
+        <button type="button" class="fc27e-btn fc27e-btn-success fc27e-btn-sm" data-act="smart-org" title="\u65B0\u5361\u5165\u7403\u6703\u3001\u4E0D\u53EF\u4EA4\u6613\u91CD\u8907\u5165 SBC \u5009\u5EAB\u3001\u53EF\u4EA4\u6613\u91CD\u8907\u5165\u8F49\u6703\u540D\u55AE\uFF08\u7D55\u4E0D Quick Sell\uFF09">\u{1F9F9} \u4E00\u9375\u5168\u6574\u7406</button>
+        <button type="button" class="fc27e-btn fc27e-btn-primary fc27e-btn-sm" data-act="dup-storage" title="\u53EA\u5C07\u4E0D\u53EF\u4EA4\u6613\u91CD\u8907\u5361\u6279\u91CF\u9001\u5165 SBC \u5009\u5EAB">\u{1F4E6} \u91CD\u8907\u5361\u5165\u5009\u5EAB</button>
+        <button type="button" class="fc27e-btn fc27e-btn-danger fc27e-btn-sm" data-act="abort">\u23F9 \u505C\u6B62</button>
+        <button type="button" class="fc27e-btn fc27e-btn-sm" data-act="open-pack" title="\u6253\u958B\u958B\u5305\u8207\u8A2D\u5B9A\u5206\u9801">\u2699\uFE0F \u5DE5\u5177\u7BB1</button>
+        <span class="fc27e-inline-status"></span>
+      `;
+        bar.addEventListener("click", (e) => e.stopPropagation());
+        bar.querySelector('[data-act="smart-org"]')?.addEventListener("click", () => {
+          void this.handleOrganizeUnassigned("smart_organize");
+        });
+        bar.querySelector('[data-act="dup-storage"]')?.addEventListener("click", () => {
+          void this.handleOrganizeUnassigned("duplicates_to_storage");
+        });
+        bar.querySelector('[data-act="abort"]')?.addEventListener("click", () => {
+          this.deps.actionQueue.abort();
+        });
+        bar.querySelector('[data-act="open-pack"]')?.addEventListener("click", () => {
+          this.openDrawer("pack");
+        });
+        containerEl.prepend(bar);
+      }
+      const metaEl = bar.querySelector('[data-el="pack-bar-meta"]');
+      if (metaEl) {
+        if (typeof stats?.totalCount === "number" && stats.totalCount > 0) {
+          metaEl.textContent = typeof stats.duplicateCount === "number" ? `\u{1F381} \u958B\u5305\u7D50\u679C\uFF1A${stats.totalCount} \u5F35\uFF08\u91CD\u8907 ${stats.duplicateCount}\uFF09` : `\u{1F381} \u958B\u5305\u7D50\u679C\uFF1A${stats.totalCount} \u5F35`;
+        } else {
+          metaEl.textContent = "\u{1F381} \u958B\u5305\uFF0F\u672A\u5206\u914D\u4E00\u9375\u8655\u7406";
+        }
+      }
+      const dupBtn = bar.querySelector('[data-act="dup-storage"]');
+      if (dupBtn) {
+        dupBtn.textContent = typeof stats?.duplicateCount === "number" && stats.duplicateCount > 0 ? `\u{1F4E6} \u91CD\u8907\u5361\u5165\u5009\u5EAB (${stats.duplicateCount})` : "\u{1F4E6} \u91CD\u8907\u5361\u5165\u5009\u5EAB";
+      }
       this.syncLiveStatusDom();
     }
     persistSettings() {
@@ -7834,6 +7997,15 @@
             this.lastSolvePool = refreshed.slice();
             this.poolStale = false;
           }
+          const remainingCount = Math.max(0, unassigned.length - movedTotal);
+          document.querySelectorAll(".fc27e-inline-pack-bar").forEach((bar) => {
+            if (remainingCount === 0) {
+              bar.remove();
+            } else {
+              const meta = bar.querySelector('[data-el="pack-bar-meta"]');
+              if (meta) meta.textContent = `\u{1F381} \u5269\u9918\u672A\u5206\u914D\uFF1A${remainingCount} \u5F35`;
+            }
+          });
         }
         this.statusText = summary.aborted ? "\u5DF2\u53D6\u6D88\u57F7\u884C" : `\u5B8C\u6210\uFF1A\u5009\u5EAB ${summary.movedToStorage}\u3001\u7403\u6703 ${summary.movedToClub}\u3001\u8F49\u6703 ${summary.movedToTransfer}${movedTotal > 0 ? "\uFF08\u5DF2\u5373\u6642\u540C\u6B65\uFF0C\u514D\u91CD\u8B80\u7403\u6703\uFF09" : ""}`;
         this.setLiveStatus({
@@ -8874,7 +9046,7 @@
   box-shadow: 0 0 0 1px rgba(168, 85, 247, 0.7), 0 0 10px rgba(56, 189, 248, 0.35);
 }
 
-/* \u2500\u2500\u2500 In-page SBC Quick Action Bar \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500 */
+/* \u2500\u2500\u2500 In-page SBC & Pack Results Quick Action Bars \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500 */
 .fc27e-inline-sbc-bar {
   display: flex;
   flex-wrap: wrap;
@@ -8886,6 +9058,45 @@
   border: 1px solid rgba(56, 189, 248, 0.32);
   color: #f8fafc;
   font-size: 12px;
+}
+
+.fc27e-inline-pack-bar {
+  position: sticky;
+  top: 0;
+  z-index: 25;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+  margin: 0 0 8px 0;
+  border-radius: 10px;
+  background: rgba(11, 17, 32, 0.95);
+  backdrop-filter: blur(8px);
+  border: 1px solid rgba(16, 185, 129, 0.42);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+  color: #f8fafc;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang HK", "Noto Sans TC", sans-serif;
+  font-size: 12px;
+}
+.fc27e-inline-pack-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 800;
+  color: #a7f3d0;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(16, 185, 129, 0.16);
+  border: 1px solid rgba(16, 185, 129, 0.35);
+  white-space: nowrap;
+}
+.fc27e-inline-pack-bar [data-act="abort"] {
+  display: none;
+}
+.fc27e-inline-pack-bar [data-act="abort"].is-visible {
+  display: inline-flex;
 }
 
 /* \u2500\u2500\u2500 Floating Pill Dock \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500 */
@@ -9754,6 +9965,7 @@
         current: {
           onRenderCard: (rootEl, item) => ui.decorateCard(rootEl, item),
           onSBCPanelReady: (containerEl) => ui.injectInlineSBCBar(containerEl),
+          onPackResultsReady: (containerEl, stats) => ui.injectInlinePackBar(containerEl, stats),
           onRenderSBCTile: (rootEl, setSummary) => ui.decorateSBCTile(rootEl, setSummary),
           onPoolMutated: (ev) => ui.handlePoolMutated(ev)
         }
@@ -9764,7 +9976,7 @@
         attempts += 1;
         installEAPrototypeHooks(handlersRef);
         const allReady = Boolean(
-          pw.services?.SBC && pw.services?.Item && pw.UTSBCSetTileView?.prototype && (pw.services?.Store || pw.UTStorePackEntity?.prototype)
+          pw.services?.SBC && pw.services?.Item && pw.UTSBCSetTileView?.prototype && pw.UTUnassignedItemsView?.prototype && (pw.services?.Store || pw.UTStorePackEntity?.prototype)
         );
         if (allReady || attempts >= 8) {
           if (hookRetryTimer) clearInterval(hookRetryTimer);

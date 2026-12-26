@@ -227,6 +227,7 @@ export class AppUI {
     document.getElementById('fc27e-drawer')?.remove();
     document.querySelectorAll('.fc27e-toast').forEach((el) => el.remove());
     document.querySelectorAll('.fc27e-inline-sbc-bar').forEach((el) => el.remove());
+    document.querySelectorAll('.fc27e-inline-pack-bar').forEach((el) => el.remove());
     document.querySelectorAll('.fc27e-sbc-tile-badge').forEach((el) => el.remove());
     if (this.keyHandler) {
       window.removeEventListener('keydown', this.keyHandler);
@@ -366,8 +367,8 @@ export class AppUI {
       }
     }
 
-    // 3. Inline SBC bar status pill & button lock
-    document.querySelectorAll('.fc27e-inline-sbc-bar').forEach((bar) => {
+    // 3. Inline SBC & Pack Results bar status pill, button lock & live abort
+    document.querySelectorAll('.fc27e-inline-sbc-bar, .fc27e-inline-pack-bar').forEach((bar) => {
       const pill = bar.querySelector('.fc27e-inline-status') as HTMLElement | null;
       if (pill) {
         pill.classList.toggle('is-visible', st.active);
@@ -375,9 +376,17 @@ export class AppUI {
           pill.innerHTML = `<span class="fc27e-spinner"></span><span>${st.message} (${elapsedSec}s)</span>`;
         }
       }
-      bar.querySelectorAll('button[data-act="solve"], button[data-act="dups"]').forEach((b) => {
-        (b as HTMLButtonElement).disabled = this.busy;
-      });
+      bar
+        .querySelectorAll(
+          'button[data-act="solve"], button[data-act="dups"], button[data-act="smart-org"], button[data-act="dup-storage"]'
+        )
+        .forEach((b) => {
+          (b as HTMLButtonElement).disabled = this.busy;
+        });
+      const abortBtn = bar.querySelector('button[data-act="abort"]') as HTMLElement | null;
+      if (abortBtn) {
+        abortBtn.classList.toggle('is-visible', this.deps.actionQueue.isRunning());
+      }
     });
 
     // 4. Disable drawer solve/template/swap action buttons while busy
@@ -885,6 +894,69 @@ export class AppUI {
       this.openDrawer('sbc');
     });
     containerEl.prepend(bar);
+    this.syncLiveStatusDom();
+  }
+
+  public injectInlinePackBar(
+    containerEl: HTMLElement,
+    stats?: { totalCount?: number; duplicateCount?: number; hasItems: boolean }
+  ): void {
+    if (!containerEl) return;
+
+    const existing = containerEl.querySelector('.fc27e-inline-pack-bar') as HTMLDivElement | null;
+    if (stats && stats.hasItems === false) {
+      existing?.remove();
+      return;
+    }
+
+    let bar = existing;
+    if (!bar) {
+      bar = document.createElement('div');
+      bar.className = 'fc27e-inline-pack-bar';
+      bar.innerHTML = `
+        <span class="fc27e-inline-pack-meta" data-el="pack-bar-meta">🎁 開包／未分配</span>
+        <button type="button" class="fc27e-btn fc27e-btn-success fc27e-btn-sm" data-act="smart-org" title="新卡入球會、不可交易重複入 SBC 倉庫、可交易重複入轉會名單（絕不 Quick Sell）">🧹 一鍵全整理</button>
+        <button type="button" class="fc27e-btn fc27e-btn-primary fc27e-btn-sm" data-act="dup-storage" title="只將不可交易重複卡批量送入 SBC 倉庫">📦 重複卡入倉庫</button>
+        <button type="button" class="fc27e-btn fc27e-btn-danger fc27e-btn-sm" data-act="abort">⏹ 停止</button>
+        <button type="button" class="fc27e-btn fc27e-btn-sm" data-act="open-pack" title="打開開包與設定分頁">⚙️ 工具箱</button>
+        <span class="fc27e-inline-status"></span>
+      `;
+      bar.addEventListener('click', (e) => e.stopPropagation());
+      bar.querySelector('[data-act="smart-org"]')?.addEventListener('click', () => {
+        void this.handleOrganizeUnassigned('smart_organize');
+      });
+      bar.querySelector('[data-act="dup-storage"]')?.addEventListener('click', () => {
+        void this.handleOrganizeUnassigned('duplicates_to_storage');
+      });
+      bar.querySelector('[data-act="abort"]')?.addEventListener('click', () => {
+        this.deps.actionQueue.abort();
+      });
+      bar.querySelector('[data-act="open-pack"]')?.addEventListener('click', () => {
+        this.openDrawer('pack');
+      });
+      containerEl.prepend(bar);
+    }
+
+    const metaEl = bar.querySelector('[data-el="pack-bar-meta"]');
+    if (metaEl) {
+      if (typeof stats?.totalCount === 'number' && stats.totalCount > 0) {
+        metaEl.textContent =
+          typeof stats.duplicateCount === 'number'
+            ? `🎁 開包結果：${stats.totalCount} 張（重複 ${stats.duplicateCount}）`
+            : `🎁 開包結果：${stats.totalCount} 張`;
+      } else {
+        metaEl.textContent = '🎁 開包／未分配一鍵處理';
+      }
+    }
+
+    const dupBtn = bar.querySelector('[data-act="dup-storage"]');
+    if (dupBtn) {
+      dupBtn.textContent =
+        typeof stats?.duplicateCount === 'number' && stats.duplicateCount > 0
+          ? `📦 重複卡入倉庫 (${stats.duplicateCount})`
+          : '📦 重複卡入倉庫';
+    }
+
     this.syncLiveStatusDom();
   }
 
@@ -1750,6 +1822,16 @@ export class AppUI {
           this.lastSolvePool = refreshed.slice();
           this.poolStale = false;
         }
+
+        const remainingCount = Math.max(0, unassigned.length - movedTotal);
+        document.querySelectorAll<HTMLElement>('.fc27e-inline-pack-bar').forEach((bar) => {
+          if (remainingCount === 0) {
+            bar.remove();
+          } else {
+            const meta = bar.querySelector('[data-el="pack-bar-meta"]');
+            if (meta) meta.textContent = `🎁 剩餘未分配：${remainingCount} 張`;
+          }
+        });
       }
 
       this.statusText = summary.aborted

@@ -186,14 +186,36 @@ test('Built min bundle mounts idempotently in jsdom and runs SBC solve, Streamli
   const updatedChallenge = await api.bridge.getCurrentChallenge();
   assert.ok(updatedChallenge.currentScore >= updatedChallenge.targetScore);
 
-  // Unassigned duplicate move + smart organize to Club with fast delay for test
+  // Main-screen Pack Results / Unassigned sticky overlay bar + click-through organize
   api.settings.rateLimitMinDelayMs = 0;
   api.settings.rateLimitMaxDelayMs = 0;
   api.actionQueue.updateOptions({ minDelayMs: 0, maxDelayMs: 0 });
-  const beforeUnassigned = (await api.bridge.getUnassignedPlayers()).length;
+  const beforeUnassignedList = await api.bridge.getUnassignedPlayers();
+  const beforeUnassigned = beforeUnassignedList.length;
+  const beforeDupCount = beforeUnassignedList.filter((p: any) => p.isDuplicate).length;
   assert.ok(beforeUnassigned > 0);
+
+  const packResultsHost = win.document.createElement('div');
+  packResultsHost.className = 'ut-unassigned-view';
+  win.document.body.appendChild(packResultsHost);
+  api.ui.injectInlinePackBar(packResultsHost, {
+    totalCount: beforeUnassigned,
+    duplicateCount: beforeDupCount,
+    hasItems: true,
+  });
+  api.ui.injectInlinePackBar(packResultsHost, {
+    totalCount: beforeUnassigned,
+    duplicateCount: beforeDupCount,
+    hasItems: true,
+  });
+  assert.equal(packResultsHost.querySelectorAll('.fc27e-inline-pack-bar').length, 1, 'Pack overlay bar must be strictly idempotent');
+  assert.ok(packResultsHost.querySelector('[data-el="pack-bar-meta"]')?.textContent?.includes(`重複 ${beforeDupCount}`));
+  assert.ok(packResultsHost.querySelector('[data-act="dup-storage"]')?.textContent?.includes(`(${beforeDupCount})`));
+
+  // Click main-screen "📦 重複卡入倉庫" directly (without opening Drawer)
   const beforeSyncCount = api.bridge.syncMainViewCount;
-  await api.ui.handleOrganizeUnassigned('duplicates_to_storage');
+  (packResultsHost.querySelector('[data-act="dup-storage"]') as HTMLButtonElement).click();
+  await new Promise((r) => setTimeout(r, 40));
   const afterDupMove = (await api.bridge.getUnassignedPlayers()).length;
   assert.ok(afterDupMove < beforeUnassigned);
   assert.equal(api.bridge.syncMainViewCount, beforeSyncCount + 1);
@@ -201,10 +223,20 @@ test('Built min bundle mounts idempotently in jsdom and runs SBC solve, Streamli
     Array.from(api.bridge.syncMainViewHistory.at(-1)?.movedDestinations ?? []),
     ['storage']
   );
+  assert.ok(
+    packResultsHost.querySelector('[data-el="pack-bar-meta"]')?.textContent?.includes(`剩餘未分配：${afterDupMove}`),
+    'Main-screen pack overlay bar must update remaining count live'
+  );
 
-  // Now move remaining new unassigned card (3004 M. Merino) to Club and verify live Club syncMainView fires
-  await api.ui.handleOrganizeUnassigned('smart_organize');
+  // Click main-screen "🧹 一鍵全整理" directly -> moves remaining cards to Club/Transfer and auto-removes bar when empty
+  (packResultsHost.querySelector('[data-act="smart-org"]') as HTMLButtonElement).click();
+  await new Promise((r) => setTimeout(r, 50));
   assert.equal((await api.bridge.getUnassignedPlayers()).length, 0);
+  assert.equal(
+    packResultsHost.querySelector('.fc27e-inline-pack-bar'),
+    null,
+    'Main-screen pack overlay bar must auto-remove once 0 unassigned items remain'
+  );
   assert.ok(
     api.bridge.syncMainViewHistory.some(
       (h: any) => Array.isArray(h.movedDestinations) && h.movedDestinations.includes('club')
