@@ -370,7 +370,8 @@ export class MockEABridge implements CompanionBridge {
   }
 
   public async getUnassignedPlayers(
-    onProgress?: (progress: import('../types').InventoryProgress) => void
+    onProgress?: (progress: import('../types').InventoryProgress) => void,
+    _forceRefresh = false
   ): Promise<NormalizedPlayerItem[]> {
     onProgress?.({
       phase: 'unassigned',
@@ -384,16 +385,57 @@ export class MockEABridge implements CompanionBridge {
     return this.transferPlayers.slice();
   }
 
-  public invalidateCache(): void {
+  public invalidateCache(_scopes?: import('../types').InventoryCacheScope[]): void {
     // Mock bridge reads live in-memory arrays directly.
   }
 
-  public removeItemsFromCache(ids: number[]): void {
+  public hasWarmInventoryCache(): boolean {
+    return true;
+  }
+
+  public removeItemsFromCache(ids: number[], _permanent = true): void {
     if (!ids || ids.length === 0) return;
     const idSet = new Set(ids);
     this.clubPlayers = this.clubPlayers.filter((p) => !idSet.has(p.id));
     this.storagePlayers = this.storagePlayers.filter((p) => !idSet.has(p.id));
     this.unassignedPlayers = this.unassignedPlayers.filter((p) => !idSet.has(p.id));
+  }
+
+  public applyLocalMoveToCache(
+    items: NormalizedPlayerItem[],
+    destination: 'club' | 'storage' | 'transfer'
+  ): void {
+    for (const item of items) {
+      const removeFrom = (arr: NormalizedPlayerItem[]) => arr.filter((p) => p.id !== item.id);
+      this.unassignedPlayers = removeFrom(this.unassignedPlayers);
+      this.storagePlayers = removeFrom(this.storagePlayers);
+      this.clubPlayers = removeFrom(this.clubPlayers);
+      this.transferPlayers = removeFrom(this.transferPlayers);
+      if (destination === 'storage') {
+        this.storagePlayers.push({
+          ...item,
+          isStorage: true,
+          isUnassigned: false,
+          isTradeable: false,
+          sourceTag: 'STO',
+        });
+      } else if (destination === 'club') {
+        this.clubPlayers.push({
+          ...item,
+          isStorage: false,
+          isUnassigned: false,
+          isDuplicate: false,
+          sourceTag: item.isTradeable ? 'TRD' : 'UT',
+        });
+      } else {
+        this.transferPlayers.push({
+          ...item,
+          isStorage: false,
+          isUnassigned: false,
+          sourceTag: 'TRD',
+        });
+      }
+    }
   }
 
   public async getAllInventory(

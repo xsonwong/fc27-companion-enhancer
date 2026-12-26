@@ -1645,6 +1645,144 @@ test('EA SBC Hub tile render hook and initWithSBCSet enrich getCurrentChallenge(
   }
 });
 
+test('RealEABridge incremental cache: 0ms warm fast-path, Unassigned-only pack refresh, local move patching, and reversible transfer list', async () => {
+  const origWindow = (globalThis as Record<string, unknown>).window;
+  let clubCalls = 0;
+  let storageCalls = 0;
+  let unassignedCalls = 0;
+
+  const syncObs = (res: any) => ({
+    observe(_s: any, cb: (sender: any, r: any) => void) {
+      cb(null, res);
+    },
+    unobserve() {},
+  });
+
+  const clubRaw = [
+    { id: 101, definitionId: 9101, rating: 84, tradable: true, isPlayer: () => true, _staticData: { name: 'Club A' } },
+  ];
+  const storageRaw = [
+    { id: 201, definitionId: 9201, rating: 85, tradable: false, isPlayer: () => true, _staticData: { name: 'Sto A' } },
+  ];
+  let unassignedRaw: any[] = [];
+
+  const fakeWin: Record<string, any> = {
+    ItemPile: { TRANSFER: 5, PURCHASED: 6, CLUB: 7, INBOX: 8, STORAGE: 11 },
+    UTSearchCriteriaDTO: class {
+      count = 91;
+      offset = 0;
+    },
+    services: {
+      Club: {
+        search: () => {
+          clubCalls += 1;
+          return syncObs({ success: true, status: 200, response: { items: clubRaw, retrievedAll: true } });
+        },
+      },
+      Item: {
+        searchStorageItems: () => {
+          storageCalls += 1;
+          return syncObs({ success: true, status: 200, response: { items: storageRaw, retrievedAll: true } });
+        },
+        requestUnassignedItems: () => {
+          unassignedCalls += 1;
+          return syncObs({ success: true, status: 200, response: { items: unassignedRaw } });
+        },
+        move: () => syncObs({ success: true, status: 200 }),
+        list: () => syncObs({ success: true, status: 200 }),
+      },
+    },
+  };
+
+  (globalThis as Record<string, unknown>).window = fakeWin;
+  try {
+    const events: PoolMutationEvent[] = [];
+    installEAPrototypeHooks({
+      current: {
+        onRenderCard: () => {},
+        onSBCPanelReady: () => {},
+        onPoolMutated: (ev) => events.push(ev),
+      },
+    });
+
+    const bridge = new RealEABridge();
+    assert.equal(bridge.hasWarmInventoryCache(), false);
+
+    // 1. Initial scan fetches all 3 scopes once
+    const first = await bridge.getAllInventory();
+    assert.equal(first.length, 2);
+    assert.equal(clubCalls, 1);
+    assert.equal(storageCalls, 1);
+    assert.equal(unassignedCalls, 1);
+    assert.equal(bridge.hasWarmInventoryCache(), true);
+
+    // 2. Repeated getAllInventory hits 0ms all-warm fast path -> ZERO network calls!
+    let sawFromCache = false;
+    const second = await bridge.getAllInventory((p) => {
+      if (p.fromCache) sawFromCache = true;
+    });
+    assert.equal(second.length, 2);
+    assert.equal(sawFromCache, true);
+    assert.equal(clubCalls, 1);
+    assert.equal(storageCalls, 1);
+    assert.equal(unassignedCalls, 1);
+
+    // 3. Pack open invalidates ONLY ['unassigned'] -> Club & Storage stay cached (0 re-scans!)
+    unassignedRaw = [
+      { id: 301, definitionId: 9301, rating: 88, tradable: false, isPlayer: () => true, _staticData: { name: 'Packed 88' } },
+      { id: 302, definitionId: 9302, rating: 83, tradable: false, isPlayer: () => true, _staticData: { name: 'Dup 83' } },
+    ];
+    bridge.invalidateCache(['unassigned']);
+    const afterPack = await bridge.getAllInventory();
+    assert.equal(afterPack.length, 4);
+    assert.equal(clubCalls, 1, 'Pack open must NOT re-scan Club');
+    assert.equal(storageCalls, 1, 'Pack open must NOT re-scan Storage');
+    assert.equal(unassignedCalls, 2, 'Pack open refreshes ONLY Unassigned');
+
+    // 4. Plugin moveItem (Unassigned -> Club) and moveItemsBatch (Unassigned -> Storage) patch cache in-place!
+    const packedCard = afterPack.find((p) => p.id === 301)!;
+    const dupCard = afterPack.find((p) => p.id === 302)!;
+    await bridge.moveItem(packedCard, 'club');
+    await bridge.moveItemsBatch([dupCard], 'storage');
+    const afterMoves = await bridge.getAllInventory();
+    assert.equal(clubCalls, 1, 'moveItem must NOT re-scan Club');
+    assert.equal(storageCalls, 1, 'moveItemsBatch must NOT re-scan Storage');
+    assert.equal(unassignedCalls, 2, 'moveItem/moveItemsBatch must NOT re-scan Unassigned');
+    assert.equal(afterMoves.find((p) => p.id === 301)?.isUnassigned, false);
+    assert.equal(afterMoves.find((p) => p.id === 301)?.isStorage, false);
+    assert.equal(afterMoves.find((p) => p.id === 302)?.isStorage, true);
+    assert.equal(afterMoves.find((p) => p.id === 302)?.sourceTag, 'STO');
+
+    // 5. External EA Item.move hook extracts movedItems & moveDestination; Item.list uses permanent: false
+    const extRaw = { id: 401, definitionId: 9401, rating: 87, tradable: false, isPlayer: () => true, _staticData: { name: 'Ext Sto' } };
+    fakeWin.services.Item.move(extRaw, 11);
+    fakeWin.services.Item.list({ id: 101, isPlayer: () => true });
+    const moveEv = events.find((e) => e.reason === 'item_move');
+    assert.equal(moveEv?.moveDestination, 'storage');
+    assert.equal(moveEv?.movedItems?.length, 1);
+    assert.equal(moveEv?.movedItems?.[0]?.id, 401);
+    const listEv = events.find((e) => e.reason === 'item_discard');
+    assert.equal(listEv?.permanent, false, 'Listing on transfer market must not permanently tombstone card');
+
+    // Returning a previously listed card (101) back to Club works cleanly
+    bridge.removeItemsFromCache([101], false);
+    assert.equal((await bridge.getAllInventory()).some((p) => p.id === 101), false);
+    const listedCard = first.find((p) => p.id === 101)!;
+    bridge.applyLocalMoveToCache([listedCard], 'club');
+    assert.equal((await bridge.getAllInventory()).some((p) => p.id === 101), true);
+    assert.equal(clubCalls, 1, 'All local removals and returns used ZERO extra Club scans');
+
+    // 6. Explicit forceRefresh=true (manual button) still performs full scan cleanly
+    await bridge.getAllInventory(undefined, true);
+    assert.equal(clubCalls, 2);
+    assert.equal(storageCalls, 2);
+    assert.equal(unassignedCalls, 3);
+  } finally {
+    if (origWindow === undefined) delete (globalThis as Record<string, unknown>).window;
+    else (globalThis as Record<string, unknown>).window = origWindow;
+  }
+});
+
 
 
 

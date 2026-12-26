@@ -1,4 +1,4 @@
-export const PLUGIN_VERSION = '1.3.0';
+export const PLUGIN_VERSION = '1.3.1';
 export const REPO_HOMEPAGE_URL = 'https://github.com/xsonwong/fc27-companion-enhancer';
 export const USERSCRIPT_DOWNLOAD_URL =
   'https://raw.githubusercontent.com/xsonwong/fc27-companion-enhancer/main/dist/fc27-companion-enhancer.user.js';
@@ -423,6 +423,8 @@ export interface SolverProgress {
   message: string;
 }
 
+export type InventoryCacheScope = 'club' | 'storage' | 'unassigned';
+
 export type PoolMutationReason =
   | 'sbc_submit'
   | 'pack_open'
@@ -432,6 +434,12 @@ export type PoolMutationReason =
 export interface PoolMutationEvent {
   reason: PoolMutationReason;
   removedIds?: number[];
+  /** True when cards are permanently destroyed (SBC submit / quick sell); false for reversible actions like transfer listing */
+  permanent?: boolean;
+  /** Exact moved player items when intercepted from EA Item.move(items, pile) */
+  movedItems?: NormalizedPlayerItem[];
+  /** Destination pile when intercepted from EA Item.move(items, pile) */
+  moveDestination?: 'club' | 'storage' | 'transfer';
   label: string;
 }
 
@@ -446,15 +454,21 @@ export interface CompanionBridge {
     onProgress?: (progress: InventoryProgress) => void
   ): Promise<NormalizedPlayerItem[]>;
   getUnassignedPlayers(
-    onProgress?: (progress: InventoryProgress) => void
+    onProgress?: (progress: InventoryProgress) => void,
+    forceRefresh?: boolean
   ): Promise<NormalizedPlayerItem[]>;
   getTransferPlayers(): Promise<NormalizedPlayerItem[]>;
   getAllInventory(
     onProgress?: (progress: InventoryProgress) => void,
     forceRefresh?: boolean
   ): Promise<NormalizedPlayerItem[]>;
-  invalidateCache?(): void;
-  removeItemsFromCache?(ids: number[]): void;
+  invalidateCache?(scopes?: InventoryCacheScope[]): void;
+  removeItemsFromCache?(ids: number[], permanent?: boolean): void;
+  applyLocalMoveToCache?(
+    items: NormalizedPlayerItem[],
+    destination: 'club' | 'storage' | 'transfer'
+  ): void;
+  hasWarmInventoryCache?(): boolean;
   getActiveSquadPlayerIds(): Promise<Set<number>>;
   getCurrentChallenge(): Promise<SBCChallenge | null>;
   listChallenges?(): Promise<SBCChallenge[]>;

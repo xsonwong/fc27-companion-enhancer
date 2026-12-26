@@ -323,9 +323,11 @@ test('Built min bundle mounts idempotently in jsdom and runs SBC solve, Streamli
 
   api.ui.setAutoRefreshTimings({ sbcSubmitMs: 20, packOpenMs: 30, itemMoveMs: 30, minGapMs: 0 });
   let inventoryFetchCount = 0;
+  let lastForceRefreshArg: boolean | undefined;
   const origGetAll = api.bridge.getAllInventory.bind(api.bridge);
   api.bridge.getAllInventory = async (onProgress?: any, forceRefresh?: boolean) => {
     inventoryFetchCount += 1;
+    lastForceRefreshArg = forceRefresh;
     return origGetAll(onProgress, forceRefresh);
   };
 
@@ -335,19 +337,26 @@ test('Built min bundle mounts idempotently in jsdom and runs SBC solve, Streamli
     removedIds: [1101, 1102],
     label: 'SBC 已提交（消耗 2 張卡），正在自動刷新卡池...',
   });
-  // Old plans cleared immediately upon SBC submit
-  await new Promise((r) => setTimeout(r, 5));
+  // Old plans cleared immediately upon SBC submit & warm cache patched locally in 0ms (NO full Club re-scan!)
+  await new Promise((r) => setTimeout(r, 40));
   assert.equal(win.document.querySelectorAll('.fc27e-plan-card').length, 0);
-
-  // Wait for debounced auto-refresh to complete
-  await new Promise((r) => setTimeout(r, 60));
-  assert.equal(inventoryFetchCount, 1);
+  assert.equal(inventoryFetchCount, 0, 'SBC submit with known removedIds must patch locally without re-scanning Club');
   const syncAfterSbc = api.ui.getPoolSyncState();
   assert.equal(syncAfterSbc.poolStale, false);
   assert.equal(syncAfterSbc.lastPoolCount, countBeforeSubmit - 2);
-  assert.ok(win.document.getElementById('fc27e-live-status')!.textContent!.includes('SBC 提交後卡池已自動更新'));
+  assert.ok(win.document.getElementById('fc27e-live-status')!.textContent!.includes('免重讀球會'));
 
-  // Verify pack_open followed rapidly by item_move coalesces into ONE single auto-refresh
+  // Fallback: SBC submit with unknown IDs triggers scoped background refresh
+  inventoryFetchCount = 0;
+  api.ui.handlePoolMutated({
+    reason: 'sbc_submit',
+    label: 'SBC 已提交，正在自動刷新卡池...',
+  });
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(inventoryFetchCount, 1);
+  assert.equal(lastForceRefreshArg, false);
+
+  // Verify pack_open followed rapidly by unknown item_move coalesces into ONE single non-forced refresh
   inventoryFetchCount = 0;
   api.ui.handlePoolMutated({
     reason: 'pack_open',
@@ -360,7 +369,21 @@ test('Built min bundle mounts idempotently in jsdom and runs SBC solve, Streamli
   });
   await new Promise((r) => setTimeout(r, 70));
   assert.equal(inventoryFetchCount, 1);
+  assert.equal(lastForceRefreshArg, false);
   assert.equal(api.ui.getPoolSyncState().poolStale, false);
+
+  // Verify typing in Lock tab search filters locally in memory (0 extra getAllInventory calls!)
+  api.ui.openDrawer('locks');
+  await new Promise((r) => setTimeout(r, 30));
+  inventoryFetchCount = 0;
+  const lockSearchEl = win.document.querySelector('[data-el="lock-search"]') as HTMLInputElement;
+  assert.ok(lockSearchEl);
+  lockSearchEl.value = 'Mbap';
+  lockSearchEl.dispatchEvent(new win.Event('input'));
+  lockSearchEl.value = '88';
+  lockSearchEl.dispatchEvent(new win.Event('input'));
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(inventoryFetchCount, 0, 'Typing in lock search must never re-fetch inventory');
 
   api.unmount();
   assert.equal(sbcTileEl.querySelector('.fc27e-sbc-tile-badge'), null, 'unmount must remove SBC Hub tile badges');

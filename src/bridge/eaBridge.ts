@@ -5,6 +5,7 @@ import type {
   CardSourceTag,
   CompanionBridge,
   HolographicTier,
+  InventoryCacheScope,
   InventoryProgress,
   NormalizedPlayerItem,
   PoolMutationEvent,
@@ -20,7 +21,9 @@ import type {
 import { getPageWindow } from '../utils/env';
 
 const BATCH_SIZE = 91;
-const INVENTORY_CACHE_TTL_MS = 120_000; // 2-minute anti-softban cache
+const CLUB_CACHE_TTL_MS = 30 * 60_000; // 30-minute Club cache (incrementally patched on mutations)
+const STORAGE_CACHE_TTL_MS = 15 * 60_000; // 15-minute SBC Storage cache
+const UNASSIGNED_CACHE_TTL_MS = 45_000; // 45-second Unassigned cache (invalidated on pack open/move)
 const STOP_STATUS_CODES = new Set([401, 426, 429, 458, 512, 521]);
 
 const sleep = (ms: number) =>
@@ -691,30 +694,58 @@ export class RealEABridge implements CompanionBridge {
   public readonly isMock = false;
   private clubCache: { items: NormalizedPlayerItem[]; fetchedAt: number } | null = null;
   private storageCache: { items: NormalizedPlayerItem[]; fetchedAt: number } | null = null;
+  private unassignedCache: { items: NormalizedPlayerItem[]; fetchedAt: number } | null = null;
   private consumedItemIds = new Set<number>();
   private cacheGeneration = 0;
+  private clubGen = 0;
+  private storageGen = 0;
+  private unassignedGen = 0;
   private inFlightInventory: {
     generation: number;
     promise: Promise<NormalizedPlayerItem[]>;
     listeners: Set<(progress: InventoryProgress) => void>;
   } | null = null;
 
-  public invalidateCache(): void {
+  public hasWarmInventoryCache(): boolean {
+    const now = Date.now();
+    return Boolean(
+      this.clubCache &&
+        now - this.clubCache.fetchedAt < CLUB_CACHE_TTL_MS &&
+        this.storageCache &&
+        now - this.storageCache.fetchedAt < STORAGE_CACHE_TTL_MS
+    );
+  }
+
+  public invalidateCache(scopes?: InventoryCacheScope[]): void {
+    const target = scopes && scopes.length > 0 ? new Set(scopes) : null;
+    const all = !target;
     this.cacheGeneration += 1;
-    this.clubCache = null;
-    this.storageCache = null;
+    if (all || target?.has('club')) {
+      this.clubGen += 1;
+      this.clubCache = null;
+    }
+    if (all || target?.has('storage')) {
+      this.storageGen += 1;
+      this.storageCache = null;
+    }
+    if (all || target?.has('unassigned')) {
+      this.unassignedGen += 1;
+      this.unassignedCache = null;
+    }
     this.inFlightInventory = null;
   }
 
-  public removeItemsFromCache(ids: number[]): void {
+  public removeItemsFromCache(ids: number[], permanent = true): void {
     if (!ids || ids.length === 0) return;
     const idSet = new Set(ids.filter((n) => Number.isFinite(n) && n > 0));
     if (idSet.size === 0) return;
     // EA item IDs are unique per card instance; once submitted to an SBC or discarded,
     // that exact ID can never return (even a newly packed duplicate gets a new ID).
     // Tombstoning prevents eventually-consistent EA search responses from resurrecting old cards.
-    for (const id of idSet) {
-      this.consumedItemIds.add(id);
+    if (permanent) {
+      for (const id of idSet) {
+        this.consumedItemIds.add(id);
+      }
     }
     if (this.clubCache) {
       this.clubCache = {
@@ -728,6 +759,79 @@ export class RealEABridge implements CompanionBridge {
         items: this.storageCache.items.filter((p) => !idSet.has(p.id)),
       };
     }
+    if (this.unassignedCache) {
+      this.unassignedCache = {
+        ...this.unassignedCache,
+        items: this.unassignedCache.items.filter((p) => !idSet.has(p.id)),
+      };
+    }
+  }
+
+  /**
+   * Incrementally patches local caches when cards move between Unassigned / Club / Storage / Transfer
+   * so we never have to re-scan 20-45 pages of Club after organizing packs or moving duplicates.
+   */
+  public applyLocalMoveToCache(
+    items: NormalizedPlayerItem[],
+    destination: 'club' | 'storage' | 'transfer'
+  ): void {
+    const valid = items.filter((it) => it && Number.isFinite(it.id) && it.id > 0);
+    if (valid.length === 0) return;
+    const idSet = new Set(valid.map((it) => it.id));
+
+    if (destination === 'club' || destination === 'storage') {
+      for (const id of idSet) {
+        this.consumedItemIds.delete(id);
+      }
+    }
+
+    if (this.unassignedCache) {
+      this.unassignedCache = {
+        ...this.unassignedCache,
+        items: this.unassignedCache.items.filter((p) => !idSet.has(p.id)),
+      };
+    }
+    if (this.clubCache) {
+      const remaining = this.clubCache.items.filter((p) => !idSet.has(p.id));
+      if (destination === 'club') {
+        const movedToClub = valid.map<NormalizedPlayerItem>((it) => ({
+          ...it,
+          isStorage: false,
+          isUnassigned: false,
+          isDuplicate: false,
+          sourceTag:
+            it.sourceTag === 'STO' || it.sourceTag === 'DUP'
+              ? it.isTradeable
+                ? 'TRD'
+                : 'UT'
+              : it.sourceTag,
+        }));
+        this.clubCache = {
+          items: [...remaining, ...movedToClub],
+          fetchedAt: Date.now(),
+        };
+      } else {
+        this.clubCache = { ...this.clubCache, items: remaining };
+      }
+    }
+    if (this.storageCache) {
+      const remaining = this.storageCache.items.filter((p) => !idSet.has(p.id));
+      if (destination === 'storage') {
+        const movedToStorage = valid.map<NormalizedPlayerItem>((it) => ({
+          ...it,
+          isStorage: true,
+          isUnassigned: false,
+          isTradeable: false,
+          sourceTag: 'STO',
+        }));
+        this.storageCache = {
+          items: [...remaining, ...movedToStorage],
+          fetchedAt: Date.now(),
+        };
+      } else {
+        this.storageCache = { ...this.storageCache, items: remaining };
+      }
+    }
   }
 
   public async getClubPlayers(
@@ -737,7 +841,7 @@ export class RealEABridge implements CompanionBridge {
     if (
       !forceRefresh &&
       this.clubCache &&
-      Date.now() - this.clubCache.fetchedAt < INVENTORY_CACHE_TTL_MS
+      Date.now() - this.clubCache.fetchedAt < CLUB_CACHE_TTL_MS
     ) {
       const liveCached = this.clubCache.items.filter((p) => !this.consumedItemIds.has(p.id));
       onProgress?.({
@@ -755,7 +859,7 @@ export class RealEABridge implements CompanionBridge {
     if (!testCriteria) return [];
 
     markEAItemPilesDirty(pw, ['CLUB']);
-    const startGen = this.cacheGeneration;
+    const startGen = this.clubGen;
     try {
       pw.services.Club.clubDao?.resetStatsCache?.();
       pw.services.Club.getStats?.();
@@ -813,7 +917,7 @@ export class RealEABridge implements CompanionBridge {
       offset += items.length;
     }
 
-    if (this.cacheGeneration === startGen) {
+    if (this.clubGen === startGen) {
       this.clubCache = { items: gathered, fetchedAt: Date.now() };
     }
     onProgress?.({
@@ -831,7 +935,7 @@ export class RealEABridge implements CompanionBridge {
     if (
       !forceRefresh &&
       this.storageCache &&
-      Date.now() - this.storageCache.fetchedAt < INVENTORY_CACHE_TTL_MS
+      Date.now() - this.storageCache.fetchedAt < STORAGE_CACHE_TTL_MS
     ) {
       const liveCached = this.storageCache.items.filter((p) => !this.consumedItemIds.has(p.id));
       onProgress?.({
@@ -849,7 +953,7 @@ export class RealEABridge implements CompanionBridge {
     if (!testCriteria) return [];
 
     markEAItemPilesDirty(pw, ['STORAGE']);
-    const startGen = this.cacheGeneration;
+    const startGen = this.storageGen;
     const gathered: NormalizedPlayerItem[] = [];
     const seenIds = new Set<number>();
     let offset = 0;
@@ -899,7 +1003,7 @@ export class RealEABridge implements CompanionBridge {
       offset += items.length;
     }
 
-    if (this.cacheGeneration === startGen) {
+    if (this.storageGen === startGen) {
       this.storageCache = { items: gathered, fetchedAt: Date.now() };
     }
     onProgress?.({
@@ -911,10 +1015,27 @@ export class RealEABridge implements CompanionBridge {
   }
 
   public async getUnassignedPlayers(
-    onProgress?: (progress: InventoryProgress) => void
+    onProgress?: (progress: InventoryProgress) => void,
+    forceRefresh = false
   ): Promise<NormalizedPlayerItem[]> {
+    if (
+      !forceRefresh &&
+      this.unassignedCache &&
+      Date.now() - this.unassignedCache.fetchedAt < UNASSIGNED_CACHE_TTL_MS
+    ) {
+      const liveCached = this.unassignedCache.items.filter((p) => !this.consumedItemIds.has(p.id));
+      onProgress?.({
+        phase: 'unassigned',
+        fetchedCount: liveCached.length,
+        fromCache: true,
+        message: `使用未分配快取（${liveCached.length} 張）`,
+      });
+      return liveCached;
+    }
+
     const pw = getPageWindow();
     if (!pw.services?.Item?.requestUnassignedItems) return [];
+    const startGen = this.unassignedGen;
     markEAItemPilesDirty(pw, ['PURCHASED', 'INBOX']);
     onProgress?.({
       phase: 'unassigned',
@@ -927,6 +1048,9 @@ export class RealEABridge implements CompanionBridge {
       .filter((r: any) => (typeof r?.isPlayer === 'function' ? r.isPlayer() : true))
       .map((r: any) => normalizeEAItem(r, { isUnassigned: true }))
       .filter((item: NormalizedPlayerItem) => !this.consumedItemIds.has(item.id));
+    if (this.unassignedGen === startGen) {
+      this.unassignedCache = { items: normalized, fetchedAt: Date.now() };
+    }
     onProgress?.({
       phase: 'unassigned',
       fetchedCount: normalized.length,
@@ -951,6 +1075,40 @@ export class RealEABridge implements CompanionBridge {
   ): Promise<NormalizedPlayerItem[]> {
     if (forceRefresh) {
       this.invalidateCache();
+    }
+
+    // 0ms zero-network fast path when all 3 local caches are warm & unexpired
+    const now = Date.now();
+    if (
+      !forceRefresh &&
+      this.clubCache &&
+      now - this.clubCache.fetchedAt < CLUB_CACHE_TTL_MS &&
+      this.storageCache &&
+      now - this.storageCache.fetchedAt < STORAGE_CACHE_TTL_MS &&
+      this.unassignedCache &&
+      now - this.unassignedCache.fetchedAt < UNASSIGNED_CACHE_TTL_MS
+    ) {
+      const seen = new Set<number>();
+      const all: NormalizedPlayerItem[] = [];
+      for (const item of [
+        ...this.storageCache.items,
+        ...this.unassignedCache.items,
+        ...this.clubCache.items,
+      ]) {
+        if (item.id > 0) {
+          if (this.consumedItemIds.has(item.id)) continue;
+          if (seen.has(item.id)) continue;
+          seen.add(item.id);
+        }
+        all.push(item);
+      }
+      onProgress?.({
+        phase: 'done',
+        fetchedCount: all.length,
+        fromCache: true,
+        message: `使用本地快取（共 ${all.length} 張，免重讀）`,
+      });
+      return all;
     }
 
     const existing = this.inFlightInventory;
@@ -979,7 +1137,7 @@ export class RealEABridge implements CompanionBridge {
 
     const run = (async () => {
       const storage = await this.getStoragePlayers(forceRefresh, emit);
-      const unassigned = await this.getUnassignedPlayers(emit);
+      const unassigned = await this.getUnassignedPlayers(emit, forceRefresh);
       const club = await this.getClubPlayers(forceRefresh, emit);
       const seen = new Set<number>();
       const all: NormalizedPlayerItem[] = [];
@@ -1354,8 +1512,8 @@ export class RealEABridge implements CompanionBridge {
           pw.services.SBC.submitStreamlinedChallenge(raw, itemIds)
         );
         if (res?.success) {
-          this.removeItemsFromCache(itemIds);
-          this.invalidateCache();
+          this.removeItemsFromCache(itemIds, true);
+          this.invalidateCache(['unassigned']);
           safeCall(workAreaCtrl, 'refresh');
           safeCall(workAreaCtrl, 'updateView');
           await this.syncMainView({ movedDestinations: ['storage', 'club'], movedIds: itemIds });
@@ -1405,7 +1563,7 @@ export class RealEABridge implements CompanionBridge {
       }
       const res = await observeAsPromise(moveObservable);
       if (res?.success) {
-        this.invalidateCache();
+        this.applyLocalMoveToCache([item], destination);
         const destPile =
           destination === 'storage'
             ? 'STORAGE'
@@ -1473,7 +1631,7 @@ export class RealEABridge implements CompanionBridge {
       }
       const res = await observeAsPromise(moveObservable);
       if (res?.success) {
-        this.invalidateCache();
+        this.applyLocalMoveToCache(valid, destination);
         const destPile =
           destination === 'storage'
             ? 'STORAGE'
@@ -2357,10 +2515,60 @@ export function installEAPrototypeHooks(handlersRef: { current: CardHookHandlers
       });
     }
 
+    const resolvePileDest = (rawPile: unknown): 'club' | 'storage' | 'transfer' | undefined => {
+      const ItemPile = pw.ItemPile ?? { CLUB: 7, TRANSFER: 5, STORAGE: 11 };
+      const num = Number(rawPile);
+      if (Number.isFinite(num)) {
+        if (num === (ItemPile.STORAGE ?? 11)) return 'storage';
+        if (num === (ItemPile.CLUB ?? 7)) return 'club';
+        if (num === (ItemPile.TRANSFER ?? 5)) return 'transfer';
+      }
+      if (typeof rawPile === 'string') {
+        const low = rawPile.toLowerCase();
+        if (low.includes('storage')) return 'storage';
+        if (low.includes('club')) return 'club';
+        if (low.includes('transfer')) return 'transfer';
+      }
+      return undefined;
+    };
+
+    const extractMovedPlayers = (
+      arg: any,
+      dest?: 'club' | 'storage' | 'transfer'
+    ): NormalizedPlayerItem[] => {
+      const list = Array.isArray(arg) ? arg : [arg];
+      const moved: NormalizedPlayerItem[] = [];
+      for (const entry of list) {
+        const rawItem = entry?._item ?? entry?.item ?? entry;
+        if (!rawItem || typeof rawItem !== 'object') continue;
+        if (typeof rawItem.isPlayer === 'function' && safeCall(rawItem, 'isPlayer') === false) {
+          continue;
+        }
+        const id = Number(rawItem.id ?? rawItem._metaData?.id ?? 0);
+        const defId = Number(rawItem.definitionId ?? rawItem.resourceId ?? 0);
+        if (id > 0 && defId > 0) {
+          moved.push(normalizeEAItem(rawItem, { isStorage: dest === 'storage' }));
+        }
+      }
+      return moved;
+    };
+
     for (const method of ['move', 'swapDuplicateWithClub', 'redeem']) {
       hookOnce(target, method, (orig) => function (this: any, ...args: any[]) {
         const isInternal = (Number(pw.__FC27E_INTERNAL_MOVE_DEPTH__) || 0) > 0;
         const hasPlayer = containsAnyPlayerOrUnknown(args[0]);
+        const moveDestination =
+          method === 'move' ? resolvePileDest(args[1]) : undefined;
+        let movedItems: NormalizedPlayerItem[] = [];
+        let removedIds: number[] = [];
+        try {
+          if (!isInternal && hasPlayer) {
+            removedIds = extractItemIdsFromArg(args[0]);
+            movedItems = extractMovedPlayers(args[0], moveDestination);
+          }
+        } catch {
+          movedItems = [];
+        }
         const res = orig.apply(this, args);
         if (!isInternal && hasPlayer) {
           attachSuccessObserver(res, () => {
@@ -2368,7 +2576,11 @@ export function installEAPrototypeHooks(handlersRef: { current: CardHookHandlers
               markEAItemPilesDirty(pw, ['PURCHASED', 'INBOX', 'STORAGE', 'CLUB', 'TRANSFER']);
               pw.__FC27E_HOOK_HANDLERS__?.current?.onPoolMutated?.({
                 reason: 'item_move',
-                label: '卡片移動完成，正在自動刷新卡池...',
+                removedIds: removedIds.length > 0 ? removedIds : undefined,
+                movedItems: movedItems.length > 0 ? movedItems : undefined,
+                moveDestination,
+                permanent: false,
+                label: '卡片移動完成，正在同步卡池...',
               });
             } catch {
               // ignore
@@ -2395,7 +2607,11 @@ export function installEAPrototypeHooks(handlersRef: { current: CardHookHandlers
               pw.__FC27E_HOOK_HANDLERS__?.current?.onPoolMutated?.({
                 reason: 'item_discard',
                 removedIds,
-                label: '卡片已移除／上架，正在自動刷新卡池...',
+                permanent: method === 'discard',
+                label:
+                  method === 'discard'
+                    ? '卡片已棄置，正在更新卡池...'
+                    : '卡片已上架轉會市場，正在更新卡池...',
               });
             } catch {
               // ignore

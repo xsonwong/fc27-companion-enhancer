@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FC 27 Companion Enhancer (SBC 一鍵填陣 / fut.to 卡面增強)
 // @namespace    https://github.com/xsonwong/fc27-companion-enhancer
-// @version      1.3.0
+// @version      1.3.1
 // @description  EA SPORTS FC 27 Web App / Companion 插件：支援傳統 11 人及 FC 27 Streamlined 分數制一鍵 SBC、SBC 性價比「值唔值得做」評級與 FUT.GG/FUTBIN 快速查評、條件模板、卡面價格/Meta 徽章、Holographic/主力防呆鎖定、Fodder 庫存分析及重複卡整理。
 // @author       FC 27 Community
 // @license      MIT
@@ -387,7 +387,9 @@
 
   // src/bridge/eaBridge.ts
   var BATCH_SIZE = 91;
-  var INVENTORY_CACHE_TTL_MS = 12e4;
+  var CLUB_CACHE_TTL_MS = 30 * 6e4;
+  var STORAGE_CACHE_TTL_MS = 15 * 6e4;
+  var UNASSIGNED_CACHE_TTL_MS = 45e3;
   var STOP_STATUS_CODES = /* @__PURE__ */ new Set([401, 426, 429, 458, 512, 521]);
   var sleep2 = (ms) => ms <= 0 ? Promise.resolve() : new Promise((r) => setTimeout(r, ms));
   var randomPagePause = () => 250 + Math.floor(Math.random() * 200);
@@ -837,22 +839,46 @@
       __publicField(this, "isMock", false);
       __publicField(this, "clubCache", null);
       __publicField(this, "storageCache", null);
+      __publicField(this, "unassignedCache", null);
       __publicField(this, "consumedItemIds", /* @__PURE__ */ new Set());
       __publicField(this, "cacheGeneration", 0);
+      __publicField(this, "clubGen", 0);
+      __publicField(this, "storageGen", 0);
+      __publicField(this, "unassignedGen", 0);
       __publicField(this, "inFlightInventory", null);
     }
-    invalidateCache() {
+    hasWarmInventoryCache() {
+      const now = Date.now();
+      return Boolean(
+        this.clubCache && now - this.clubCache.fetchedAt < CLUB_CACHE_TTL_MS && this.storageCache && now - this.storageCache.fetchedAt < STORAGE_CACHE_TTL_MS
+      );
+    }
+    invalidateCache(scopes) {
+      const target = scopes && scopes.length > 0 ? new Set(scopes) : null;
+      const all = !target;
       this.cacheGeneration += 1;
-      this.clubCache = null;
-      this.storageCache = null;
+      if (all || target?.has("club")) {
+        this.clubGen += 1;
+        this.clubCache = null;
+      }
+      if (all || target?.has("storage")) {
+        this.storageGen += 1;
+        this.storageCache = null;
+      }
+      if (all || target?.has("unassigned")) {
+        this.unassignedGen += 1;
+        this.unassignedCache = null;
+      }
       this.inFlightInventory = null;
     }
-    removeItemsFromCache(ids) {
+    removeItemsFromCache(ids, permanent = true) {
       if (!ids || ids.length === 0) return;
       const idSet = new Set(ids.filter((n) => Number.isFinite(n) && n > 0));
       if (idSet.size === 0) return;
-      for (const id of idSet) {
-        this.consumedItemIds.add(id);
+      if (permanent) {
+        for (const id of idSet) {
+          this.consumedItemIds.add(id);
+        }
       }
       if (this.clubCache) {
         this.clubCache = {
@@ -866,9 +892,71 @@
           items: this.storageCache.items.filter((p) => !idSet.has(p.id))
         };
       }
+      if (this.unassignedCache) {
+        this.unassignedCache = {
+          ...this.unassignedCache,
+          items: this.unassignedCache.items.filter((p) => !idSet.has(p.id))
+        };
+      }
+    }
+    /**
+     * Incrementally patches local caches when cards move between Unassigned / Club / Storage / Transfer
+     * so we never have to re-scan 20-45 pages of Club after organizing packs or moving duplicates.
+     */
+    applyLocalMoveToCache(items, destination) {
+      const valid = items.filter((it) => it && Number.isFinite(it.id) && it.id > 0);
+      if (valid.length === 0) return;
+      const idSet = new Set(valid.map((it) => it.id));
+      if (destination === "club" || destination === "storage") {
+        for (const id of idSet) {
+          this.consumedItemIds.delete(id);
+        }
+      }
+      if (this.unassignedCache) {
+        this.unassignedCache = {
+          ...this.unassignedCache,
+          items: this.unassignedCache.items.filter((p) => !idSet.has(p.id))
+        };
+      }
+      if (this.clubCache) {
+        const remaining = this.clubCache.items.filter((p) => !idSet.has(p.id));
+        if (destination === "club") {
+          const movedToClub = valid.map((it) => ({
+            ...it,
+            isStorage: false,
+            isUnassigned: false,
+            isDuplicate: false,
+            sourceTag: it.sourceTag === "STO" || it.sourceTag === "DUP" ? it.isTradeable ? "TRD" : "UT" : it.sourceTag
+          }));
+          this.clubCache = {
+            items: [...remaining, ...movedToClub],
+            fetchedAt: Date.now()
+          };
+        } else {
+          this.clubCache = { ...this.clubCache, items: remaining };
+        }
+      }
+      if (this.storageCache) {
+        const remaining = this.storageCache.items.filter((p) => !idSet.has(p.id));
+        if (destination === "storage") {
+          const movedToStorage = valid.map((it) => ({
+            ...it,
+            isStorage: true,
+            isUnassigned: false,
+            isTradeable: false,
+            sourceTag: "STO"
+          }));
+          this.storageCache = {
+            items: [...remaining, ...movedToStorage],
+            fetchedAt: Date.now()
+          };
+        } else {
+          this.storageCache = { ...this.storageCache, items: remaining };
+        }
+      }
     }
     async getClubPlayers(forceRefresh = false, onProgress) {
-      if (!forceRefresh && this.clubCache && Date.now() - this.clubCache.fetchedAt < INVENTORY_CACHE_TTL_MS) {
+      if (!forceRefresh && this.clubCache && Date.now() - this.clubCache.fetchedAt < CLUB_CACHE_TTL_MS) {
         const liveCached = this.clubCache.items.filter((p) => !this.consumedItemIds.has(p.id));
         onProgress?.({
           phase: "club",
@@ -883,7 +971,7 @@
       const testCriteria = createPlayerSearchCriteria(pw, 0, false);
       if (!testCriteria) return [];
       markEAItemPilesDirty(pw, ["CLUB"]);
-      const startGen = this.cacheGeneration;
+      const startGen = this.clubGen;
       try {
         pw.services.Club.clubDao?.resetStatsCache?.();
         pw.services.Club.getStats?.();
@@ -931,7 +1019,7 @@
         }
         offset += items.length;
       }
-      if (this.cacheGeneration === startGen) {
+      if (this.clubGen === startGen) {
         this.clubCache = { items: gathered, fetchedAt: Date.now() };
       }
       onProgress?.({
@@ -942,7 +1030,7 @@
       return gathered.slice();
     }
     async getStoragePlayers(forceRefresh = false, onProgress) {
-      if (!forceRefresh && this.storageCache && Date.now() - this.storageCache.fetchedAt < INVENTORY_CACHE_TTL_MS) {
+      if (!forceRefresh && this.storageCache && Date.now() - this.storageCache.fetchedAt < STORAGE_CACHE_TTL_MS) {
         const liveCached = this.storageCache.items.filter((p) => !this.consumedItemIds.has(p.id));
         onProgress?.({
           phase: "storage",
@@ -957,7 +1045,7 @@
       const testCriteria = createPlayerSearchCriteria(pw, 0, true);
       if (!testCriteria) return [];
       markEAItemPilesDirty(pw, ["STORAGE"]);
-      const startGen = this.cacheGeneration;
+      const startGen = this.storageGen;
       const gathered = [];
       const seenIds = /* @__PURE__ */ new Set();
       let offset = 0;
@@ -999,7 +1087,7 @@
         }
         offset += items.length;
       }
-      if (this.cacheGeneration === startGen) {
+      if (this.storageGen === startGen) {
         this.storageCache = { items: gathered, fetchedAt: Date.now() };
       }
       onProgress?.({
@@ -1009,9 +1097,20 @@
       });
       return gathered.slice();
     }
-    async getUnassignedPlayers(onProgress) {
+    async getUnassignedPlayers(onProgress, forceRefresh = false) {
+      if (!forceRefresh && this.unassignedCache && Date.now() - this.unassignedCache.fetchedAt < UNASSIGNED_CACHE_TTL_MS) {
+        const liveCached = this.unassignedCache.items.filter((p) => !this.consumedItemIds.has(p.id));
+        onProgress?.({
+          phase: "unassigned",
+          fetchedCount: liveCached.length,
+          fromCache: true,
+          message: `\u4F7F\u7528\u672A\u5206\u914D\u5FEB\u53D6\uFF08${liveCached.length} \u5F35\uFF09`
+        });
+        return liveCached;
+      }
       const pw = getPageWindow();
       if (!pw.services?.Item?.requestUnassignedItems) return [];
+      const startGen = this.unassignedGen;
       markEAItemPilesDirty(pw, ["PURCHASED", "INBOX"]);
       onProgress?.({
         phase: "unassigned",
@@ -1021,6 +1120,9 @@
       const res = await observeAsPromise(pw.services.Item.requestUnassignedItems());
       const items = res?.response?.items ?? [];
       const normalized = items.filter((r) => typeof r?.isPlayer === "function" ? r.isPlayer() : true).map((r) => normalizeEAItem(r, { isUnassigned: true })).filter((item) => !this.consumedItemIds.has(item.id));
+      if (this.unassignedGen === startGen) {
+        this.unassignedCache = { items: normalized, fetchedAt: Date.now() };
+      }
       onProgress?.({
         phase: "unassigned",
         fetchedCount: normalized.length,
@@ -1038,6 +1140,30 @@
     async getAllInventory(onProgress, forceRefresh = false) {
       if (forceRefresh) {
         this.invalidateCache();
+      }
+      const now = Date.now();
+      if (!forceRefresh && this.clubCache && now - this.clubCache.fetchedAt < CLUB_CACHE_TTL_MS && this.storageCache && now - this.storageCache.fetchedAt < STORAGE_CACHE_TTL_MS && this.unassignedCache && now - this.unassignedCache.fetchedAt < UNASSIGNED_CACHE_TTL_MS) {
+        const seen = /* @__PURE__ */ new Set();
+        const all = [];
+        for (const item of [
+          ...this.storageCache.items,
+          ...this.unassignedCache.items,
+          ...this.clubCache.items
+        ]) {
+          if (item.id > 0) {
+            if (this.consumedItemIds.has(item.id)) continue;
+            if (seen.has(item.id)) continue;
+            seen.add(item.id);
+          }
+          all.push(item);
+        }
+        onProgress?.({
+          phase: "done",
+          fetchedCount: all.length,
+          fromCache: true,
+          message: `\u4F7F\u7528\u672C\u5730\u5FEB\u53D6\uFF08\u5171 ${all.length} \u5F35\uFF0C\u514D\u91CD\u8B80\uFF09`
+        });
+        return all;
       }
       const existing = this.inFlightInventory;
       if (existing && existing.generation === this.cacheGeneration) {
@@ -1061,7 +1187,7 @@
       };
       const run = (async () => {
         const storage = await this.getStoragePlayers(forceRefresh, emit);
-        const unassigned = await this.getUnassignedPlayers(emit);
+        const unassigned = await this.getUnassignedPlayers(emit, forceRefresh);
         const club = await this.getClubPlayers(forceRefresh, emit);
         const seen = /* @__PURE__ */ new Set();
         const all = [];
@@ -1340,8 +1466,8 @@
             pw.services.SBC.submitStreamlinedChallenge(raw, itemIds)
           );
           if (res?.success) {
-            this.removeItemsFromCache(itemIds);
-            this.invalidateCache();
+            this.removeItemsFromCache(itemIds, true);
+            this.invalidateCache(["unassigned"]);
             safeCall(workAreaCtrl, "refresh");
             safeCall(workAreaCtrl, "updateView");
             await this.syncMainView({ movedDestinations: ["storage", "club"], movedIds: itemIds });
@@ -1382,7 +1508,7 @@
         }
         const res = await observeAsPromise(moveObservable);
         if (res?.success) {
-          this.invalidateCache();
+          this.applyLocalMoveToCache([item], destination);
           const destPile = destination === "storage" ? "STORAGE" : destination === "transfer" ? "TRANSFER" : "CLUB";
           markEAItemPilesDirty(pw, ["PURCHASED", "INBOX", destPile], true);
         }
@@ -1434,7 +1560,7 @@
         }
         const res = await observeAsPromise(moveObservable);
         if (res?.success) {
-          this.invalidateCache();
+          this.applyLocalMoveToCache(valid, destination);
           const destPile = destination === "storage" ? "STORAGE" : destination === "transfer" ? "TRANSFER" : "CLUB";
           markEAItemPilesDirty(pw, ["PURCHASED", "INBOX", destPile], true);
           return {
@@ -2157,10 +2283,54 @@
           return res;
         });
       }
+      const resolvePileDest = (rawPile) => {
+        const ItemPile = pw.ItemPile ?? { CLUB: 7, TRANSFER: 5, STORAGE: 11 };
+        const num = Number(rawPile);
+        if (Number.isFinite(num)) {
+          if (num === (ItemPile.STORAGE ?? 11)) return "storage";
+          if (num === (ItemPile.CLUB ?? 7)) return "club";
+          if (num === (ItemPile.TRANSFER ?? 5)) return "transfer";
+        }
+        if (typeof rawPile === "string") {
+          const low = rawPile.toLowerCase();
+          if (low.includes("storage")) return "storage";
+          if (low.includes("club")) return "club";
+          if (low.includes("transfer")) return "transfer";
+        }
+        return void 0;
+      };
+      const extractMovedPlayers = (arg, dest) => {
+        const list = Array.isArray(arg) ? arg : [arg];
+        const moved = [];
+        for (const entry of list) {
+          const rawItem = entry?._item ?? entry?.item ?? entry;
+          if (!rawItem || typeof rawItem !== "object") continue;
+          if (typeof rawItem.isPlayer === "function" && safeCall(rawItem, "isPlayer") === false) {
+            continue;
+          }
+          const id = Number(rawItem.id ?? rawItem._metaData?.id ?? 0);
+          const defId = Number(rawItem.definitionId ?? rawItem.resourceId ?? 0);
+          if (id > 0 && defId > 0) {
+            moved.push(normalizeEAItem(rawItem, { isStorage: dest === "storage" }));
+          }
+        }
+        return moved;
+      };
       for (const method of ["move", "swapDuplicateWithClub", "redeem"]) {
         hookOnce(target, method, (orig) => function(...args) {
           const isInternal = (Number(pw.__FC27E_INTERNAL_MOVE_DEPTH__) || 0) > 0;
           const hasPlayer = containsAnyPlayerOrUnknown(args[0]);
+          const moveDestination = method === "move" ? resolvePileDest(args[1]) : void 0;
+          let movedItems = [];
+          let removedIds = [];
+          try {
+            if (!isInternal && hasPlayer) {
+              removedIds = extractItemIdsFromArg(args[0]);
+              movedItems = extractMovedPlayers(args[0], moveDestination);
+            }
+          } catch {
+            movedItems = [];
+          }
           const res = orig.apply(this, args);
           if (!isInternal && hasPlayer) {
             attachSuccessObserver(res, () => {
@@ -2168,7 +2338,11 @@
                 markEAItemPilesDirty(pw, ["PURCHASED", "INBOX", "STORAGE", "CLUB", "TRANSFER"]);
                 pw.__FC27E_HOOK_HANDLERS__?.current?.onPoolMutated?.({
                   reason: "item_move",
-                  label: "\u5361\u7247\u79FB\u52D5\u5B8C\u6210\uFF0C\u6B63\u5728\u81EA\u52D5\u5237\u65B0\u5361\u6C60..."
+                  removedIds: removedIds.length > 0 ? removedIds : void 0,
+                  movedItems: movedItems.length > 0 ? movedItems : void 0,
+                  moveDestination,
+                  permanent: false,
+                  label: "\u5361\u7247\u79FB\u52D5\u5B8C\u6210\uFF0C\u6B63\u5728\u540C\u6B65\u5361\u6C60..."
                 });
               } catch {
               }
@@ -2193,7 +2367,8 @@
                 pw.__FC27E_HOOK_HANDLERS__?.current?.onPoolMutated?.({
                   reason: "item_discard",
                   removedIds,
-                  label: "\u5361\u7247\u5DF2\u79FB\u9664\uFF0F\u4E0A\u67B6\uFF0C\u6B63\u5728\u81EA\u52D5\u5237\u65B0\u5361\u6C60..."
+                  permanent: method === "discard",
+                  label: method === "discard" ? "\u5361\u7247\u5DF2\u68C4\u7F6E\uFF0C\u6B63\u5728\u66F4\u65B0\u5361\u6C60..." : "\u5361\u7247\u5DF2\u4E0A\u67B6\u8F49\u6703\u5E02\u5834\uFF0C\u6B63\u5728\u66F4\u65B0\u5361\u6C60..."
                 });
               } catch {
               }
@@ -2652,7 +2827,7 @@
       });
       return this.storagePlayers.slice();
     }
-    async getUnassignedPlayers(onProgress) {
+    async getUnassignedPlayers(onProgress, _forceRefresh = false) {
       onProgress?.({
         phase: "unassigned",
         fetchedCount: this.unassignedPlayers.length,
@@ -2663,14 +2838,50 @@
     async getTransferPlayers() {
       return this.transferPlayers.slice();
     }
-    invalidateCache() {
+    invalidateCache(_scopes) {
     }
-    removeItemsFromCache(ids) {
+    hasWarmInventoryCache() {
+      return true;
+    }
+    removeItemsFromCache(ids, _permanent = true) {
       if (!ids || ids.length === 0) return;
       const idSet = new Set(ids);
       this.clubPlayers = this.clubPlayers.filter((p) => !idSet.has(p.id));
       this.storagePlayers = this.storagePlayers.filter((p) => !idSet.has(p.id));
       this.unassignedPlayers = this.unassignedPlayers.filter((p) => !idSet.has(p.id));
+    }
+    applyLocalMoveToCache(items, destination) {
+      for (const item of items) {
+        const removeFrom = (arr) => arr.filter((p) => p.id !== item.id);
+        this.unassignedPlayers = removeFrom(this.unassignedPlayers);
+        this.storagePlayers = removeFrom(this.storagePlayers);
+        this.clubPlayers = removeFrom(this.clubPlayers);
+        this.transferPlayers = removeFrom(this.transferPlayers);
+        if (destination === "storage") {
+          this.storagePlayers.push({
+            ...item,
+            isStorage: true,
+            isUnassigned: false,
+            isTradeable: false,
+            sourceTag: "STO"
+          });
+        } else if (destination === "club") {
+          this.clubPlayers.push({
+            ...item,
+            isStorage: false,
+            isUnassigned: false,
+            isDuplicate: false,
+            sourceTag: item.isTradeable ? "TRD" : "UT"
+          });
+        } else {
+          this.transferPlayers.push({
+            ...item,
+            isStorage: false,
+            isUnassigned: false,
+            sourceTag: "TRD"
+          });
+        }
+      }
     }
     async getAllInventory(onProgress, _forceRefresh = false) {
       const storage = await this.getStoragePlayers(false, onProgress);
@@ -4885,7 +5096,7 @@
   }
 
   // src/types.ts
-  var PLUGIN_VERSION = "1.3.0";
+  var PLUGIN_VERSION = "1.3.1";
   var REPO_HOMEPAGE_URL = "https://github.com/xsonwong/fc27-companion-enhancer";
   var USERSCRIPT_DOWNLOAD_URL = "https://raw.githubusercontent.com/xsonwong/fc27-companion-enhancer/main/dist/fc27-companion-enhancer.user.js";
   var DEFAULT_SETTINGS = {
@@ -6518,12 +6729,6 @@
       }
     }
     handlePoolMutated(event) {
-      if (event.removedIds && event.removedIds.length > 0) {
-        this.deps.bridge.removeItemsFromCache?.(event.removedIds);
-      }
-      this.deps.bridge.invalidateCache?.();
-      this.poolStale = true;
-      this.lastSolvePool = [];
       this.slotSwapHistory.clear();
       this.excludedSwapIds.clear();
       this.openSwapPickerSlot = null;
@@ -6533,9 +6738,118 @@
         this.lastStreamResult = null;
         this.tradPlans = [];
         this.streamPlans = [];
-        if (this.isOpen && this.activeTab === "sbc") {
-          void this.renderDrawer();
+      }
+      const isWarm = Boolean(
+        this.deps.bridge.hasWarmInventoryCache?.() || this.lastSolvePool.length > 0
+      );
+      if ((event.reason === "sbc_submit" || event.reason === "item_discard") && event.removedIds && event.removedIds.length > 0 && isWarm) {
+        const permanent = event.permanent !== false;
+        const idSet = new Set(event.removedIds.filter((n) => Number.isFinite(n) && n > 0));
+        this.deps.bridge.removeItemsFromCache?.(Array.from(idSet), permanent);
+        if (event.reason === "sbc_submit") {
+          this.deps.bridge.invalidateCache?.(["unassigned"]);
         }
+        if (this.lastSolvePool.length > 0) {
+          this.lastSolvePool = this.lastSolvePool.filter((p) => !idSet.has(p.id));
+          this.lastPoolCount = this.lastSolvePool.length;
+        } else if (this.lastPoolCount !== null) {
+          this.lastPoolCount = Math.max(0, this.lastPoolCount - idSet.size);
+        }
+        this.lastPoolRefreshAt = Date.now();
+        this.poolStale = false;
+        if (!this.busy) {
+          const msg = event.reason === "sbc_submit" ? `\u2705 SBC \u5DF2\u63D0\u4EA4\uFF0C\u5DF2\u5373\u6642\u79FB\u9664 ${idSet.size} \u5F35\u5361\uFF08\u514D\u91CD\u8B80\u7403\u6703\uFF09` : `\u2705 \u5DF2\u5373\u6642\u79FB\u9664 ${idSet.size} \u5F35\u5361\uFF08\u514D\u91CD\u8B80\u7403\u6703\uFF09`;
+          this.setLiveStatus({
+            active: false,
+            stage: "done",
+            message: msg,
+            percent: 100,
+            resetTimer: true
+          });
+          this.deps.onStateChange?.();
+        }
+        if (this.isOpen && this.activeTab !== "templates") {
+          const activeEl = document.activeElement;
+          const editingInput = activeEl && (activeEl.tagName === "INPUT" || activeEl.tagName === "TEXTAREA");
+          if (!editingInput) {
+            void this.renderDrawer();
+          }
+        }
+        return;
+      }
+      if (event.reason === "item_move" && event.movedItems && event.movedItems.length > 0 && event.moveDestination && isWarm) {
+        this.deps.bridge.applyLocalMoveToCache?.(event.movedItems, event.moveDestination);
+        if (this.lastSolvePool.length > 0) {
+          const movedIds = new Set(event.movedItems.map((it) => it.id));
+          const kept = this.lastSolvePool.filter((p) => !movedIds.has(p.id));
+          if (event.moveDestination === "club") {
+            this.lastSolvePool = [
+              ...kept,
+              ...event.movedItems.map((it) => ({
+                ...it,
+                isStorage: false,
+                isUnassigned: false,
+                isDuplicate: false
+              }))
+            ];
+          } else if (event.moveDestination === "storage") {
+            this.lastSolvePool = [
+              ...kept,
+              ...event.movedItems.map((it) => ({
+                ...it,
+                isStorage: true,
+                isUnassigned: false,
+                isTradeable: false,
+                sourceTag: "STO"
+              }))
+            ];
+          } else {
+            this.lastSolvePool = kept;
+          }
+          this.lastPoolCount = this.lastSolvePool.length;
+        }
+        this.lastPoolRefreshAt = Date.now();
+        this.poolStale = false;
+        if (!this.busy) {
+          const msg = `\u2705 \u5DF2\u5373\u6642\u540C\u6B65\u79FB\u52D5 ${event.movedItems.length} \u5F35\u5361\uFF08\u514D\u91CD\u8B80\u7403\u6703\uFF09`;
+          this.setLiveStatus({
+            active: false,
+            stage: "done",
+            message: msg,
+            percent: 100,
+            resetTimer: true
+          });
+          this.deps.onStateChange?.();
+        }
+        if (this.isOpen && this.activeTab !== "templates") {
+          const activeEl = document.activeElement;
+          const editingInput = activeEl && (activeEl.tagName === "INPUT" || activeEl.tagName === "TEXTAREA");
+          if (!editingInput) {
+            void this.renderDrawer();
+          }
+        }
+        return;
+      }
+      if (event.removedIds && event.removedIds.length > 0) {
+        this.deps.bridge.removeItemsFromCache?.(event.removedIds, event.permanent !== false);
+      }
+      let scopesToInvalidate;
+      if (event.reason === "pack_open") {
+        scopesToInvalidate = ["unassigned"];
+      } else if (event.reason === "item_move" && event.moveDestination === "storage") {
+        scopesToInvalidate = ["unassigned", "storage"];
+      } else if (event.reason === "item_move" && event.moveDestination === "transfer") {
+        scopesToInvalidate = ["unassigned"];
+      } else {
+        scopesToInvalidate = ["club", "storage", "unassigned"];
+      }
+      this.deps.bridge.invalidateCache?.(scopesToInvalidate);
+      if (scopesToInvalidate.includes("club") || scopesToInvalidate.includes("storage")) {
+        this.poolStale = true;
+        this.lastSolvePool = [];
+      }
+      if (event.reason === "sbc_submit" && this.isOpen && this.activeTab === "sbc") {
+        void this.renderDrawer();
       }
       if (!this.deps.settings.autoRefreshPool) {
         const shortLabel = event.label.replace(/，正在自動刷新卡池\.\.\.$/, "");
@@ -6543,7 +6857,7 @@
           this.setLiveStatus({
             active: false,
             stage: "done",
-            message: `${shortLabel}\uFF0C\u5DF2\u6E05\u9664\u820A\u5FEB\u53D6\uFF08\u4E0B\u6B21\u6C42\u89E3\u6642\u91CD\u65B0\u8B80\u53D6\uFF09`,
+            message: `${shortLabel}\uFF0C\u5DF2\u6A19\u8A18\u5C40\u90E8\u66F4\u65B0\uFF08\u4E0B\u6B21\u4F7F\u7528\u6642\u81EA\u52D5\u8B80\u53D6\uFF09`,
             percent: 100,
             resetTimer: true
           });
@@ -6551,10 +6865,11 @@
         return;
       }
       if (!this.busy) {
+        const lightLabel = event.reason === "pack_open" ? "\u958B\u5305\u5B8C\u6210\uFF0C\u6B63\u5728\u66F4\u65B0\u672A\u5206\u914D\u5340\uFF08\u4FDD\u7559\u7403\u6703\u5FEB\u53D6\uFF09..." : event.label;
         this.setLiveStatus({
           active: true,
           stage: "pool",
-          message: event.label,
+          message: lightLabel,
           percent: null,
           resetTimer: true
         });
@@ -6574,24 +6889,42 @@
         if (this.busy) {
           this.autoRefreshTimer = setTimeout(() => {
             this.autoRefreshTimer = null;
-            if (this.mounted && !this.busy && this.poolStale) {
-              void this.runBackgroundPoolRefresh(event);
+            if (this.mounted && !this.busy && (this.poolStale || event.reason === "pack_open")) {
+              void this.runBackgroundPoolRefresh(event, false);
             }
           }, 800);
           return;
         }
-        void this.runBackgroundPoolRefresh(event);
+        void this.runBackgroundPoolRefresh(event, false);
       }, delay);
     }
-    async runBackgroundPoolRefresh(event) {
+    async runBackgroundPoolRefresh(event, forceFull = false) {
       if (!this.mounted) return null;
       this.autoRefreshInFlight = true;
       try {
+        if (!forceFull && event?.reason === "pack_open" && !this.deps.bridge.hasWarmInventoryCache?.()) {
+          const unassigned = await this.deps.bridge.getUnassignedPlayers((p) => {
+            if (!this.busy && this.mounted) {
+              this.handleInventoryProgress(p);
+            }
+          }, true);
+          this.lastPoolRefreshAt = Date.now();
+          if (!this.mounted) return unassigned;
+          if (!this.busy) {
+            const msg = `\u2705 \u958B\u5305\u5B8C\u6210\uFF0C\u5DF2\u66F4\u65B0\u672A\u5206\u914D\u5340\uFF08${unassigned.length} \u5F35\uFF0C\u514D\u91CD\u6383\u7403\u6703\uFF09`;
+            this.setLiveStatus({ active: false, stage: "done", message: msg, percent: 100 });
+            this.deps.onStateChange?.();
+            if (this.isOpen && this.activeTab === "pack") {
+              await this.renderDrawer();
+            }
+          }
+          return unassigned;
+        }
         const inventory = await this.deps.bridge.getAllInventory((p) => {
           if (!this.busy && this.mounted) {
             this.handleInventoryProgress(p);
           }
-        }, true);
+        }, forceFull);
         this.lastPoolRefreshAt = Date.now();
         this.lastPoolCount = inventory.length;
         this.poolStale = false;
@@ -6603,9 +6936,9 @@
           if (event?.reason === "sbc_submit") {
             msg = `\u2705 SBC \u63D0\u4EA4\u5F8C\u5361\u6C60\u5DF2\u81EA\u52D5\u66F4\u65B0\uFF08\u5171 ${inventory.length} \u5F35\uFF09`;
           } else if (event?.reason === "pack_open") {
-            msg = unassignedCount > 0 ? `\u2705 \u958B\u5305\u5F8C\u5361\u6C60\u5DF2\u81EA\u52D5\u66F4\u65B0\uFF08\u5171 ${inventory.length} \u5F35\uFF0C\u672A\u5206\u914D ${unassignedCount} \u5F35\uFF09` : `\u2705 \u958B\u5305\u5F8C\u5361\u6C60\u5DF2\u81EA\u52D5\u66F4\u65B0\uFF08\u5171 ${inventory.length} \u5F35\uFF09`;
+            msg = unassignedCount > 0 ? `\u2705 \u958B\u5305\u5F8C\u5DF2\u66F4\u65B0\u672A\u5206\u914D\u5340\uFF08\u672A\u5206\u914D ${unassignedCount} \u5F35 \xB7 \u7E3D\u8A08 ${inventory.length} \u5F35\uFF09` : `\u2705 \u958B\u5305\u5F8C\u5361\u6C60\u5DF2\u540C\u6B65\uFF08\u5171 ${inventory.length} \u5F35\uFF09`;
           } else if (event?.reason === "item_move" || event?.reason === "item_discard") {
-            msg = `\u2705 \u5361\u6C60\u5DF2\u81EA\u52D5\u540C\u6B65\uFF08\u5171 ${inventory.length} \u5F35\uFF09`;
+            msg = `\u2705 \u5361\u6C60\u5DF2\u5C40\u90E8\u540C\u6B65\uFF08\u5171 ${inventory.length} \u5F35\uFF09`;
           }
           this.setLiveStatus({ active: false, stage: "done", message: msg, percent: 100 });
           this.showToast(msg, "success");
@@ -6640,11 +6973,11 @@
       this.setLiveStatus({
         active: true,
         stage: "pool",
-        message: "\u6B63\u5728\u91CD\u65B0\u8B80\u53D6\u7403\u6703\u3001SBC \u5009\u5EAB\u53CA\u672A\u5206\u914D\u5361\u6C60...",
+        message: "\u6B63\u5728\u624B\u52D5\u5B8C\u6574\u91CD\u65B0\u8B80\u53D6\u7403\u6703\u3001SBC \u5009\u5EAB\u53CA\u672A\u5206\u914D\u5361\u6C60...",
         percent: 5,
         resetTimer: true
       });
-      await this.runBackgroundPoolRefresh();
+      await this.runBackgroundPoolRefresh(void 0, true);
     }
     getPoolSyncState() {
       return {
@@ -6805,15 +7138,15 @@
         this.showToast("\u8ACB\u5148\u9032\u5165\u4EFB\u4F55 SBC \u6311\u6230\u9801\u9762", "warning");
         return null;
       }
-      const hadPendingRefresh = Boolean(this.autoRefreshTimer || this.autoRefreshInFlight);
       const externalPitchCleared = challenge.kind === "traditional" && this.solvedChallengeId === challenge.id && Boolean(this.lastTradResult?.squad.some(Boolean)) && challenge.existingPlayers.every((p) => p === null);
-      const mustForceRefresh = this.poolStale || hadPendingRefresh || externalPitchCleared;
+      const mustForceFull = externalPitchCleared;
+      const isWarm = Boolean(this.deps.bridge.hasWarmInventoryCache?.());
       this.cancelPendingAutoRefresh();
       this.busy = true;
       this.setLiveStatus({
         active: true,
         stage: "pool",
-        message: mustForceRefresh ? "\u5075\u6E2C\u5230\u5361\u6C60\u8B8A\u52D5\uFF0C\u6B63\u5728\u5F37\u5236\u91CD\u65B0\u8B80\u53D6\u6700\u65B0\u7403\u6703\u8207\u5009\u5EAB..." : "\u6B63\u5728\u8B80\u53D6\u7403\u6703\u3001SBC \u5009\u5EAB\u53CA\u672A\u5206\u914D\u5361\u6C60...",
+        message: mustForceFull ? "\u5075\u6E2C\u5230\u9663\u5BB9\u5DF2\u88AB\u6E05\u7A7A\uFF0C\u6B63\u5728\u5F37\u5236\u91CD\u65B0\u8B80\u53D6\u6700\u65B0\u7403\u6703\u8207\u5009\u5EAB..." : isWarm && !this.poolStale ? "\u4F7F\u7528\u672C\u5730\u5FEB\u53D6\u6E96\u5099\u8A08\u7B97 SBC \u65B9\u6848..." : "\u6B63\u5728\u8B80\u53D6\u7403\u6703\u3001SBC \u5009\u5EAB\u53CA\u672A\u5206\u914D\u5361\u6C60...",
         percent: 5,
         resetTimer: true
       });
@@ -6821,7 +7154,7 @@
         const activeIds = await this.deps.bridge.getActiveSquadPlayerIds();
         const inventory = await this.deps.bridge.getAllInventory(
           this.handleInventoryProgress,
-          mustForceRefresh
+          mustForceFull
         );
         this.lastPoolCount = inventory.length;
         this.lastPoolRefreshAt = Date.now();
@@ -7467,8 +7800,7 @@
             if (statusEl) statusEl.textContent = this.statusText;
           },
           async (batch) => {
-            this.deps.bridge.invalidateCache?.();
-            this.poolStale = true;
+            this.deps.bridge.invalidateCache?.(["unassigned"]);
             liveSyncedBatches += 1;
             await this.deps.bridge.syncMainView?.({
               movedDestinations: [batch.destination],
@@ -7478,8 +7810,7 @@
         );
         const movedTotal = summary.movedToStorage + summary.movedToClub + summary.movedToTransfer;
         if (movedTotal > 0) {
-          this.deps.bridge.invalidateCache?.();
-          this.poolStale = true;
+          this.deps.bridge.invalidateCache?.(["unassigned"]);
           if (liveSyncedBatches === 0) {
             const movedDestinations = [];
             if (summary.movedToStorage > 0) movedDestinations.push("storage");
@@ -7496,23 +7827,15 @@
               movedIds: summary.movedIds
             });
           }
-          if (this.deps.settings.autoRefreshPool) {
-            this.setLiveStatus({
-              active: true,
-              stage: "pool",
-              message: "\u6574\u7406\u5B8C\u6210\uFF0C\u6B63\u5728\u81EA\u52D5\u5237\u65B0\u7403\u6703\u8207\u5009\u5EAB\u5361\u6C60...",
-              percent: null
-            });
-            const refreshed = await this.deps.bridge.getAllInventory(
-              this.handleInventoryProgress,
-              true
-            );
+          if (this.deps.settings.autoRefreshPool && this.deps.bridge.hasWarmInventoryCache?.()) {
+            const refreshed = await this.deps.bridge.getAllInventory(void 0, false);
             this.lastPoolCount = refreshed.length;
             this.lastPoolRefreshAt = Date.now();
+            this.lastSolvePool = refreshed.slice();
             this.poolStale = false;
           }
         }
-        this.statusText = summary.aborted ? "\u5DF2\u53D6\u6D88\u57F7\u884C" : `\u5B8C\u6210\uFF1A\u5009\u5EAB ${summary.movedToStorage}\u3001\u7403\u6703 ${summary.movedToClub}\u3001\u8F49\u6703 ${summary.movedToTransfer}${movedTotal > 0 && this.deps.settings.autoRefreshPool ? "\uFF08\u5361\u6C60\u5DF2\u540C\u6B65\uFF09" : ""}`;
+        this.statusText = summary.aborted ? "\u5DF2\u53D6\u6D88\u57F7\u884C" : `\u5B8C\u6210\uFF1A\u5009\u5EAB ${summary.movedToStorage}\u3001\u7403\u6703 ${summary.movedToClub}\u3001\u8F49\u6703 ${summary.movedToTransfer}${movedTotal > 0 ? "\uFF08\u5DF2\u5373\u6642\u540C\u6B65\uFF0C\u514D\u91CD\u8B80\u7403\u6703\uFF09" : ""}`;
         this.setLiveStatus({
           active: false,
           stage: summary.aborted ? "warning" : "done",
@@ -8144,7 +8467,7 @@
       });
     }
     async renderLocksTab(body) {
-      if (!body.querySelector('[data-el="lock-search"]')) {
+      if (!body.querySelector('[data-el="lock-search"]') && !this.deps.bridge.hasWarmInventoryCache?.()) {
         body.innerHTML = `<div class="fc27e-card"><div class="fc27e-live-status-main"><span class="fc27e-spinner"></span><span>\u6B63\u5728\u8B80\u53D6\u7403\u6703\u8207\u5009\u5EAB\u5361\u6C60...</span></div></div>`;
       }
       const [inventory, activeIds] = await Promise.all([
@@ -8152,8 +8475,6 @@
         this.deps.bridge.getActiveSquadPlayerIds()
       ]);
       const p = this.deps.settings.protection;
-      const query = this.lockSearch.trim().toLowerCase();
-      const filtered = inventory.filter((it) => !query || it.name.toLowerCase().includes(query) || String(it.rating).includes(query)).sort((a, b) => b.rating - a.rating).slice(0, 35);
       body.innerHTML = `
       <div class="fc27e-card">
         <div class="fc27e-card-title"><span>\u9632\u5446\u4FDD\u8B77\u898F\u5247</span></div>
@@ -8170,35 +8491,54 @@
       </div>
       <div class="fc27e-card">
         <div class="fc27e-card-title">
-          <span>\u624B\u52D5\u9396\u5B9A\u540D\u55AE (${this.deps.lockManager.getStats().itemCount})</span>
+          <span data-el="lock-count-title">\u624B\u52D5\u9396\u5B9A\u540D\u55AE (${this.deps.lockManager.getStats().itemCount})</span>
           <button type="button" class="fc27e-btn fc27e-btn-sm" data-el="clear-locks">\u6E05\u7A7A\u9396\u5B9A</button>
         </div>
-        <input class="fc27e-input" data-el="lock-search" placeholder="\u641C\u5C0B\u7403\u54E1\u540D\u7A31\u6216 OVR..." value="${this.lockSearch}" style="margin-bottom:8px;" />
-        ${filtered.map((item) => {
-        const locked = this.deps.lockManager.isLocked(item);
-        const reason = getProtectionReason(item, p, this.deps.lockManager, activeIds);
-        const meta = computeMetaBadge(item);
-        const rb = getNonCommonRarityBadge(item);
-        const rarityHtml = rb ? `<span class="fc27e-rarity-badge is-inline is-${rb.variant}" title="${rb.title.replace(/"/g, "&quot;")}">${rb.label}</span>` : "";
-        const price = this.deps.priceService.getDisplayPrice(item);
-        return `<div class="fc27e-player-row">
-              <div style="min-width:0;">
-                <div style="font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
-                  [${meta.tier}] ${item.name} (${item.rating}) ${item.preferredPosition}
-                </div>
-                <div style="font-size:10px;color:${reason ? "#fca5a5" : "#34d399"};display:flex;align-items:center;gap:4px;flex-wrap:wrap;">
-                  ${rarityHtml}
-                  <span class="fc27e-ut-badge ${item.isTradeable ? "is-trd" : "is-ut"}">${item.isTradeable ? "TRD" : "\u2298UT"}</span>
-                  <span>${item.sourceTag} \xB7 ${formatCompactPrice(price.price)} \xB7 ${reason ?? "\u53EF\u7528\u4F5C SBC"}</span>
-                </div>
-              </div>
-              <button type="button" class="fc27e-btn fc27e-btn-sm ${locked ? "fc27e-btn-danger" : ""}" data-lock-id="${item.id}">
-                ${locked ? "\u{1F512} \u5DF2\u9396" : "\u{1F513} \u9396\u5B9A"}
-              </button>
-            </div>`;
-      }).join("")}
+        <input class="fc27e-input" data-el="lock-search" placeholder="\u641C\u5C0B\u7403\u54E1\u540D\u7A31\u6216 OVR..." value="${this.lockSearch.replace(/"/g, "&quot;")}" style="margin-bottom:8px;" />
+        <div data-el="lock-list"></div>
       </div>
     `;
+      const listEl = body.querySelector('[data-el="lock-list"]');
+      const renderLockList = () => {
+        const query = this.lockSearch.trim().toLowerCase();
+        const filtered = inventory.filter(
+          (it) => !query || it.name.toLowerCase().includes(query) || String(it.rating).includes(query)
+        ).sort((a, b) => b.rating - a.rating).slice(0, 35);
+        listEl.innerHTML = filtered.map((item) => {
+          const locked = this.deps.lockManager.isLocked(item);
+          const reason = getProtectionReason(item, p, this.deps.lockManager, activeIds);
+          const meta = computeMetaBadge(item);
+          const rb = getNonCommonRarityBadge(item);
+          const rarityHtml = rb ? `<span class="fc27e-rarity-badge is-inline is-${rb.variant}" title="${rb.title.replace(/"/g, "&quot;")}">${rb.label}</span>` : "";
+          const price = this.deps.priceService.getDisplayPrice(item);
+          return `<div class="fc27e-player-row">
+            <div style="min-width:0;">
+              <div style="font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
+                [${meta.tier}] ${item.name} (${item.rating}) ${item.preferredPosition}
+              </div>
+              <div style="font-size:10px;color:${reason ? "#fca5a5" : "#34d399"};display:flex;align-items:center;gap:4px;flex-wrap:wrap;">
+                ${rarityHtml}
+                <span class="fc27e-ut-badge ${item.isTradeable ? "is-trd" : "is-ut"}">${item.isTradeable ? "TRD" : "\u2298UT"}</span>
+                <span>${item.sourceTag} \xB7 ${formatCompactPrice(price.price)} \xB7 ${reason ?? "\u53EF\u7528\u4F5C SBC"}</span>
+              </div>
+            </div>
+            <button type="button" class="fc27e-btn fc27e-btn-sm ${locked ? "fc27e-btn-danger" : ""}" data-lock-id="${item.id}">
+              ${locked ? "\u{1F512} \u5DF2\u9396" : "\u{1F513} \u9396\u5B9A"}
+            </button>
+          </div>`;
+        }).join("");
+        listEl.querySelectorAll("[data-lock-id]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const id = Number(btn.dataset.lockId);
+            const item = inventory.find((it) => it.id === id);
+            if (item) {
+              this.deps.lockManager.toggleLock(item);
+              this.deps.onStateChange?.();
+            }
+          });
+        });
+      };
+      renderLockList();
       body.querySelectorAll("[data-p]").forEach((input) => {
         input.addEventListener("change", () => {
           const key = input.dataset.p;
@@ -8219,21 +8559,13 @@
       const searchInput = body.querySelector('[data-el="lock-search"]');
       searchInput?.addEventListener("input", () => {
         this.lockSearch = searchInput.value;
-        void this.renderLocksTab(body);
-      });
-      body.querySelectorAll("[data-lock-id]").forEach((btn) => {
-        btn.addEventListener("click", () => {
-          const id = Number(btn.dataset.lockId);
-          const item = inventory.find((it) => it.id === id);
-          if (item) {
-            this.deps.lockManager.toggleLock(item);
-            this.deps.onStateChange?.();
-          }
-        });
+        renderLockList();
       });
     }
     async renderFodderTab(body) {
-      body.innerHTML = `<div class="fc27e-card"><div class="fc27e-live-status-main"><span class="fc27e-spinner"></span><span>\u6B63\u5728\u8B80\u53D6\u5361\u6C60\u4E26\u7D71\u8A08\u5404 OVR \u80A5\u6599\u5EAB\u5B58...</span></div></div>`;
+      if (!this.deps.bridge.hasWarmInventoryCache?.()) {
+        body.innerHTML = `<div class="fc27e-card"><div class="fc27e-live-status-main"><span class="fc27e-spinner"></span><span>\u6B63\u5728\u8B80\u53D6\u5361\u6C60\u4E26\u7D71\u8A08\u5404 OVR \u80A5\u6599\u5EAB\u5B58...</span></div></div>`;
+      }
       const [inventory, activeIds] = await Promise.all([
         this.deps.bridge.getAllInventory(this.handleInventoryProgress),
         this.deps.bridge.getActiveSquadPlayerIds()
@@ -8347,7 +8679,7 @@
       </div>
       <div class="fc27e-card">
         <div class="fc27e-card-title"><span>\u986F\u793A\u8207\u5B89\u5168\u8A2D\u5B9A\uFF08\u9632 Softban\uFF09</span></div>
-        <label class="fc27e-toggle-row"><span>SBC \u63D0\u4EA4\uFF0F\u958B\u5305\u5F8C\u81EA\u52D5\u5237\u65B0\u5361\u6C60</span><input type="checkbox" data-s="autoRefreshPool" ${s.autoRefreshPool ? "checked" : ""} /></label>
+        <label class="fc27e-toggle-row"><span>SBC\uFF0F\u958B\u5305\uFF0F\u642C\u5361\u5F8C\u81EA\u52D5\u589E\u91CF\u540C\u6B65\uFF08\u514D\u91CD\u8B80\u7403\u6703\uFF09</span><input type="checkbox" data-s="autoRefreshPool" ${s.autoRefreshPool ? "checked" : ""} /></label>
         <label class="fc27e-toggle-row"><span>\u986F\u793A\u5361\u9762\u5FBD\u7AE0 / \u50F9\u683C\u53CA SBC \u8A55\u7D1A\u6A19\u7C64</span><input type="checkbox" data-s="showCardBadges" ${s.showCardBadges ? "checked" : ""} /></label>
         <label class="fc27e-toggle-row"><span>\u512A\u5148\u6D88\u8017\u91CD\u8907\u5361\u8207 SBC \u5009\u5EAB</span><input type="checkbox" data-s="preferStorageAndDuplicates" ${s.preferStorageAndDuplicates ? "checked" : ""} /></label>
         <label class="fc27e-toggle-row"><span>\u555F\u7528\u9375\u76E4\u5FEB\u6377\u9375\uFF08Alt+S / T / D / P\uFF09</span><input type="checkbox" data-s="enableKeyboardShortcuts" ${s.enableKeyboardShortcuts ? "checked" : ""} /></label>
