@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FC 27 Companion Enhancer (SBC 一鍵填陣 / fut.to 卡面增強)
 // @namespace    https://github.com/xsonwong/fc27-companion-enhancer
-// @version      1.4.0
+// @version      1.4.1
 // @description  EA SPORTS FC 27 Web App / Companion 插件：支援傳統 11 人及 FC 27 Streamlined 分數制一鍵 SBC、SBC 性價比「值唔值得做」評級與 FUT.GG/FUTBIN 快速查評、條件模板、卡面價格/Meta 徽章、Holographic/主力防呆鎖定、Fodder 庫存分析及重複卡整理。
 // @author       FC 27 Community
 // @license      MIT
@@ -401,6 +401,7 @@
   var CLUB_CACHE_TTL_MS = 30 * 6e4;
   var STORAGE_CACHE_TTL_MS = 15 * 6e4;
   var UNASSIGNED_CACHE_TTL_MS = 3 * 6e4;
+  var TRANSFER_CACHE_TTL_MS = 3 * 6e4;
   var STOP_STATUS_CODES = /* @__PURE__ */ new Set([401, 426, 429, 458, 512, 521]);
   var sleep2 = (ms) => ms <= 0 ? Promise.resolve() : new Promise((r) => setTimeout(r, ms));
   var randomPagePause = () => 250 + Math.floor(Math.random() * 200);
@@ -567,6 +568,7 @@
   }
   function detectSourceTag(raw, opts) {
     if (opts.isStorage) return "STO";
+    if (opts.isTransferList) return "TL";
     if (opts.isDuplicate) return "DUP";
     if (opts.holographic !== "none") return "HOLO";
     if (safeCall(raw, "isEvolutionPlayer") === true || Boolean(raw?.upgrades) || raw?.isEvolution === true || raw?.isEvo === true || raw?._metaData?.isEvolution === true || typeof raw?.evolutionId === "number" && raw.evolutionId > 0) {
@@ -577,6 +579,88 @@
     if (sourceStr.includes("OBJ")) return "OBJ";
     if (sourceStr.includes("SEASON") || sourceStr === "SP") return "SP";
     return opts.isTradeable ? "TRD" : "UT";
+  }
+  function isIdleTransferListRawItem(raw) {
+    if (!raw) return false;
+    const auction = typeof raw.getAuctionData === "function" ? raw.getAuctionData() : raw._auction ?? raw.auction;
+    if (!auction || typeof auction !== "object") return true;
+    const state = String(auction.tradeState ?? "").toLowerCase();
+    const bidState = String(auction.bidState ?? "").toLowerCase();
+    const currentBid = Number(auction.currentBid ?? 0);
+    if (state === "active") return false;
+    if (state === "closed" || bidState === "buynow" || currentBid > 0) return false;
+    if (typeof auction.isSold === "function" && auction.isSold()) return false;
+    if (typeof auction.isActive === "function" && auction.isActive()) return false;
+    if (typeof auction.isValid === "function") {
+      if (!auction.isValid()) return true;
+      const isExpired = state === "expired" || typeof auction.isExpired === "function" && auction.isExpired();
+      return isExpired && currentBid === 0;
+    }
+    return state === "" || state === "inactive" || state === "none" || state === "expired";
+  }
+  function mergeInventoryWithTransferList(storage, unassigned, club, transfer, consumedIds) {
+    const isAlive = (p) => !(consumedIds && p.id > 0 && consumedIds.has(p.id));
+    const liveStorage = storage.filter(isAlive);
+    const liveUnassigned = unassigned.filter(isAlive);
+    const liveClub = club.filter(isAlive);
+    const liveTransfer = transfer.filter(isAlive);
+    const tlCountByDefId = /* @__PURE__ */ new Map();
+    const firstTlByDefId = /* @__PURE__ */ new Map();
+    for (const t of liveTransfer) {
+      const defId = t.definitionId || t.id;
+      tlCountByDefId.set(defId, (tlCountByDefId.get(defId) ?? 0) + 1);
+      if (!firstTlByDefId.has(defId)) {
+        firstTlByDefId.set(defId, t);
+      }
+    }
+    const clubDefIds = /* @__PURE__ */ new Set();
+    const annotatedClub = liveClub.map((c) => {
+      const defId = c.definitionId || c.id;
+      clubDefIds.add(defId);
+      const dupCount = tlCountByDefId.get(defId) ?? 0;
+      if (dupCount > 0) {
+        return {
+          ...c,
+          isTransferList: false,
+          hasTransferListDuplicate: true,
+          transferListDupCount: dupCount
+        };
+      }
+      if (c.hasTransferListDuplicate || c.transferListDupCount) {
+        return {
+          ...c,
+          isTransferList: false,
+          hasTransferListDuplicate: void 0,
+          transferListDupCount: void 0
+        };
+      }
+      return c;
+    });
+    const directTransfer = [];
+    for (const [defId, tlItem] of firstTlByDefId.entries()) {
+      if (clubDefIds.has(defId)) continue;
+      const count = tlCountByDefId.get(defId) ?? 1;
+      directTransfer.push({
+        ...tlItem,
+        isTransferList: true,
+        isStorage: false,
+        isUnassigned: false,
+        isTradeable: true,
+        hasTransferListDuplicate: void 0,
+        transferListDupCount: count > 1 ? count : void 0,
+        sourceTag: "TL"
+      });
+    }
+    const seen = /* @__PURE__ */ new Set();
+    const all = [];
+    for (const item of [...directTransfer, ...liveStorage, ...liveUnassigned, ...annotatedClub]) {
+      if (item.id > 0) {
+        if (seen.has(item.id)) continue;
+        seen.add(item.id);
+      }
+      all.push(item);
+    }
+    return all;
   }
   function normalizeEAItem(raw, scopeFlags = {}) {
     const pw = getPageWindow();
@@ -648,6 +732,10 @@
     const isStorage = Boolean(scopeFlags.isStorage || raw?.isStorage === true || raw?.pile === 11);
     if (isStorage) isTradeable = false;
     const isUnassigned = Boolean(scopeFlags.isUnassigned || raw?.isUnassigned === true || raw?.pile === 6);
+    const isTransferList = Boolean(
+      !isStorage && !isUnassigned && (scopeFlags.isTransferList || raw?.isTransferList === true || raw?.pile === 5)
+    );
+    if (isTransferList) isTradeable = true;
     const isLimitedUse = safeCall(raw, "isLimitedUse") === true;
     const isTimeLimited = safeCall(raw, "isTimeLimited") === true;
     const isLoanedFlag = safeCall(raw, "isLoaned") === true || raw?.isLoan === true || typeof raw?.loan === "number" && raw.loan >= 0;
@@ -659,7 +747,13 @@
     const holographic = detectHolographic(raw);
     const quality = detectQuality(raw);
     const isSpecial = quality === "special";
-    const sourceTag = detectSourceTag(raw, { isTradeable, isDuplicate, isStorage, holographic });
+    const sourceTag = detectSourceTag(raw, {
+      isTradeable,
+      isDuplicate,
+      isStorage,
+      isTransferList,
+      holographic
+    });
     const attrs = Array.isArray(raw?.attributes) ? raw.attributes.map((a) => Number(a?.value ?? a ?? 70)) : Array.isArray(meta?.attributes) ? meta.attributes.map((a) => Number(a ?? 70)) : [rating, rating, rating, rating, rating, rating];
     const playStylesPlusCount = Array.isArray(raw?.playStylePlus) ? raw.playStylePlus.length : Number(meta?.playStylesPlusCount ?? 0);
     const sbsScore = typeof raw?.sbsScore === "number" ? raw.sbsScore : typeof raw?.sbcScore === "number" ? raw.sbcScore : typeof raw?.streamlinedScore === "number" ? raw.streamlinedScore : void 0;
@@ -689,6 +783,7 @@
       isDuplicate,
       isStorage,
       isUnassigned,
+      isTransferList: isTransferList || void 0,
       isAcademy,
       concept,
       loans,
@@ -893,12 +988,14 @@
       __publicField(this, "clubCache", null);
       __publicField(this, "storageCache", null);
       __publicField(this, "unassignedCache", null);
+      __publicField(this, "transferCache", null);
       __publicField(this, "lastUnassignedNonPlayerRaws", []);
       __publicField(this, "consumedItemIds", /* @__PURE__ */ new Set());
       __publicField(this, "cacheGeneration", 0);
       __publicField(this, "clubGen", 0);
       __publicField(this, "storageGen", 0);
       __publicField(this, "unassignedGen", 0);
+      __publicField(this, "transferGen", 0);
       __publicField(this, "inFlightInventory", null);
     }
     hasWarmInventoryCache() {
@@ -922,6 +1019,10 @@
       if (all || target?.has("unassigned")) {
         this.unassignedGen += 1;
         this.unassignedCache = null;
+      }
+      if (all || target?.has("transfer")) {
+        this.transferGen += 1;
+        this.transferCache = null;
       }
       this.inFlightInventory = null;
     }
@@ -952,6 +1053,12 @@
           items: this.unassignedCache.items.filter((p) => !idSet.has(p.id))
         };
       }
+      if (this.transferCache) {
+        this.transferCache = {
+          ...this.transferCache,
+          items: this.transferCache.items.filter((p) => !idSet.has(p.id))
+        };
+      }
     }
     /**
      * Incrementally patches local caches when cards move between Unassigned / Club / Storage / Transfer
@@ -961,7 +1068,7 @@
       const valid = items.filter((it) => it && Number.isFinite(it.id) && it.id > 0);
       if (valid.length === 0) return;
       const idSet = new Set(valid.map((it) => it.id));
-      if (destination === "club" || destination === "storage") {
+      if (destination === "club" || destination === "storage" || destination === "transfer") {
         for (const id of idSet) {
           this.consumedItemIds.delete(id);
         }
@@ -979,8 +1086,9 @@
             ...it,
             isStorage: false,
             isUnassigned: false,
+            isTransferList: false,
             isDuplicate: false,
-            sourceTag: it.sourceTag === "STO" || it.sourceTag === "DUP" ? it.isTradeable ? "TRD" : "UT" : it.sourceTag
+            sourceTag: it.sourceTag === "STO" || it.sourceTag === "DUP" || it.sourceTag === "TL" ? it.isTradeable ? "TRD" : "UT" : it.sourceTag
           }));
           this.clubCache = {
             items: [...remaining, ...movedToClub],
@@ -997,6 +1105,7 @@
             ...it,
             isStorage: true,
             isUnassigned: false,
+            isTransferList: false,
             isTradeable: false,
             sourceTag: "STO"
           }));
@@ -1006,6 +1115,25 @@
           };
         } else {
           this.storageCache = { ...this.storageCache, items: remaining };
+        }
+      }
+      if (this.transferCache) {
+        const remaining = this.transferCache.items.filter((p) => !idSet.has(p.id));
+        if (destination === "transfer") {
+          const movedToTransfer = valid.map((it) => ({
+            ...it,
+            isStorage: false,
+            isUnassigned: false,
+            isTransferList: true,
+            isTradeable: true,
+            sourceTag: "TL"
+          }));
+          this.transferCache = {
+            items: [...remaining, ...movedToTransfer],
+            fetchedAt: Date.now()
+          };
+        } else {
+          this.transferCache = { ...this.transferCache, items: remaining };
         }
       }
     }
@@ -1204,33 +1332,62 @@
       });
       return normalized;
     }
-    async getTransferPlayers() {
+    async getTransferPlayers(forceRefresh = false, onProgress) {
+      if (!forceRefresh && this.transferCache && Date.now() - this.transferCache.fetchedAt < TRANSFER_CACHE_TTL_MS) {
+        const liveCached = this.transferCache.items.filter((p) => !this.consumedItemIds.has(p.id));
+        onProgress?.({
+          phase: "transfer",
+          fetchedCount: liveCached.length,
+          fromCache: true,
+          message: `\u4F7F\u7528\u8F49\u6703\u540D\u55AE\u5FEB\u53D6\uFF08\u9592\u7F6E ${liveCached.length} \u5F35\uFF09`
+        });
+        return liveCached;
+      }
+      const startGen = this.transferGen;
       const pw = getPageWindow();
-      if (!pw.services?.Item?.requestTransferItems) return [];
-      const res = await observeAsPromise(pw.services.Item.requestTransferItems());
-      const items = res?.response?.items ?? [];
-      return items.filter((r) => typeof r?.isPlayer === "function" ? r.isPlayer() : true).map((r) => normalizeEAItem(r));
+      if (!pw.services?.Item?.requestTransferItems) {
+        if (this.transferGen === startGen) {
+          this.transferCache = { items: [], fetchedAt: Date.now() };
+        }
+        return [];
+      }
+      onProgress?.({
+        phase: "transfer",
+        fetchedCount: 0,
+        message: "\u6B63\u5728\u8B80\u53D6\u8F49\u6703\u540D\u55AE\uFF08\u53EA\u7D0D\u5165\u672A\u639B\u724C\u9592\u7F6E\u7403\u54E1\uFF09..."
+      });
+      try {
+        const res = await observeAsPromise(pw.services.Item.requestTransferItems());
+        const items = res?.response?.items ?? [];
+        const idlePlayers = items.filter(
+          (r) => (typeof r?.isPlayer === "function" ? r.isPlayer() : true) && isIdleTransferListRawItem(r)
+        ).map((r) => normalizeEAItem(r, { isTransferList: true })).filter((item) => !this.consumedItemIds.has(item.id));
+        if (this.transferGen === startGen) {
+          this.transferCache = { items: idlePlayers, fetchedAt: Date.now() };
+        }
+        onProgress?.({
+          phase: "transfer",
+          fetchedCount: idlePlayers.length,
+          message: `\u8F49\u6703\u540D\u55AE\u8B80\u53D6\u5B8C\u6210\uFF08\u9592\u7F6E ${idlePlayers.length} \u5F35\uFF09`
+        });
+        return idlePlayers;
+      } catch {
+        return [];
+      }
     }
     async getAllInventory(onProgress, forceRefresh = false) {
       if (forceRefresh) {
         this.invalidateCache();
       }
       const now = Date.now();
-      if (!forceRefresh && this.clubCache && now - this.clubCache.fetchedAt < CLUB_CACHE_TTL_MS && this.storageCache && now - this.storageCache.fetchedAt < STORAGE_CACHE_TTL_MS && this.unassignedCache && now - this.unassignedCache.fetchedAt < UNASSIGNED_CACHE_TTL_MS) {
-        const seen = /* @__PURE__ */ new Set();
-        const all = [];
-        for (const item of [
-          ...this.storageCache.items,
-          ...this.unassignedCache.items,
-          ...this.clubCache.items
-        ]) {
-          if (item.id > 0) {
-            if (this.consumedItemIds.has(item.id)) continue;
-            if (seen.has(item.id)) continue;
-            seen.add(item.id);
-          }
-          all.push(item);
-        }
+      if (!forceRefresh && this.clubCache && now - this.clubCache.fetchedAt < CLUB_CACHE_TTL_MS && this.storageCache && now - this.storageCache.fetchedAt < STORAGE_CACHE_TTL_MS && this.unassignedCache && now - this.unassignedCache.fetchedAt < UNASSIGNED_CACHE_TTL_MS && this.transferCache && now - this.transferCache.fetchedAt < TRANSFER_CACHE_TTL_MS) {
+        const all = mergeInventoryWithTransferList(
+          this.storageCache.items,
+          this.unassignedCache.items,
+          this.clubCache.items,
+          this.transferCache.items,
+          this.consumedItemIds
+        );
         onProgress?.({
           phase: "done",
           fetchedCount: all.length,
@@ -1262,21 +1419,19 @@
       const run = (async () => {
         const storage = await this.getStoragePlayers(forceRefresh, emit);
         const unassigned = await this.getUnassignedPlayers(emit, forceRefresh);
+        const transfer = await this.getTransferPlayers(forceRefresh, emit);
         const club = await this.getClubPlayers(forceRefresh, emit);
-        const seen = /* @__PURE__ */ new Set();
-        const all = [];
-        for (const item of [...storage, ...unassigned, ...club]) {
-          if (item.id > 0) {
-            if (this.consumedItemIds.has(item.id)) continue;
-            if (seen.has(item.id)) continue;
-            seen.add(item.id);
-          }
-          all.push(item);
-        }
+        const all = mergeInventoryWithTransferList(
+          storage,
+          unassigned,
+          club,
+          transfer,
+          this.consumedItemIds
+        );
         emit({
           phase: "done",
           fetchedCount: all.length,
-          message: `\u5361\u6C60\u8B80\u53D6\u5B8C\u6210\uFF1A\u5171 ${all.length} \u5F35\uFF08\u7403\u6703 ${club.length} \xB7 \u5009\u5EAB ${storage.length} \xB7 \u672A\u5206\u914D ${unassigned.length}\uFF09`
+          message: `\u5361\u6C60\u8B80\u53D6\u5B8C\u6210\uFF1A\u5171 ${all.length} \u5F35\uFF08\u7403\u6703 ${club.length} \xB7 \u5009\u5EAB ${storage.length} \xB7 \u8F49\u6703\u540D\u55AE\u9592\u7F6E ${transfer.length} \xB7 \u672A\u5206\u914D ${unassigned.length}\uFF09`
         });
         return all;
       })();
@@ -1475,6 +1630,53 @@
       } catch {
       }
     }
+    async ensureTransferItemsMovedToClub(items) {
+      const pw = getPageWindow();
+      const ItemPile = pw.ItemPile ?? { CLUB: 7, TRANSFER: 5, STORAGE: 11 };
+      const needMove = [];
+      for (const p of items) {
+        if (!p || !p.isTransferList) continue;
+        const rawPile = p.rawRef?.pile;
+        if (typeof rawPile === "number" && rawPile === (ItemPile.CLUB ?? 7)) {
+          p.isTransferList = false;
+          p.freedFromTransferList = true;
+          continue;
+        }
+        needMove.push(p);
+      }
+      if (needMove.length === 0) {
+        return { success: true, movedCount: 0, movedIds: [], message: "" };
+      }
+      const batchRes = await this.moveItemsBatch(needMove, "club");
+      const movedSet = new Set(batchRes.movedIds);
+      if (!batchRes.success || movedSet.size < needMove.length) {
+        this.invalidateCache(["transfer", "club"]);
+        return {
+          success: false,
+          movedCount: movedSet.size,
+          movedIds: batchRes.movedIds,
+          message: `\u7121\u6CD5\u5C07\u8F49\u6703\u540D\u55AE\u7403\u54E1\u79FB\u5165\u7403\u6703\uFF08${movedSet.size}/${needMove.length} \u6210\u529F\uFF0C\u53EF\u80FD\u5DF2\u639B\u724C\u552E\u51FA\u6216\u7403\u6703\u5DF2\u6709\u540C\u5361\uFF09\uFF0C\u8ACB\u5237\u65B0\u5361\u6C60\u91CD\u8A66`
+        };
+      }
+      for (const it of needMove) {
+        it.isTransferList = false;
+        it.freedFromTransferList = true;
+        if (it.sourceTag === "TL") it.sourceTag = it.isTradeable ? "TRD" : "UT";
+        if (it.rawRef && typeof it.rawRef === "object") {
+          try {
+            it.rawRef.pile = ItemPile.CLUB ?? 7;
+          } catch {
+          }
+        }
+      }
+      markEAItemPilesDirty(pw, ["TRANSFER", "CLUB"]);
+      return {
+        success: true,
+        movedCount: needMove.length,
+        movedIds: batchRes.movedIds,
+        message: `\u5DF2\u81EA\u52D5\u5F9E\u8F49\u6703\u540D\u55AE\u79FB\u5165 ${needMove.length} \u4F4D\u7403\u54E1\u5230\u7403\u6703\uFF08\u9A30\u51FA ${needMove.length} \u500B\u8F49\u6703\u540D\u55AE\u4F4D\uFF09`
+      };
+    }
     async saveTraditionalSquad(challenge, squad) {
       const pw = getPageWindow();
       const raw = challenge.rawChallenge;
@@ -1482,6 +1684,10 @@
         return { success: false, message: "\u627E\u4E0D\u5230 EA SBC \u670D\u52D9\u5BE6\u4F8B" };
       }
       try {
+        const tlMove = await this.ensureTransferItemsMovedToClub(squad);
+        if (!tlMove.success) {
+          return { success: false, message: tlMove.message };
+        }
         const rawItems = squad.map((p) => p ? p.rawRef ?? null : null);
         raw.squad.removeAllItems?.();
         raw.squad.setPlayers?.(rawItems, true);
@@ -1501,7 +1707,16 @@
         safeCall(raw.onDataChange, "notify", { squad: reloadedSquad });
         safeCall(raw.squad?.onDataChange, "notify", reloadedSquad);
         this.syncSBCSquadViews(pw, raw);
-        return { success: true, message: "\u5DF2\u6210\u529F\u586B\u5165\u4E26\u5132\u5B58 SBC \u9663\u5BB9\uFF08\u8ACB\u65BC\u539F\u756B\u9762\u624B\u52D5\u6309 Submit \u63D0\u4EA4\uFF09" };
+        if (tlMove.movedCount > 0) {
+          void this.syncMainView({
+            movedDestinations: ["transfer", "club"],
+            movedIds: tlMove.movedIds
+          });
+        }
+        return {
+          success: true,
+          message: tlMove.movedCount > 0 ? `\u5DF2\u81EA\u52D5\u5F9E\u8F49\u6703\u540D\u55AE\u79FB\u5165 ${tlMove.movedCount} \u4F4D\u7403\u54E1\u4E26\u586B\u5165 SBC\uFF08\u9A30\u51FA ${tlMove.movedCount} \u500B\u8F49\u6703\u540D\u55AE\u4F4D\uFF0C\u8ACB\u6309 Submit \u63D0\u4EA4\uFF09` : "\u5DF2\u6210\u529F\u586B\u5165\u4E26\u5132\u5B58 SBC \u9663\u5BB9\uFF08\u8ACB\u65BC\u539F\u756B\u9762\u624B\u52D5\u6309 Submit \u63D0\u4EA4\uFF09"
+        };
       } catch (err) {
         return { success: false, message: `\u5132\u5B58\u932F\u8AA4\uFF1A${String(err)}` };
       }
@@ -1512,6 +1727,14 @@
       const raw = wrapped?.raw ?? wrapped;
       const workAreaCtrl = wrapped?.workAreaCtrl;
       try {
+        const tlMove = await this.ensureTransferItemsMovedToClub(items);
+        if (!tlMove.success) {
+          return {
+            success: false,
+            newScore: challenge.currentScore,
+            message: tlMove.message
+          };
+        }
         const vm = safeCall(workAreaCtrl, "getViewModel") ?? workAreaCtrl?._viewModel;
         if (vm && typeof vm.selectItem === "function") {
           if (typeof vm.clearSelection === "function") safeCall(vm, "clearSelection");
@@ -1528,10 +1751,16 @@
           safeCall(workAreaCtrl, "refresh");
           safeCall(workAreaCtrl, "updateView");
           safeCall(workAreaCtrl, "renderView");
+          if (tlMove.movedCount > 0) {
+            void this.syncMainView({
+              movedDestinations: ["transfer", "club"],
+              movedIds: tlMove.movedIds
+            });
+          }
           return {
             success: true,
             newScore: challenge.currentScore,
-            message: `\u5DF2\u55BA EA \u756B\u9762\u52FE\u9078 ${selectedIds.length} \u4F4D\u7403\u54E1\uFF0C\u8ACB\u81EA\u884C\u6AA2\u67E5\u5F8C\u6309\u63D0\u4EA4`
+            message: tlMove.movedCount > 0 ? `\u5DF2\u81EA\u52D5\u5F9E\u8F49\u6703\u540D\u55AE\u79FB\u5165 ${tlMove.movedCount} \u4F4D\u7403\u54E1\u4E26\u52FE\u9078\u5171 ${selectedIds.length} \u4F4D\u7403\u54E1\uFF0C\u8ACB\u81EA\u884C\u6AA2\u67E5\u5F8C\u6309\u63D0\u4EA4` : `\u5DF2\u55BA EA \u756B\u9762\u52FE\u9078 ${selectedIds.length} \u4F4D\u7403\u54E1\uFF0C\u8ACB\u81EA\u884C\u6AA2\u67E5\u5F8C\u6309\u63D0\u4EA4`
           };
         }
         if (pw.services?.SBC?.submitStreamlinedChallenge && raw) {
@@ -1543,9 +1772,16 @@
             this.removeItemsFromCache(itemIds, true);
             safeCall(workAreaCtrl, "refresh");
             safeCall(workAreaCtrl, "updateView");
-            await this.syncMainView({ movedDestinations: ["storage", "club"], movedIds: itemIds });
+            await this.syncMainView({
+              movedDestinations: tlMove.movedCount > 0 ? ["transfer", "storage", "club"] : ["storage", "club"],
+              movedIds: itemIds
+            });
             const newScore = Number(res?.response?.currentScore ?? challenge.currentScore);
-            return { success: true, newScore, message: "Streamlined SBC \u5DF2\u63D0\u4EA4\u9032\u5EA6\u4E26\u540C\u6B65\u4E3B\u4ECB\u9762" };
+            return {
+              success: true,
+              newScore,
+              message: tlMove.movedCount > 0 ? `Streamlined SBC \u5DF2\u63D0\u4EA4\u9032\u5EA6\uFF08\u540C\u6642\u91CB\u653E ${tlMove.movedCount} \u500B\u8F49\u6703\u540D\u55AE\u4F4D\uFF09` : "Streamlined SBC \u5DF2\u63D0\u4EA4\u9032\u5EA6\u4E26\u540C\u6B65\u4E3B\u4ECB\u9762"
+            };
           }
         }
         return {
@@ -2885,7 +3121,12 @@
           const id = Number(rawItem.id ?? rawItem._metaData?.id ?? 0);
           const defId = Number(rawItem.definitionId ?? rawItem.resourceId ?? 0);
           if (id > 0 && defId > 0) {
-            moved.push(normalizeEAItem(rawItem, { isStorage: dest === "storage" }));
+            moved.push(
+              normalizeEAItem(rawItem, {
+                isStorage: dest === "storage",
+                isTransferList: dest === "transfer"
+              })
+            );
           }
         }
         return moved;
@@ -3230,11 +3471,12 @@
     const quality = p.quality ?? (p.rating >= 75 ? "gold" : p.rating >= 65 ? "silver" : "bronze");
     const isSpecial = quality === "special";
     const holographic = p.holographic ?? "none";
-    const isTradeable = p.isTradeable ?? false;
+    const isTransferList = p.isTransferList ?? false;
+    const isTradeable = isTransferList ? true : p.isTradeable ?? false;
     const isDuplicate = p.isDuplicate ?? false;
     const isStorage = p.isStorage ?? false;
     const isUnassigned = p.isUnassigned ?? false;
-    const sourceTag = p.sourceTag ?? (isStorage ? "STO" : isDuplicate ? "DUP" : holographic !== "none" ? "HOLO" : isTradeable ? "TRD" : "UT");
+    const sourceTag = p.sourceTag ?? (isStorage ? "STO" : isTransferList ? "TL" : isDuplicate ? "DUP" : holographic !== "none" ? "HOLO" : isTradeable ? "TRD" : "UT");
     const rarityId = p.rarityId !== void 0 ? p.rarityId : p.isIcon ? 12 : p.isHero ? 72 : isSpecial ? 3 : p.rating >= 80 ? 1 : 0;
     return {
       id: p.id,
@@ -3260,6 +3502,7 @@
       isDuplicate,
       isStorage,
       isUnassigned,
+      isTransferList: isTransferList || void 0,
       loans: -1,
       isTimeLimited: false,
       sourceTag,
@@ -3374,7 +3617,10 @@
       this.storagePlayers = storage;
       this.unassignedPlayers = unassigned;
       this.transferPlayers = [
-        makePlayer({ id: 4001, defId: 6210, name: "L. Modri\u0107", rating: 86, pos: "CM", teamId: 243, leagueId: 53, nationId: 10, isTradeable: true, price: 7500 })
+        // Duplicate of Club L. Modrić (id 1210) -> submitting Club Modrić unblocks this TL slot
+        makePlayer({ id: 4001, defId: 6210, name: "L. Modri\u0107", rating: 86, pos: "CM", teamId: 243, leagueId: 53, nationId: 10, isTradeable: true, isTransferList: true, price: 7500 }),
+        // Direct idle Transfer List fodder (not in Club) -> auto-moved to Club & placed directly into SBC
+        makePlayer({ id: 4002, defId: 6491, name: "J. Maddison", rating: 84, pos: "CAM", altPos: ["CM"], teamId: 18, leagueId: 13, nationId: 14, isTradeable: true, isTransferList: true, price: 1650 })
       ];
       const trad84 = {
         kind: "traditional",
@@ -3510,7 +3756,12 @@
       });
       return this.unassignedPlayers.slice();
     }
-    async getTransferPlayers() {
+    async getTransferPlayers(_forceRefresh = false, onProgress) {
+      onProgress?.({
+        phase: "transfer",
+        fetchedCount: this.transferPlayers.length,
+        message: `\u6B63\u5728\u8B80\u53D6\u8F49\u6703\u540D\u55AE\uFF08\u9592\u7F6E ${this.transferPlayers.length} \u5F35\uFF09...`
+      });
       return this.transferPlayers.slice();
     }
     invalidateCache(_scopes) {
@@ -3524,6 +3775,7 @@
       this.clubPlayers = this.clubPlayers.filter((p) => !idSet.has(p.id));
       this.storagePlayers = this.storagePlayers.filter((p) => !idSet.has(p.id));
       this.unassignedPlayers = this.unassignedPlayers.filter((p) => !idSet.has(p.id));
+      this.transferPlayers = this.transferPlayers.filter((p) => !idSet.has(p.id));
     }
     applyLocalMoveToCache(items, destination) {
       for (const item of items) {
@@ -3537,6 +3789,7 @@
             ...item,
             isStorage: true,
             isUnassigned: false,
+            isTransferList: false,
             isTradeable: false,
             sourceTag: "STO"
           });
@@ -3545,6 +3798,7 @@
             ...item,
             isStorage: false,
             isUnassigned: false,
+            isTransferList: false,
             isDuplicate: false,
             sourceTag: item.isTradeable ? "TRD" : "UT"
           });
@@ -3553,7 +3807,9 @@
             ...item,
             isStorage: false,
             isUnassigned: false,
-            sourceTag: "TRD"
+            isTransferList: true,
+            isTradeable: true,
+            sourceTag: "TL"
           });
         }
       }
@@ -3561,12 +3817,13 @@
     async getAllInventory(onProgress, _forceRefresh = false) {
       const storage = await this.getStoragePlayers(false, onProgress);
       const unassigned = await this.getUnassignedPlayers(onProgress);
+      const transfer = await this.getTransferPlayers(false, onProgress);
       const club = await this.getClubPlayers(false, onProgress);
-      const all = [...storage, ...unassigned, ...club];
+      const all = mergeInventoryWithTransferList(storage, unassigned, club, transfer);
       onProgress?.({
         phase: "done",
         fetchedCount: all.length,
-        message: `\u5361\u6C60\u8B80\u53D6\u5B8C\u6210\uFF1A\u5171 ${all.length} \u5F35\uFF08\u7403\u6703 ${club.length} \xB7 \u5009\u5EAB ${storage.length} \xB7 \u672A\u5206\u914D ${unassigned.length}\uFF09`
+        message: `\u5361\u6C60\u8B80\u53D6\u5B8C\u6210\uFF1A\u5171 ${all.length} \u5F35\uFF08\u7403\u6703 ${club.length} \xB7 \u5009\u5EAB ${storage.length} \xB7 \u8F49\u6703\u540D\u55AE\u9592\u7F6E ${transfer.length} \xB7 \u672A\u5206\u914D ${unassigned.length}\uFF09`
       });
       return all;
     }
@@ -3588,18 +3845,40 @@
       return this.challenges.find((c) => c.id === this.currentChallengeId) ?? this.challenges[0] ?? null;
     }
     async saveTraditionalSquad(challenge, squad) {
+      const tlItems = squad.filter((p) => Boolean(p && p.isTransferList));
+      if (tlItems.length > 0) {
+        await this.moveItemsBatch(tlItems, "club");
+        for (const it of tlItems) {
+          it.isTransferList = false;
+          it.freedFromTransferList = true;
+          if (it.sourceTag === "TL") it.sourceTag = "TRD";
+        }
+      }
       const idx = this.challenges.findIndex((c) => c.id === challenge.id);
       if (idx >= 0 && this.challenges[idx].kind === "traditional") {
         this.challenges[idx].existingPlayers = squad.slice(0, 11);
       }
-      return { success: true, message: `\u5DF2\u5C07 ${squad.filter(Boolean).length} \u4F4D\u7403\u54E1\u586B\u5165\u300C${challenge.name}\u300D` };
+      return {
+        success: true,
+        message: tlItems.length > 0 ? `\u5DF2\u81EA\u52D5\u5C07 ${tlItems.length} \u4F4D\u8F49\u6703\u540D\u55AE\u7403\u54E1\u79FB\u5165\u7403\u6703\u4E26\u586B\u5165\u300C${challenge.name}\u300D\uFF08\u9A30\u51FA ${tlItems.length} \u500B\u8F49\u6703\u540D\u55AE\u4F4D\uFF09` : `\u5DF2\u5C07 ${squad.filter(Boolean).length} \u4F4D\u7403\u54E1\u586B\u5165\u300C${challenge.name}\u300D`
+      };
     }
     async submitStreamlinedItems(challenge, items) {
+      const tlItems = items.filter((p) => p.isTransferList);
+      if (tlItems.length > 0) {
+        await this.moveItemsBatch(tlItems, "club");
+        for (const it of tlItems) {
+          it.isTransferList = false;
+          it.freedFromTransferList = true;
+          if (it.sourceTag === "TL") it.sourceTag = "TRD";
+        }
+      }
       const added = items.reduce((s, p) => s + calcStreamlinedItemScore(p), 0);
       const ids = new Set(items.map((p) => p.id));
       this.storagePlayers = this.storagePlayers.filter((p) => !ids.has(p.id));
       this.unassignedPlayers = this.unassignedPlayers.filter((p) => !ids.has(p.id));
       this.clubPlayers = this.clubPlayers.filter((p) => !ids.has(p.id));
+      this.transferPlayers = this.transferPlayers.filter((p) => !ids.has(p.id));
       const newScore = challenge.currentScore + added;
       const idx = this.challenges.findIndex((c) => c.id === challenge.id);
       if (idx >= 0 && this.challenges[idx].kind === "streamlined") {
@@ -3608,7 +3887,7 @@
       return {
         success: true,
         newScore,
-        message: `\u5DF2\u63D0\u4EA4 ${items.length} \u4F4D\u7403\u54E1 (+${added} \u5206\uFF0C\u7E3D\u9032\u5EA6 ${newScore}/${challenge.targetScore})`
+        message: tlItems.length > 0 ? `\u5DF2\u63D0\u4EA4 ${items.length} \u4F4D\u7403\u54E1 (+${added} \u5206\uFF0C\u540C\u6642\u9A30\u51FA ${tlItems.length} \u500B\u8F49\u6703\u540D\u55AE\u4F4D)` : `\u5DF2\u63D0\u4EA4 ${items.length} \u4F4D\u7403\u54E1 (+${added} \u5206\uFF0C\u7E3D\u9032\u5EA6 ${newScore}/${challenge.targetScore})`
       };
     }
     async moveItem(item, destination) {
@@ -3621,17 +3900,31 @@
         if (this.storagePlayers.length >= this.maxStorage) {
           return { success: false, message: "SBC \u5009\u5EAB\u5DF2\u6EFF" };
         }
-        this.storagePlayers.push({ ...item, isStorage: true, isUnassigned: false, sourceTag: "STO" });
+        this.storagePlayers.push({
+          ...item,
+          isStorage: true,
+          isUnassigned: false,
+          isTransferList: false,
+          sourceTag: "STO"
+        });
         return { success: true, message: `${item.name} \u5DF2\u9001\u5165 SBC \u5009\u5EAB` };
       }
       if (destination === "transfer") {
-        this.transferPlayers.push({ ...item, isStorage: false, isUnassigned: false, sourceTag: "TRD" });
+        this.transferPlayers.push({
+          ...item,
+          isStorage: false,
+          isUnassigned: false,
+          isTransferList: true,
+          isTradeable: true,
+          sourceTag: "TL"
+        });
         return { success: true, message: `${item.name} \u5DF2\u9001\u81F3\u8F49\u6703\u540D\u55AE` };
       }
       this.clubPlayers.push({
         ...item,
         isStorage: false,
         isUnassigned: false,
+        isTransferList: false,
         isDuplicate: false,
         sourceTag: item.isTradeable ? "TRD" : "UT"
       });
@@ -4650,6 +4943,7 @@
     EVO: "EVO",
     DUP: "DUP",
     STO: "STO",
+    TL: "TL",
     HOLO: "HOLO"
   };
   var KNOWN_SPECIAL_RARITY_LABELS = {
@@ -5470,15 +5764,47 @@
     if (item.marketPrice !== null && item.marketPrice > 0) return item.marketPrice;
     return estimateFodderFloorPrice(item.rating, item.quality, item.isSpecial);
   }
+  function countTransferListSlotsFreed(items) {
+    let direct = 0;
+    let dupUnblock = 0;
+    for (const p of items) {
+      if (!p) continue;
+      if (p.isTransferList || p.freedFromTransferList) {
+        direct += 1;
+      } else if (p.hasTransferListDuplicate) {
+        dupUnblock += 1;
+      }
+    }
+    return { direct, dupUnblock, total: direct + dupUnblock };
+  }
   function computeEffectiveSolverCost(item, settings, costStrategy = "default") {
     const basePrice = getRawCoinPrice(item);
+    const isDirectTl = Boolean(item.isTransferList || item.freedFromTransferList);
+    const isTlDupUnblock = Boolean(item.hasTransferListDuplicate);
     if (costStrategy === "min_streamlined_score") {
       const sbsScore = calcStreamlinedItemScore(item);
-      const scopeTieBreak = item.isStorage || item.isDuplicate ? 0.94 : !item.isTradeable ? 0.98 : 1.03;
+      const scopeTieBreak = settings.preferTransferList && (isDirectTl || isTlDupUnblock) ? 0.9 : item.isStorage || item.isDuplicate ? 0.94 : !item.isTradeable ? 0.98 : 1.03;
       return Math.max(1, Math.round(sbsScore * 100 * scopeTieBreak + Math.min(basePrice, 5e4) * 0.02));
     }
+    if (costStrategy === "transfer_first") {
+      let multiplier2 = 1;
+      if (isDirectTl) multiplier2 = 0.08;
+      else if (isTlDupUnblock && !item.isTradeable) multiplier2 = 0.1;
+      else if (isTlDupUnblock) multiplier2 = 0.12;
+      else if (!item.isTradeable && item.isDuplicate) multiplier2 = 0.25;
+      else if (item.isStorage) multiplier2 = 0.55;
+      else if (item.isUnassigned) multiplier2 = 0.6;
+      else if (!item.isTradeable) multiplier2 = 0.9;
+      else multiplier2 = 1.45;
+      return Math.max(1, Math.round(basePrice * multiplier2 + item.rating * 5));
+    }
     let multiplier = 1;
-    if (settings.preferStorageAndDuplicates) {
+    if (settings.preferTransferList && (isDirectTl || isTlDupUnblock)) {
+      if (!item.isTradeable && item.isDuplicate) multiplier = 0.15;
+      else if (isTlDupUnblock && !item.isTradeable) multiplier = 0.2;
+      else if (isDirectTl) multiplier = 0.22;
+      else multiplier = 0.28;
+    } else if (settings.preferStorageAndDuplicates) {
       if (!item.isTradeable && item.isDuplicate) multiplier = 0.15;
       else if (item.isStorage) multiplier = 0.35;
       else if (item.isUnassigned) multiplier = 0.4;
@@ -5548,7 +5874,8 @@
       const p = squad[i];
       if (!p) continue;
       if (p.isDuplicate) summary.duplicate += 1;
-      if (p.isStorage) summary.storage += 1;
+      if (p.isTransferList || p.freedFromTransferList) summary.transfer += 1;
+      else if (p.isStorage) summary.storage += 1;
       else if (p.isUnassigned) summary.unassigned += 1;
       else summary.club += 1;
     }
@@ -5961,10 +6288,22 @@
         id: "balanced",
         name: "\u7D9C\u5408\u6700\u512A",
         badge: "\u{1F3C6}",
-        description: "\u5168\u5361\u6C60\u6DF7\u5408\uFF0C\u512A\u5148\u6D88\u8017\u91CD\u8907\u5361\u8207 SBC \u5009\u5EAB\uFF0C\u5E73\u8861\u91D1\u5E63\u8207\u80A5\u6599\u6210\u672C",
+        description: "\u5168\u5361\u6C60\u6DF7\u5408\uFF0C\u512A\u5148\u6D88\u8017\u8F49\u6703\u540D\u55AE\u9592\u7F6E\u5361\u3001\u91CD\u8907\u5361\u8207 SBC \u5009\u5EAB\uFF0C\u5E73\u8861\u91D1\u5E63\u8207\u80A5\u6599\u6210\u672C",
         filter: () => true,
         overrideSettings: (b) => ({ ...b, protection: { ...b.protection } }),
         costStrategy: "default"
+      },
+      {
+        id: "transfer_first",
+        name: "\u512A\u5148\u6E05\u8F49\u6703",
+        badge: "\u{1F4E4}",
+        description: "\u6700\u9AD8\u512A\u5148\u7D1A\u4F7F\u7528\u8F49\u6703\u540D\u55AE\uFF08Transfer List\uFF09\u9592\u7F6E\u5361\u53CA\u53EF\u91CB\u653E\u8F49\u6703\u540C\u5361\u5605\u7403\u6703\u5361\uFF0C\u6975\u5927\u5316\u9A30\u51FA\u8F49\u6703\u540D\u55AE\u4F4D",
+        filter: () => true,
+        overrideSettings: (b) => ({
+          ...compactSettings(b, { untradeableOnly: false }),
+          preferTransferList: true
+        }),
+        costStrategy: "transfer_first"
       },
       {
         id: "storage_only",
@@ -5988,7 +6327,7 @@
         id: "untradeable_only",
         name: "\u5168\u4E0D\u53EF\u4EA4\u6613",
         badge: "\u2298",
-        description: "\u53EA\u7528 Untradeable \u4E0D\u53EF\u4EA4\u6613\u5361\uFF0C\u96F6\u53EF\u4EA4\u6613\u91D1\u5E63\u6D88\u8017",
+        description: "\u53EA\u7528 Untradeable \u4E0D\u53EF\u4EA4\u6613\u5361\uFF08\u542B\u53EF\u91CB\u653E\u8F49\u6703\u540C\u5361\u5605\u4E0D\u53EF\u4EA4\u6613\u7403\u6703\u5361\uFF09\uFF0C\u96F6\u53EF\u4EA4\u6613\u91D1\u5E63\u6D88\u8017",
         filter: (p) => !p.isTradeable,
         overrideSettings: (b) => compactSettings(b, { untradeableOnly: true }),
         costStrategy: "default"
@@ -5997,7 +6336,7 @@
         id: "tradeable_only",
         name: "\u5168\u53EF\u4EA4\u6613",
         badge: "\u{1FA99}",
-        description: "\u53EA\u7528 Tradeable \u53EF\u4EA4\u6613\u5361\uFF0C\u4FDD\u7559\u6240\u6709\u4E0D\u53EF\u4EA4\u6613\u5361",
+        description: "\u53EA\u7528 Tradeable \u53EF\u4EA4\u6613\u5361\uFF08\u512A\u5148\u6E05\u8F49\u6703\u540D\u55AE\uFF09\uFF0C\u4FDD\u7559\u6240\u6709\u4E0D\u53EF\u4EA4\u6613\u5361",
         filter: (p) => p.isTradeable,
         overrideSettings: (b) => compactSettings(b, { untradeableOnly: false }),
         costStrategy: "default"
@@ -6056,6 +6395,16 @@
   }
   function getTraditionalPlanPolicy(planId, baseSettings) {
     switch (planId) {
+      case "transfer_first":
+        return {
+          filter: () => true,
+          effectiveSettings: {
+            ...baseSettings,
+            preferTransferList: true,
+            protection: { ...baseSettings.protection, untradeableOnly: false }
+          },
+          costStrategy: "transfer_first"
+        };
       case "storage_only":
         return {
           filter: (p) => p.isStorage,
@@ -6126,7 +6475,8 @@
       totalCoinValue += getRawCoinPrice(p);
       totalEffectiveCost += computeEffectiveSolverCost(p, effectiveSettings, costStrategy);
       totalStreamlinedScore += calcStreamlinedItemScore(p);
-      if (p.isStorage) usedScopesSummary.storage += 1;
+      if (p.isTransferList || p.freedFromTransferList) usedScopesSummary.transfer += 1;
+      else if (p.isStorage) usedScopesSummary.storage += 1;
       else if (p.isUnassigned) usedScopesSummary.unassigned += 1;
       else usedScopesSummary.club += 1;
       if (p.isDuplicate) usedScopesSummary.duplicate += 1;
@@ -6403,15 +6753,18 @@
   };
   function scopeMatches(item, scopes) {
     if (scopes.length === 0) return true;
+    if (item.isTransferList && scopes.includes("transfer")) return true;
     if (item.isStorage && scopes.includes("storage")) return true;
     if (item.isUnassigned && scopes.includes("unassigned")) return true;
-    if (!item.isStorage && !item.isUnassigned && scopes.includes("club")) return true;
+    if (!item.isStorage && !item.isUnassigned && !item.isTransferList && scopes.includes("club")) {
+      return true;
+    }
     return false;
   }
   function compareByTemplate(a, b, tpl) {
     if (tpl.duplicatesFirst) {
-      const aDup = a.isDuplicate || a.isStorage || a.isUnassigned ? 1 : 0;
-      const bDup = b.isDuplicate || b.isStorage || b.isUnassigned ? 1 : 0;
+      const aDup = a.isDuplicate || a.isStorage || a.isUnassigned || a.isTransferList || a.hasTransferListDuplicate ? 1 : 0;
+      const bDup = b.isDuplicate || b.isStorage || b.isUnassigned || b.isTransferList || b.hasTransferListDuplicate ? 1 : 0;
       if (bDup !== aDup) return bDup - aDup;
     }
     switch (tpl.sortOrder) {
@@ -6531,7 +6884,8 @@
       const p = squad[i];
       if (!p) continue;
       if (p.isDuplicate) usedScopesSummary.duplicate += 1;
-      if (p.isStorage) usedScopesSummary.storage += 1;
+      if (p.isTransferList || p.freedFromTransferList) usedScopesSummary.transfer += 1;
+      else if (p.isStorage) usedScopesSummary.storage += 1;
       else if (p.isUnassigned) usedScopesSummary.unassigned += 1;
       else usedScopesSummary.club += 1;
     }
@@ -6551,7 +6905,7 @@
   }
 
   // src/types.ts
-  var PLUGIN_VERSION = "1.4.0";
+  var PLUGIN_VERSION = "1.4.1";
   var REPO_HOMEPAGE_URL = "https://github.com/xsonwong/fc27-companion-enhancer";
   var USERSCRIPT_DOWNLOAD_URL = "https://raw.githubusercontent.com/xsonwong/fc27-companion-enhancer/main/dist/fc27-companion-enhancer.user.js";
   var DEFAULT_SETTINGS = {
@@ -6571,6 +6925,7 @@
     pricePlatform: "console",
     autoRefreshPool: true,
     preferStorageAndDuplicates: true,
+    preferTransferList: true,
     solverMaxIterations: 5e3,
     solverRestarts: 4,
     rateLimitMinDelayMs: 380,
@@ -6660,6 +7015,7 @@
         club: 0,
         storage: 0,
         unassigned: 0,
+        transfer: 0,
         duplicates: 0,
         estimatedValue: 0
       });
@@ -6670,6 +7026,7 @@
     let totalDuplicates = 0;
     let totalStorage = 0;
     let totalUnassigned = 0;
+    let totalTransfer = 0;
     let excludedLoans = 0;
     let excludedNonMatchingRarity = 0;
     let totalEstimatedValue = 0;
@@ -6707,7 +7064,10 @@
         stat.duplicates += 1;
         totalDuplicates += 1;
       }
-      if (item.isStorage) {
+      if (item.isTransferList) {
+        stat.transfer += 1;
+        totalTransfer += 1;
+      } else if (item.isStorage) {
         stat.storage += 1;
         totalStorage += 1;
       } else if (item.isUnassigned) {
@@ -6729,6 +7089,7 @@
       totalDuplicates,
       totalStorage,
       totalUnassigned,
+      totalTransfer,
       excludedLoans,
       excludedNonMatchingRarity,
       totalEstimatedValue,
@@ -6907,7 +7268,15 @@
       }
       const score = calcStreamlinedItemScore(item);
       const coinPrice = getRawCoinPrice(item);
-      const effCost = objective === "min_overshoot" ? Math.max(1, Math.round(coinPrice * 0.9 + score * 2)) : computeEffectiveSolverCost(item, settings);
+      const isTlRel = Boolean(
+        item.isTransferList || item.freedFromTransferList || item.hasTransferListDuplicate
+      );
+      const effCost = objective === "transfer_first" ? computeEffectiveSolverCost(item, settings, "transfer_first") : objective === "min_overshoot" ? Math.max(
+        1,
+        Math.round(
+          coinPrice * (settings.preferTransferList && isTlRel ? 0.82 : 0.9) + score * 2
+        )
+      ) : computeEffectiveSolverCost(item, settings);
       scoredPool.push({
         item,
         score,
@@ -7066,10 +7435,23 @@
         id: "balanced",
         name: "\u7D9C\u5408\u6700\u512A",
         badge: "\u{1F3C6}",
-        description: "\u512A\u5148\u6D88\u8017\u91CD\u8907\u5361\u8207 SBC \u5009\u5EAB\uFF0C\u6700\u4F4E\u7D9C\u5408\u6210\u672C\u9054\u6A19",
+        description: "\u512A\u5148\u6D88\u8017\u8F49\u6703\u540D\u55AE\u9592\u7F6E\u5361\u3001\u91CD\u8907\u5361\u8207 SBC \u5009\u5EAB\uFF0C\u6700\u4F4E\u7D9C\u5408\u6210\u672C\u9054\u6A19",
         filter: () => true,
         overrideSettings: (b) => ({ ...b, protection: { ...b.protection } }),
         objective: "min_cost"
+      },
+      {
+        id: "transfer_first",
+        name: "\u512A\u5148\u6E05\u8F49\u6703",
+        badge: "\u{1F4E4}",
+        description: "\u6700\u9AD8\u512A\u5148\u7D1A\u6D88\u8017\u8F49\u6703\u540D\u55AE\u9592\u7F6E\u5361\u53CA\u53EF\u91CB\u653E\u8F49\u6703\u540C\u5361\u5605\u7403\u6703\u5361\uFF0C\u9A30\u51FA\u8F49\u6703\u540D\u55AE\u4F4D",
+        filter: () => true,
+        overrideSettings: (b) => ({
+          ...b,
+          preferTransferList: true,
+          protection: { ...b.protection, untradeableOnly: false }
+        }),
+        objective: "transfer_first"
       },
       {
         id: "storage_only",
@@ -7084,7 +7466,7 @@
         id: "no_storage",
         name: "\u7121 SBC \u5009\u5EAB",
         badge: "\u{1F3E0}",
-        description: "\u5B8C\u5168\u5514\u52D5 SBC \u5009\u5EAB\uFF0C\u53EA\u7528\u7403\u6703\uFF0F\u672A\u5206\u914D\u5361",
+        description: "\u5B8C\u5168\u5514\u52D5 SBC \u5009\u5EAB\uFF0C\u53EA\u7528\u7403\u6703\uFF0F\u8F49\u6703\u540D\u55AE\uFF0F\u672A\u5206\u914D\u5361",
         filter: (p) => !p.isStorage,
         overrideSettings: (b) => ({ ...b, protection: { ...b.protection } }),
         objective: "min_cost"
@@ -7105,7 +7487,7 @@
         id: "tradeable_only",
         name: "\u5168\u53EF\u4EA4\u6613",
         badge: "\u{1FA99}",
-        description: "\u53EA\u7528 Tradeable \u53EF\u4EA4\u6613\u5361\uFF0C\u4FDD\u7559\u6240\u6709\u4E0D\u53EF\u4EA4\u6613\u5361",
+        description: "\u53EA\u7528 Tradeable \u53EF\u4EA4\u6613\u5361\uFF08\u512A\u5148\u6E05\u8F49\u6703\u540D\u55AE\uFF09\uFF0C\u4FDD\u7559\u6240\u6709\u4E0D\u53EF\u4EA4\u6613\u5361",
         filter: (p) => p.isTradeable,
         overrideSettings: (b) => ({
           ...b,
@@ -7165,6 +7547,16 @@
   }
   function getStreamlinedPlanPolicy(planId, baseSettings) {
     switch (planId) {
+      case "transfer_first":
+        return {
+          filter: () => true,
+          effectiveSettings: {
+            ...baseSettings,
+            preferTransferList: true,
+            protection: { ...baseSettings.protection, untradeableOnly: false }
+          },
+          objective: "transfer_first"
+        };
       case "storage_only":
         return { filter: (p) => p.isStorage, effectiveSettings: baseSettings, objective: "min_cost" };
       case "no_storage":
@@ -7972,7 +8364,8 @@
       __publicField(this, "handleInventoryProgress", (p) => {
         const percentMap = {
           storage: 15,
-          unassigned: 30,
+          unassigned: 28,
+          transfer: 40,
           club: null,
           // indeterminate while paginating club pages
           done: 100,
@@ -8793,7 +9186,7 @@
           this.setLiveStatus({
             active: true,
             stage: "solve",
-            message: usedWarmCache ? `\u26A1 \u672C\u5730\u5FEB\u53D6 ${inventory.length} \u5F35\uFF08\u514D\u91CD\u8B80\uFF09\uFF0C\u6B63\u5728\u8A08\u7B97 6 \u500B SBC \u65B9\u6848...` : `\u5DF2\u53D6\u5F97 ${inventory.length} \u5F35\u5361\uFF0C\u958B\u59CB\u8A08\u7B97 6 \u500B SBC \u65B9\u6848...`,
+            message: usedWarmCache ? `\u26A1 \u672C\u5730\u5FEB\u53D6 ${inventory.length} \u5F35\uFF08\u514D\u91CD\u8B80\uFF09\uFF0C\u6B63\u5728\u8A08\u7B97 7 \u500B SBC \u65B9\u6848...` : `\u5DF2\u53D6\u5F97 ${inventory.length} \u5F35\u5361\uFF0C\u958B\u59CB\u8A08\u7B97 7 \u500B SBC \u65B9\u6848...`,
             percent: 10
           });
           const plans2 = await solveTraditionalSBCPlansAsync(
@@ -8824,10 +9217,16 @@
             message: `\u6B63\u5728\u5C07\u300C${preferred2.badge} ${preferred2.name}\u300D\u5BEB\u5165 EA \u4F3A\u670D\u5668...`,
             percent: 95
           });
+          const movedTlIds = res2.squad.filter((p) => Boolean(p && p.isTransferList)).map((p) => p.id);
           const saveRes = await this.deps.bridge.saveTraditionalSquad(challenge, res2.squad);
+          if (saveRes.success && movedTlIds.length > 0) {
+            this.syncMovedTransferItemsInState(movedTlIds);
+          }
           const validCount2 = plans2.filter((p) => p.result.success).length;
+          const tlFreed2 = countTransferListSlotsFreed(res2.squad);
           if (res2.success && saveRes.success) {
-            const msg = `\u2705 \u5DF2\u51FA ${validCount2}/${plans2.length} \u500B\u9054\u6A19\u65B9\u6848\uFF01\u5DF2\u5957\u7528\u300C${preferred2.name}\u300DOVR ${res2.evaluation.squadRating} / \u5316\u5B78 ${res2.evaluation.totalChem}`;
+            const tlHint = tlFreed2.total > 0 ? ` \xB7 \u{1F4E4} \u91CB\u653E\u8F49\u6703 ${tlFreed2.total} \u4F4D` : "";
+            const msg = `\u2705 \u5DF2\u51FA ${validCount2}/${plans2.length} \u500B\u9054\u6A19\u65B9\u6848\uFF01\u5DF2\u5957\u7528\u300C${preferred2.name}\u300DOVR ${res2.evaluation.squadRating} / \u5316\u5B78 ${res2.evaluation.totalChem}${tlHint}`;
             this.setLiveStatus({ active: false, stage: "done", message: msg, percent: 100 });
             this.showToast(msg, "success");
           } else {
@@ -8874,7 +9273,7 @@
         this.setLiveStatus({
           active: true,
           stage: "solve",
-          message: `\u5DF2\u53D6\u5F97 ${inventory.length} \u5F35\u5361\uFF0C\u8A08\u7B97 6 \u500B FC 27 Streamlined \u65B9\u6848...`,
+          message: `\u5DF2\u53D6\u5F97 ${inventory.length} \u5F35\u5361\uFF0C\u8A08\u7B97 7 \u500B FC 27 Streamlined \u65B9\u6848...`,
           percent: 15
         });
         const plans = await solveStreamlinedSBCPlansAsync(
@@ -8900,8 +9299,10 @@
         this.lastStreamResult = res;
         this.lastTradResult = null;
         const validCount = plans.filter((p) => p.result.success).length;
+        const tlFreed = countTransferListSlotsFreed(res.selectedItems);
         if (res.selectedItems.length > 0) {
-          const msg = res.success ? `\u2705 Streamlined \u5DF2\u51FA ${validCount}/${plans.length} \u500B\u9054\u6A19\u65B9\u6848\uFF01\u9810\u9078\u300C${preferred.name}\u300D(+${res.addedScore} \u5206)` : `\u{1F4A7} \u90E8\u5206\u9032\u5EA6\u300C${preferred.name}\u300D\uFF1A\u9078\u4E2D ${res.selectedItems.length} \u5F35 (+${res.addedScore} \u5206)`;
+          const tlHint = tlFreed.total > 0 ? ` \xB7 \u{1F4E4} \u91CB\u653E\u8F49\u6703 ${tlFreed.total} \u4F4D` : "";
+          const msg = res.success ? `\u2705 Streamlined \u5DF2\u51FA ${validCount}/${plans.length} \u500B\u9054\u6A19\u65B9\u6848\uFF01\u9810\u9078\u300C${preferred.name}\u300D(+${res.addedScore} \u5206${tlHint})` : `\u{1F4A7} \u90E8\u5206\u9032\u5EA6\u300C${preferred.name}\u300D\uFF1A\u9078\u4E2D ${res.selectedItems.length} \u5F35 (+${res.addedScore} \u5206${tlHint})`;
           this.setLiveStatus({ active: false, stage: "done", message: msg, percent: 100 });
           this.showToast(msg, res.success ? "success" : "info");
         } else {
@@ -8920,6 +9321,22 @@
       } finally {
         this.busy = false;
         this.syncLiveStatusDom();
+      }
+    }
+    syncMovedTransferItemsInState(movedIds) {
+      const idSet = new Set(movedIds);
+      const mark = (p) => {
+        if (!p || !idSet.has(p.id)) return;
+        p.isTransferList = false;
+        p.freedFromTransferList = true;
+        if (p.sourceTag === "TL") p.sourceTag = p.isTradeable ? "TRD" : "UT";
+      };
+      for (const p of this.lastSolvePool) mark(p);
+      for (const plan of this.tradPlans) {
+        for (const p of plan.result.squad) mark(p);
+      }
+      for (const plan of this.streamPlans) {
+        for (const p of plan.result.selectedItems) mark(p);
       }
     }
     async handleSelectPlan(planId) {
@@ -8954,8 +9371,14 @@
             resetTimer: true
           });
           try {
+            const movedTlIds = plan2.result.squad.filter((p) => Boolean(p && p.isTransferList)).map((p) => p.id);
             const saveRes = await this.deps.bridge.saveTraditionalSquad(challenge, plan2.result.squad);
-            const msg = saveRes.success ? `\u5DF2\u5207\u63DB\u81F3\u300C${plan2.badge} ${plan2.name}\u300DOVR ${plan2.result.evaluation.squadRating} / \u5316\u5B78 ${plan2.result.evaluation.totalChem}` : saveRes.message;
+            if (saveRes.success && movedTlIds.length > 0) {
+              this.syncMovedTransferItemsInState(movedTlIds);
+            }
+            const tlFreed = countTransferListSlotsFreed(plan2.result.squad);
+            const tlHint = tlFreed.total > 0 ? ` \xB7 \u{1F4E4} \u91CB\u653E\u8F49\u6703 ${tlFreed.total} \u4F4D` : "";
+            const msg = saveRes.success ? `\u5DF2\u5207\u63DB\u81F3\u300C${plan2.badge} ${plan2.name}\u300DOVR ${plan2.result.evaluation.squadRating} / \u5316\u5B78 ${plan2.result.evaluation.totalChem}${tlHint}` : saveRes.message;
             this.setLiveStatus({
               active: false,
               stage: saveRes.success ? "done" : "warning",
@@ -8986,6 +9409,95 @@
       );
       this.deps.onStateChange?.();
       if (this.isOpen) await this.renderDrawer();
+    }
+    async handleMoveIdleTransferToClub() {
+      if (this.busy) {
+        this.showToast("\u6B63\u5728\u8655\u7406\u5176\u4ED6\u64CD\u4F5C\uFF0C\u8ACB\u7A0D\u5019...", "info");
+        return { movedCount: 0, message: "busy" };
+      }
+      this.busy = true;
+      this.setLiveStatus({
+        active: true,
+        stage: "pack",
+        message: "\u6B63\u5728\u6AA2\u67E5\u8F49\u6703\u540D\u55AE\u672A\u639B\u724C\u4E14\u7403\u6703\u7121\u91CD\u8907\u5605\u7403\u54E1...",
+        percent: 15,
+        resetTimer: true
+      });
+      try {
+        const [transferItems, clubItems] = await Promise.all([
+          this.deps.bridge.getTransferPlayers(true),
+          this.deps.bridge.getClubPlayers(false)
+        ]);
+        const clubDefIds = new Set(clubItems.map((c) => c.definitionId || c.id));
+        const seenDefIds = /* @__PURE__ */ new Set();
+        const movable = [];
+        for (const item of transferItems) {
+          const defId = item.definitionId || item.id;
+          if (clubDefIds.has(defId) || seenDefIds.has(defId)) continue;
+          seenDefIds.add(defId);
+          movable.push(item);
+        }
+        if (movable.length === 0) {
+          const msg2 = transferItems.length === 0 ? "\u8F49\u6703\u540D\u55AE\u76EE\u524D\u7121\u672A\u639B\u724C\u5605\u9592\u7F6E\u7403\u54E1" : `\u8F49\u6703\u540D\u55AE\u6709 ${transferItems.length} \u4F4D\u9592\u7F6E\u7403\u54E1\uFF0C\u4F46\u7403\u6703\u5DF2\u6709\u540C\u5361\uFF08\u53EF\u5148\u63D0\u4EA4 SBC \u6D88\u5316\u7403\u6703\u540C\u5361\u518D\u79FB\u5165\uFF09`;
+          this.setLiveStatus({ active: false, stage: "done", message: msg2, percent: 100 });
+          this.showToast(msg2, "info");
+          return { movedCount: 0, message: msg2 };
+        }
+        const movedIds = [];
+        const chunkSize = 10;
+        const chunks = [];
+        for (let i = 0; i < movable.length; i += chunkSize) {
+          chunks.push(movable.slice(i, i + chunkSize));
+        }
+        const tasks = chunks.map((chunk, idx) => ({
+          label: `\u8F49\u6703\u540D\u55AE \u2192 \u7403\u6703 (${Math.min((idx + 1) * chunkSize, movable.length)}/${movable.length})`,
+          run: async () => {
+            if (this.deps.bridge.moveItemsBatch) {
+              const res = await this.deps.bridge.moveItemsBatch(chunk, "club");
+              if (res.movedIds.length > 0) movedIds.push(...res.movedIds);
+            } else {
+              for (const it of chunk) {
+                const res = await this.deps.bridge.moveItem(it, "club");
+                if (res.success && it.id > 0) movedIds.push(it.id);
+              }
+            }
+          }
+        }));
+        await this.deps.actionQueue.runBatch(tasks, (qp) => {
+          const pct = Math.max(20, Math.min(92, Math.round(qp.done / Math.max(1, qp.total) * 90)));
+          this.setLiveStatus({
+            active: true,
+            stage: "pack",
+            message: `\u6B63\u5728\u5C07\u8F49\u6703\u540D\u55AE\u79FB\u5165\u7403\u6703 (${qp.done}/${qp.total})...`,
+            percent: pct
+          });
+        });
+        if (movedIds.length > 0) {
+          await this.deps.bridge.syncMainView?.({
+            movedDestinations: ["transfer", "club"],
+            movedIds
+          });
+        }
+        const msg = movedIds.length > 0 ? `\u2705 \u5DF2\u5C07 ${movedIds.length} \u4F4D\u8F49\u6703\u540D\u55AE\u7403\u54E1\u79FB\u5165\u7403\u6703\uFF0C\u9A30\u51FA ${movedIds.length} \u500B\u8F49\u6703\u540D\u55AE\u4F4D` : "\u672A\u6709\u7403\u54E1\u6210\u529F\u79FB\u5165\u7403\u6703\uFF08\u8ACB\u5237\u65B0\u8F49\u6703\u540D\u55AE\u78BA\u8A8D\u72C0\u614B\uFF09";
+        this.setLiveStatus({
+          active: false,
+          stage: movedIds.length > 0 ? "done" : "warning",
+          message: msg,
+          percent: 100
+        });
+        this.showToast(msg, movedIds.length > 0 ? "success" : "warning");
+        this.deps.onStateChange?.();
+        if (this.isOpen) await this.renderDrawer();
+        return { movedCount: movedIds.length, message: msg };
+      } catch (err) {
+        const msg = `\u79FB\u5165\u7403\u6703\u5931\u6557\uFF1A${String(err)}`;
+        this.setLiveStatus({ active: false, stage: "error", message: msg, percent: 100 });
+        this.showToast(msg, "error");
+        return { movedCount: 0, message: msg };
+      } finally {
+        this.busy = false;
+        this.syncLiveStatusDom();
+      }
     }
     async handleSwapTraditionalSlot(slotIndex, specificPlayerId) {
       if (this.busy) {
@@ -9639,8 +10151,9 @@
         const rb = getNonCommonRarityBadge(p);
         const rarityHtml = rb ? `<span class="fc27e-rarity-badge is-inline is-${rb.variant}" title="${esc(rb.title)}">${esc(rb.label)}</span>` : "";
         const utBadge = p.isTradeable ? '<span class="fc27e-ut-badge is-trd" title="\u53EF\u4EA4\u6613">TRD</span>' : '<span class="fc27e-ut-badge is-ut" title="\u4E0D\u53EF\u4EA4\u6613">\u2298UT</span>';
-        const origin = p.sourceTag !== "UT" && p.sourceTag !== "TRD" ? `<span class="fc27e-source-tag fc27e-tag-${p.sourceTag.toLowerCase()}">${p.sourceTag}</span>` : "";
-        return `<span class="fc27e-row" style="gap:3px;">${rarityHtml}${utBadge}${origin}</span>`;
+        const tlBadge = p.isTransferList || p.freedFromTransferList ? '<span class="fc27e-ut-badge is-tl" title="\u4F86\u81EA\u8F49\u6703\u540D\u55AE\uFF08\u586B\u5165 SBC \u6642\u81EA\u52D5\u79FB\u5165\u7403\u6703\uFF0C\u5373\u6642\u9A30\u51FA\u8F49\u6703\u540D\u55AE\u4F4D\uFF09">\u{1F4E4}TL</span>' : p.hasTransferListDuplicate ? `<span class="fc27e-ut-badge is-tl-dup" title="\u8F49\u6703\u540D\u55AE\u6709 ${p.transferListDupCount ?? 1} \u5F35\u540C\u5361\u7B49\u5165\u6703\uFF0C\u4EA4\u8D70\u5462\u5F35\u5373\u53EF\u9A30\u51FA\u8F49\u6703\u540D\u55AE\u4F4D">\u{1F4E4}\u91CB\u653ETL</span>` : "";
+        const origin = p.sourceTag !== "UT" && p.sourceTag !== "TRD" && p.sourceTag !== "TL" ? `<span class="fc27e-source-tag fc27e-tag-${p.sourceTag.toLowerCase()}">${p.sourceTag}</span>` : "";
+        return `<span class="fc27e-row" style="gap:3px;">${rarityHtml}${utBadge}${tlBadge}${origin}</span>`;
       };
       const renderVerdictCardHtml = (assessment) => {
         const marketStr = assessment.estimatedMarketCost !== null ? formatCompactPrice(assessment.estimatedMarketCost) : "\u2014";
@@ -9703,7 +10216,9 @@
             ${this.tradPlans.map((plan) => {
           const ok = plan.result.success;
           const sel = plan.id === this.selectedPlanId;
-          return `<button type="button" class="fc27e-plan-card ${sel ? "is-selected" : ""} ${ok ? "" : "is-failed"}" data-plan-id="${plan.id}" title="${esc(plan.description)}">
+          const featured = plan.id === "balanced" ? "is-featured" : "";
+          const tlFreed = countTransferListSlotsFreed(plan.result.squad);
+          return `<button type="button" class="fc27e-plan-card ${featured} ${sel ? "is-selected" : ""} ${ok ? "" : "is-failed"}" data-plan-id="${plan.id}" title="${esc(plan.description)}">
                   <div class="fc27e-plan-head">
                     <span>${plan.badge} ${plan.name}</span>
                     <span class="fc27e-chip ${ok ? "is-pass" : "is-fail"}">${ok ? "\u9054\u6A19" : "\u4E0D\u8DB3"}</span>
@@ -9712,6 +10227,7 @@
                     <span>OVR <strong>${plan.result.evaluation.squadRating}</strong></span>
                     <span>\u{1F4B0} <strong>${formatCompactPrice(plan.result.totalCoinValue)}</strong></span>
                     <span>\u{1F48E} <strong>${plan.totalStreamlinedScore}</strong>\u5206</span>
+                    ${tlFreed.total > 0 ? `<span style="color:#fbbf24;">\u{1F4E4} <strong>${tlFreed.total}</strong>\u4F4D</span>` : ""}
                   </div>
                 </button>`;
         }).join("")}
@@ -9807,7 +10323,10 @@
             <div class="fc27e-stat"><div class="fc27e-stat-val">${sbsCost}</div><div class="fc27e-stat-lbl">Streamline\u5206</div></div>
           </div>
           <div style="font-size:11px;color:#94a3b8;margin-bottom:4px;">
-            \u4F86\u6E90\uFF1A\u5009\u5EAB ${this.lastTradResult.usedScopesSummary.storage} \xB7 \u91CD\u8907\u5361 ${this.lastTradResult.usedScopesSummary.duplicate} \xB7 \u7403\u6703 ${this.lastTradResult.usedScopesSummary.club} \xB7 \u672A\u5206\u914D ${this.lastTradResult.usedScopesSummary.unassigned}
+            \u4F86\u6E90\uFF1A\u8F49\u6703\u540D\u55AE ${this.lastTradResult.usedScopesSummary.transfer} \xB7 \u5009\u5EAB ${this.lastTradResult.usedScopesSummary.storage} \xB7 \u91CD\u8907\u5361 ${this.lastTradResult.usedScopesSummary.duplicate} \xB7 \u7403\u6703 ${this.lastTradResult.usedScopesSummary.club} \xB7 \u672A\u5206\u914D ${this.lastTradResult.usedScopesSummary.unassigned}${(() => {
+          const dupUnblock = countTransferListSlotsFreed(this.lastTradResult.squad).dupUnblock;
+          return dupUnblock > 0 ? ` \xB7 <strong style="color:#34d399;">\u53E6\u91CB\u653E\u8F49\u6703\u540C\u5361 ${dupUnblock} \u4F4D</strong>` : "";
+        })()}
           </div>
           <div style="font-size:10px;color:#64748b;margin-bottom:6px;">
             \u{1F4A1} \u6309\u300C\u{1F504} \u63DB\u300D\u55AE\u9EDE\u5373\u6642\u63DB\u8D70\u8A72\u7403\u54E1\uFF08\u4FDD\u6301\u5176\u9918\u4F4D\u7F6E\u4E0D\u8B8A\uFF09\uFF0C\u6309\u300C\u25BE\u300D\u81EA\u9078\u66FF\u4EE3\u5361
@@ -9835,7 +10354,9 @@
           const ok = plan.result.success;
           const partial = plan.result.partial;
           const sel = plan.id === this.selectedPlanId;
-          return `<button type="button" class="fc27e-plan-card ${sel ? "is-selected" : ""} ${ok || partial ? "" : "is-failed"}" data-plan-id="${plan.id}" title="${esc(plan.description)}">
+          const featured = plan.id === "balanced" ? "is-featured" : "";
+          const tlFreed = countTransferListSlotsFreed(plan.result.selectedItems);
+          return `<button type="button" class="fc27e-plan-card ${featured} ${sel ? "is-selected" : ""} ${ok || partial ? "" : "is-failed"}" data-plan-id="${plan.id}" title="${esc(plan.description)}">
                   <div class="fc27e-plan-head">
                     <span>${plan.badge} ${plan.name}</span>
                     <span class="fc27e-chip ${ok ? "is-pass" : "is-fail"}">${ok ? "\u9054\u6A19" : partial ? "\u90E8\u5206" : "\u7121\u5361"}</span>
@@ -9844,6 +10365,7 @@
                     <span>+<strong>${plan.result.addedScore}</strong>\u5206</span>
                     <span>\u6EA2\u51FA <strong>${plan.result.overshoot}</strong></span>
                     <span>\u{1F4B0} <strong>${formatCompactPrice(plan.result.totalCoinValue)}</strong></span>
+                    ${tlFreed.total > 0 ? `<span style="color:#fbbf24;">\u{1F4E4} <strong>${tlFreed.total}</strong>\u4F4D</span>` : ""}
                   </div>
                 </button>`;
         }).join("")}
@@ -10313,7 +10835,7 @@
             <div class="fc27e-stat"><div class="fc27e-stat-val">${report.totalDuplicates}</div><div class="fc27e-stat-lbl">\u91CD\u8907\u5361</div></div>
           </div>
           <div style="font-size:11px;color:#94a3b8;margin-top:8px;">
-            \u7B26\u5408\u7E3D\u5361\u6578\uFF1A${report.totalCards}\uFF08\u4FDD\u8B77\u9396\u5B9A ${report.totalProtected}\u3001\u672A\u5206\u914D ${report.totalUnassigned}${excludedParts.length > 0 ? `\uFF1B\u5DF2\u5254\u9664 ${excludedParts.join("\u3001")}` : ""}\uFF09\xB7 \u4F30\u7B97\u7E3D\u503C\uFF1A${formatCompactPrice(report.totalEstimatedValue)}
+            \u7B26\u5408\u7E3D\u5361\u6578\uFF1A${report.totalCards}\uFF08\u4FDD\u8B77\u9396\u5B9A ${report.totalProtected}\u3001\u672A\u5206\u914D ${report.totalUnassigned}${report.totalTransfer > 0 ? `\u3001\u8F49\u6703\u540D\u55AE\u9592\u7F6E ${report.totalTransfer}` : ""}${excludedParts.length > 0 ? `\uFF1B\u5DF2\u5254\u9664 ${excludedParts.join("\u3001")}` : ""}\uFF09\xB7 \u4F30\u7B97\u7E3D\u503C\uFF1A${formatCompactPrice(report.totalEstimatedValue)}
           </div>
         </div>
         <div class="fc27e-card">
@@ -10359,9 +10881,10 @@
       renderReport();
     }
     async renderPackAndSettingsTab(body) {
-      const [unassigned, cap] = await Promise.all([
+      const [unassigned, cap, transferIdle] = await Promise.all([
         this.deps.bridge.getUnassignedPlayers(void 0, true),
-        this.deps.bridge.getStorageCapacity()
+        this.deps.bridge.getStorageCapacity(),
+        this.deps.bridge.getTransferPlayers(false).catch(() => [])
       ]);
       const s = this.deps.settings;
       const r2Stats = this.deps.priceService.getR2Stats();
@@ -10377,15 +10900,16 @@
       body.innerHTML = `
       <div class="fc27e-card">
         <div class="fc27e-card-title">
-          <span>\u958B\u5305\u91CD\u8907\u5361 & \u672A\u5206\u914D\u6574\u7406</span>
+          <span>\u958B\u5305\u91CD\u8907\u5361 & \u8F49\u6703\u540D\u55AE\u6574\u7406</span>
           <span class="fc27e-chip">\u5009\u5EAB ${cap.used}/${cap.max}</span>
         </div>
         <div style="font-size:12px;color:#cbd5e1;margin-bottom:8px;">
-          \u672A\u5206\u914D\u7403\u54E1\uFF1A<strong>${unassigned.length}</strong> \u5F35\uFF08\u91CD\u8907\u5361 ${unassigned.filter((i) => i.isDuplicate).length} \u5F35\uFF09
+          \u672A\u5206\u914D\u7403\u54E1\uFF1A<strong>${unassigned.length}</strong> \u5F35\uFF08\u91CD\u8907\u5361 ${unassigned.filter((i) => i.isDuplicate).length} \u5F35\uFF09\xB7 \u8F49\u6703\u540D\u55AE\u672A\u639B\u724C\uFF1A<strong>${transferIdle.length}</strong> \u5F35
         </div>
         <div class="fc27e-row" style="margin-bottom:6px;">
           <button type="button" class="fc27e-btn fc27e-btn-primary" data-el="btn-dup-storage">\u{1F4E6} \u91CD\u8907\u5361\u9001\u5165 SBC \u5009\u5EAB</button>
           <button type="button" class="fc27e-btn" data-el="btn-smart-org">\u{1F9F9} \u4E00\u9375\u6574\u7406\u672A\u5206\u914D</button>
+          <button type="button" class="fc27e-btn fc27e-btn-sm" data-el="btn-tl-to-club" title="\u5C07\u8F49\u6703\u540D\u55AE\u4E2D\u672A\u639B\u724C\u4E14\u7403\u6703\u672A\u6709\u540C\u5361\u5605\u7403\u54E1\u79FB\u5165\u7403\u6703\uFF0C\u7ACB\u5373\u91CB\u653E\u8F49\u6703\u540D\u55AE\u4F4D">\u{1F4E5} \u8F49\u6703\u7121\u91CD\u8907\u5165\u7403\u6703</button>
           ${this.deps.actionQueue.isRunning() ? `<button type="button" class="fc27e-btn fc27e-btn-danger fc27e-btn-sm" data-el="btn-abort">\u505C\u6B62</button>` : ""}
         </div>
         <div class="fc27e-queue-status" style="font-size:11px;color:#38bdf8;">${this.statusText}</div>
@@ -10413,9 +10937,10 @@
       </div>
       <div class="fc27e-card">
         <div class="fc27e-card-title"><span>\u986F\u793A\u8207\u5B89\u5168\u8A2D\u5B9A\uFF08\u9632 Softban\uFF09</span></div>
+        <label class="fc27e-toggle-row"><span>SBC \u6700\u512A\u89E3\u512A\u5148\u4F7F\u7528\u8F49\u6703\u540D\u55AE\u9592\u7F6E\u7403\u54E1\uFF08\u91CB\u653E\u540D\u55AE\u4F4D\uFF09</span><input type="checkbox" data-s="preferTransferList" ${s.preferTransferList ? "checked" : ""} /></label>
+        <label class="fc27e-toggle-row"><span>\u512A\u5148\u6D88\u8017\u91CD\u8907\u5361\u8207 SBC \u5009\u5EAB</span><input type="checkbox" data-s="preferStorageAndDuplicates" ${s.preferStorageAndDuplicates ? "checked" : ""} /></label>
         <label class="fc27e-toggle-row"><span>SBC\uFF0F\u958B\u5305\uFF0F\u642C\u5361\u5F8C\u81EA\u52D5\u589E\u91CF\u540C\u6B65\uFF08\u514D\u91CD\u8B80\u7403\u6703\uFF09</span><input type="checkbox" data-s="autoRefreshPool" ${s.autoRefreshPool ? "checked" : ""} /></label>
         <label class="fc27e-toggle-row"><span>\u986F\u793A\u5361\u9762\u5FBD\u7AE0 / \u50F9\u683C\u53CA SBC \u8A55\u7D1A\u6A19\u7C64</span><input type="checkbox" data-s="showCardBadges" ${s.showCardBadges ? "checked" : ""} /></label>
-        <label class="fc27e-toggle-row"><span>\u512A\u5148\u6D88\u8017\u91CD\u8907\u5361\u8207 SBC \u5009\u5EAB</span><input type="checkbox" data-s="preferStorageAndDuplicates" ${s.preferStorageAndDuplicates ? "checked" : ""} /></label>
         <label class="fc27e-toggle-row"><span>\u555F\u7528\u9375\u76E4\u5FEB\u6377\u9375\uFF08Alt+S / T / D / P\uFF09</span><input type="checkbox" data-s="enableKeyboardShortcuts" ${s.enableKeyboardShortcuts ? "checked" : ""} /></label>
         <div class="fc27e-toggle-row">
           <span>\u6BCF\u5206\u9418\u64CD\u4F5C\u4E0A\u9650\uFF08\u9632 Softban\uFF09</span>
@@ -10456,6 +10981,9 @@
       });
       body.querySelector('[data-el="btn-smart-org"]')?.addEventListener("click", () => {
         void this.handleOrganizeUnassigned("smart_organize");
+      });
+      body.querySelector('[data-el="btn-tl-to-club"]')?.addEventListener("click", () => {
+        void this.handleMoveIdleTransferToClub();
       });
       body.querySelector('[data-el="btn-abort"]')?.addEventListener("click", () => {
         this.deps.actionQueue.abort();
@@ -10653,6 +11181,16 @@
   color: #f0f9ff;
   border: 1px solid rgba(125, 211, 252, 0.55);
 }
+.fc27e-ut-badge.is-tl {
+  background: rgba(217, 119, 6, 0.95);
+  color: #fffbeb;
+  border: 1px solid rgba(252, 211, 77, 0.7);
+}
+.fc27e-ut-badge.is-tl-dup {
+  background: rgba(16, 185, 129, 0.92);
+  color: #ecfdf5;
+  border: 1px solid rgba(110, 231, 183, 0.7);
+}
 
 .fc27e-source-tag {
   font-size: 9px;
@@ -10670,6 +11208,7 @@
 .fc27e-tag-evo { background: #059669; }
 .fc27e-tag-dup { background: #dc2626; }
 .fc27e-tag-sto { background: #0d9488; }
+.fc27e-tag-tl { background: #d97706; }
 .fc27e-tag-holo { background: linear-gradient(90deg, #ec4899, #8b5cf6, #06b6d4); }
 
 .fc27e-card-locked {
@@ -11186,6 +11725,9 @@
   background: rgba(14, 165, 233, 0.16);
   box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.45);
 }
+.fc27e-plan-card.is-featured {
+  grid-column: 1 / -1;
+}
 .fc27e-plan-card.is-failed {
   opacity: 0.62;
 }
@@ -11559,6 +12101,9 @@
       }
       if (typeof parsed.preferStorageAndDuplicates === "boolean") {
         merged.preferStorageAndDuplicates = parsed.preferStorageAndDuplicates;
+      }
+      if (typeof parsed.preferTransferList === "boolean") {
+        merged.preferTransferList = parsed.preferTransferList;
       }
       if (typeof parsed.rateLimitMinDelayMs === "number") {
         merged.rateLimitMinDelayMs = parsed.rateLimitMinDelayMs;

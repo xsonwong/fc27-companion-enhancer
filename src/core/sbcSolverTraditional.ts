@@ -608,12 +608,30 @@ export function getRawCoinPrice(item: NormalizedPlayerItem): number {
   return estimateFodderFloorPrice(item.rating, item.quality, item.isSpecial);
 }
 
-export type SolverCostStrategy = 'default' | 'min_streamlined_score';
+export type SolverCostStrategy = 'default' | 'min_streamlined_score' | 'transfer_first';
+
+export function countTransferListSlotsFreed(
+  items: (NormalizedPlayerItem | null | undefined)[]
+): { direct: number; dupUnblock: number; total: number } {
+  let direct = 0;
+  let dupUnblock = 0;
+  for (const p of items) {
+    if (!p) continue;
+    if (p.isTransferList || p.freedFromTransferList) {
+      direct += 1;
+    } else if (p.hasTransferListDuplicate) {
+      dupUnblock += 1;
+    }
+  }
+  return { direct, dupUnblock, total: direct + dupUnblock };
+}
 
 /**
- * Effective solver cost favors untradeable duplicates, SBC storage, and unassigned items
- * so real club starters and tradeable coins are preserved.
+ * Effective solver cost favors untradeable duplicates, Transfer List items (and Club items whose
+ * duplicate is waiting on Transfer List so submitting frees a Transfer List slot), SBC storage,
+ * and unassigned items while preserving high-value tradeable cards.
  * Under `min_streamlined_score`, minimizes total FC 27 Streamlined SBC score sacrificed.
+ * Under `transfer_first`, aggressively prioritizes freeing Transfer List slots above all else.
  */
 export function computeEffectiveSolverCost(
   item: NormalizedPlayerItem,
@@ -621,15 +639,43 @@ export function computeEffectiveSolverCost(
   costStrategy: SolverCostStrategy = 'default'
 ): number {
   const basePrice = getRawCoinPrice(item);
+  const isDirectTl = Boolean(item.isTransferList || item.freedFromTransferList);
+  const isTlDupUnblock = Boolean(item.hasTransferListDuplicate);
+
   if (costStrategy === 'min_streamlined_score') {
     const sbsScore = calcStreamlinedItemScore(item);
-    const scopeTieBreak = item.isStorage || item.isDuplicate ? 0.94 : !item.isTradeable ? 0.98 : 1.03;
+    const scopeTieBreak =
+      settings.preferTransferList && (isDirectTl || isTlDupUnblock)
+        ? 0.9
+        : item.isStorage || item.isDuplicate
+        ? 0.94
+        : !item.isTradeable
+        ? 0.98
+        : 1.03;
     return Math.max(1, Math.round(sbsScore * 100 * scopeTieBreak + Math.min(basePrice, 50_000) * 0.02));
+  }
+
+  if (costStrategy === 'transfer_first') {
+    let multiplier = 1.0;
+    if (isDirectTl) multiplier = 0.08;
+    else if (isTlDupUnblock && !item.isTradeable) multiplier = 0.1;
+    else if (isTlDupUnblock) multiplier = 0.12;
+    else if (!item.isTradeable && item.isDuplicate) multiplier = 0.25;
+    else if (item.isStorage) multiplier = 0.55;
+    else if (item.isUnassigned) multiplier = 0.6;
+    else if (!item.isTradeable) multiplier = 0.9;
+    else multiplier = 1.45;
+    return Math.max(1, Math.round(basePrice * multiplier + item.rating * 5));
   }
 
   let multiplier = 1.0;
 
-  if (settings.preferStorageAndDuplicates) {
+  if (settings.preferTransferList && (isDirectTl || isTlDupUnblock)) {
+    if (!item.isTradeable && item.isDuplicate) multiplier = 0.15;
+    else if (isTlDupUnblock && !item.isTradeable) multiplier = 0.2;
+    else if (isDirectTl) multiplier = 0.22;
+    else multiplier = 0.28;
+  } else if (settings.preferStorageAndDuplicates) {
     if (!item.isTradeable && item.isDuplicate) multiplier = 0.15;
     else if (item.isStorage) multiplier = 0.35;
     else if (item.isUnassigned) multiplier = 0.4;
@@ -732,7 +778,8 @@ function summarizeUsedScopes(
     const p = squad[i];
     if (!p) continue;
     if (p.isDuplicate) summary.duplicate += 1;
-    if (p.isStorage) summary.storage += 1;
+    if (p.isTransferList || p.freedFromTransferList) summary.transfer += 1;
+    else if (p.isStorage) summary.storage += 1;
     else if (p.isUnassigned) summary.unassigned += 1;
     else summary.club += 1;
   }
@@ -1273,10 +1320,22 @@ export async function solveTraditionalSBCPlansAsync(
       id: 'balanced',
       name: '綜合最優',
       badge: '🏆',
-      description: '全卡池混合，優先消耗重複卡與 SBC 倉庫，平衡金幣與肥料成本',
+      description: '全卡池混合，優先消耗轉會名單閒置卡、重複卡與 SBC 倉庫，平衡金幣與肥料成本',
       filter: () => true,
       overrideSettings: (b) => ({ ...b, protection: { ...b.protection } }),
       costStrategy: 'default',
+    },
+    {
+      id: 'transfer_first',
+      name: '優先清轉會',
+      badge: '📤',
+      description: '最高優先級使用轉會名單（Transfer List）閒置卡及可釋放轉會同卡嘅球會卡，極大化騰出轉會名單位',
+      filter: () => true,
+      overrideSettings: (b) => ({
+        ...compactSettings(b, { untradeableOnly: false }),
+        preferTransferList: true,
+      }),
+      costStrategy: 'transfer_first',
     },
     {
       id: 'storage_only',
@@ -1300,7 +1359,7 @@ export async function solveTraditionalSBCPlansAsync(
       id: 'untradeable_only',
       name: '全不可交易',
       badge: '⊘',
-      description: '只用 Untradeable 不可交易卡，零可交易金幣消耗',
+      description: '只用 Untradeable 不可交易卡（含可釋放轉會同卡嘅不可交易球會卡），零可交易金幣消耗',
       filter: (p) => !p.isTradeable,
       overrideSettings: (b) => compactSettings(b, { untradeableOnly: true }),
       costStrategy: 'default',
@@ -1309,7 +1368,7 @@ export async function solveTraditionalSBCPlansAsync(
       id: 'tradeable_only',
       name: '全可交易',
       badge: '🪙',
-      description: '只用 Tradeable 可交易卡，保留所有不可交易卡',
+      description: '只用 Tradeable 可交易卡（優先清轉會名單），保留所有不可交易卡',
       filter: (p) => p.isTradeable,
       overrideSettings: (b) => compactSettings(b, { untradeableOnly: false }),
       costStrategy: 'default',
@@ -1381,6 +1440,16 @@ export function getTraditionalPlanPolicy(
   costStrategy: SolverCostStrategy;
 } {
   switch (planId) {
+    case 'transfer_first':
+      return {
+        filter: () => true,
+        effectiveSettings: {
+          ...baseSettings,
+          preferTransferList: true,
+          protection: { ...baseSettings.protection, untradeableOnly: false },
+        },
+        costStrategy: 'transfer_first',
+      };
     case 'storage_only':
       return {
         filter: (p) => p.isStorage,
@@ -1464,7 +1533,8 @@ export function buildTraditionalResultFromSquad(
     totalCoinValue += getRawCoinPrice(p);
     totalEffectiveCost += computeEffectiveSolverCost(p, effectiveSettings, costStrategy);
     totalStreamlinedScore += calcStreamlinedItemScore(p);
-    if (p.isStorage) usedScopesSummary.storage += 1;
+    if (p.isTransferList || p.freedFromTransferList) usedScopesSummary.transfer += 1;
+    else if (p.isStorage) usedScopesSummary.storage += 1;
     else if (p.isUnassigned) usedScopesSummary.unassigned += 1;
     else usedScopesSummary.club += 1;
     if (p.isDuplicate) usedScopesSummary.duplicate += 1;

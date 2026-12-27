@@ -172,16 +172,25 @@ export class TemplateStore {
 
 function scopeMatches(item: NormalizedPlayerItem, scopes: PlayerSourceScope[]): boolean {
   if (scopes.length === 0) return true;
+  if (item.isTransferList && scopes.includes('transfer')) return true;
   if (item.isStorage && scopes.includes('storage')) return true;
   if (item.isUnassigned && scopes.includes('unassigned')) return true;
-  if (!item.isStorage && !item.isUnassigned && scopes.includes('club')) return true;
+  if (!item.isStorage && !item.isUnassigned && !item.isTransferList && scopes.includes('club')) {
+    return true;
+  }
   return false;
 }
 
 function compareByTemplate(a: NormalizedPlayerItem, b: NormalizedPlayerItem, tpl: SBCTemplate): number {
   if (tpl.duplicatesFirst) {
-    const aDup = a.isDuplicate || a.isStorage || a.isUnassigned ? 1 : 0;
-    const bDup = b.isDuplicate || b.isStorage || b.isUnassigned ? 1 : 0;
+    const aDup =
+      a.isDuplicate || a.isStorage || a.isUnassigned || a.isTransferList || a.hasTransferListDuplicate
+        ? 1
+        : 0;
+    const bDup =
+      b.isDuplicate || b.isStorage || b.isUnassigned || b.isTransferList || b.hasTransferListDuplicate
+        ? 1
+        : 0;
     if (bDup !== aDup) return bDup - aDup;
   }
   switch (tpl.sortOrder) {
@@ -325,7 +334,8 @@ export function applyTemplate(
     const p = squad[i];
     if (!p) continue;
     if (p.isDuplicate) usedScopesSummary.duplicate += 1;
-    if (p.isStorage) usedScopesSummary.storage += 1;
+    if (p.isTransferList || p.freedFromTransferList) usedScopesSummary.transfer += 1;
+    else if (p.isStorage) usedScopesSummary.storage += 1;
     else if (p.isUnassigned) usedScopesSummary.unassigned += 1;
     else usedScopesSummary.club += 1;
   }

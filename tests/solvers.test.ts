@@ -3,6 +3,8 @@ import test from 'node:test';
 import {
   extractEAAwards,
   installEAPrototypeHooks,
+  isIdleTransferListRawItem,
+  mergeInventoryWithTransferList,
   normalizeEAItem,
   normalizeEASBCSet,
   parseEAEligibilityRequirement,
@@ -35,6 +37,8 @@ import {
 } from '../src/core/sbcSolverStreamlined.ts';
 import {
   buildTraditionalResultFromSquad,
+  computeEffectiveSolverCost,
+  countTransferListSlotsFreed,
   evaluateConstraints,
   findTraditionalSlotReplacements,
   solveTraditionalSBC,
@@ -344,7 +348,7 @@ test('Inventory reading and async SBC solving emit structured progress events', 
   const bridge = new MockEABridge();
   const invPhases: string[] = [];
   const inv = await bridge.getAllInventory((p) => invPhases.push(p.phase));
-  assert.deepEqual(invPhases, ['storage', 'unassigned', 'club', 'done']);
+  assert.deepEqual(invPhases, ['storage', 'unassigned', 'transfer', 'club', 'done']);
 
   const activeIds = await bridge.getActiveSquadPlayerIds();
   const locks = new LockManager(false);
@@ -363,12 +367,12 @@ test('Inventory reading and async SBC solving emit structured progress events', 
   assert.equal(solvePhases[solvePhases.length - 1], 'done');
 });
 
-test('Multi-plan Traditional & Streamlined solvers generate all 6 plans respecting each pool boundary', async () => {
+test('Multi-plan Traditional & Streamlined solvers generate all 7 plans (incl. transfer_first) respecting each pool boundary', async () => {
   const bridge = new MockEABridge();
   const baseInv = await bridge.getAllInventory();
   // Add extra tradeable gold cards so tradeable_only plan has enough cards to verify strict filtering
   const extraTradeables = baseInv
-    .filter((p) => !p.isStorage && !p.isUnassigned && p.rating >= 82 && p.rating <= 87)
+    .filter((p) => !p.isStorage && !p.isUnassigned && !p.isTransferList && p.rating >= 82 && p.rating <= 87)
     .slice(0, 12)
     .map((p, idx) => ({
       ...p,
@@ -384,15 +388,20 @@ test('Multi-plan Traditional & Streamlined solvers generate all 6 plans respecti
   const activeIds = await bridge.getActiveSquadPlayerIds();
   const locks = new LockManager(false);
   const settings = freshSettings();
-  // Even if global untradeableOnly is true, tradeable_only plan must still solve with tradeable cards
+  // Even if global untradeableOnly is true, tradeable_only & transfer_first plans must still solve with tradeable cards
   settings.protection.untradeableOnly = true;
 
   const challenge = (await bridge.getCurrentChallenge()) as TraditionalSBCChallenge;
   const tradPlans = await solveTraditionalSBCPlansAsync(challenge, inv, locks, settings, activeIds);
-  assert.equal(tradPlans.length, 6);
+  assert.equal(tradPlans.length, 7);
   const byId = Object.fromEntries(tradPlans.map((p) => [p.id, p]));
 
   assert.equal(byId.balanced.result.success, true);
+  assert.equal(byId.transfer_first.result.success, true);
+  assert.ok(
+    countTransferListSlotsFreed(byId.transfer_first.result.squad).total >= 1,
+    'transfer_first plan must prioritize freeing Transfer List slots even when global untradeableOnly is true'
+  );
   assert.equal(byId.no_storage.result.success, true);
   assert.equal(byId.untradeable_only.result.success, true);
   assert.equal(byId.tradeable_only.result.success, true);
@@ -405,7 +414,7 @@ test('Multi-plan Traditional & Streamlined solvers generate all 6 plans respecti
   assert.equal(byId.storage_only.result.squad.filter(Boolean).every((p) => p!.isStorage), true);
   assert.ok(byId.min_streamlined_cost.totalStreamlinedScore > 0);
 
-  // Streamlined 6-plan solver
+  // Streamlined 7-plan solver
   const streamlined: StreamlinedSBCChallenge = {
     kind: 'streamlined',
     id: 'multi-stream',
@@ -422,9 +431,11 @@ test('Multi-plan Traditional & Streamlined solvers generate all 6 plans respecti
     settings,
     activeIds
   );
-  assert.equal(streamPlans.length, 6);
+  assert.equal(streamPlans.length, 7);
   const sById = Object.fromEntries(streamPlans.map((p) => [p.id, p]));
   assert.equal(sById.balanced.result.success, true);
+  assert.equal(sById.transfer_first.result.success, true);
+  assert.ok(countTransferListSlotsFreed(sById.transfer_first.result.selectedItems).total >= 1);
   assert.equal(sById.no_storage.result.selectedItems.some((p) => p.isStorage), false);
   assert.equal(sById.untradeable_only.result.selectedItems.some((p) => p.isTradeable), false);
   assert.equal(sById.tradeable_only.result.selectedItems.some((p) => !p.isTradeable), false);
@@ -2584,6 +2595,164 @@ test('EasySBC MetaRatingService parses best 3-chem role/chemstyle + 0-chem subSc
   assert.equal(metaService.getStats().cachedCount, 0);
   assert.equal(metaService.getDisplayMeta(fujinoTotw).source, 'local');
 });
+
+test('v1.4.1 Transfer List SBC priority: filters active/sold listings, merges & unblocks TL duplicates, prioritizes TL fodder, and auto-moves TL->Club before saveChallenge', async () => {
+  // 1. Auction state filter: ONLY unlisted or expired-unsold items are eligible
+  assert.equal(isIdleTransferListRawItem({ getAuctionData: () => ({ isValid: () => false, tradeState: 'inactive', currentBid: 0 }) }), true);
+  assert.equal(isIdleTransferListRawItem({ getAuctionData: () => ({ isValid: () => true, tradeState: 'expired', currentBid: 0 }) }), true);
+  assert.equal(isIdleTransferListRawItem({ getAuctionData: () => ({ isValid: () => true, tradeState: 'active', currentBid: 0 }) }), false);
+  assert.equal(isIdleTransferListRawItem({ getAuctionData: () => ({ isValid: () => true, tradeState: 'closed', currentBid: 4200 }) }), false);
+  assert.equal(isIdleTransferListRawItem({ getAuctionData: () => ({ isValid: () => true, tradeState: 'expired', currentBid: 1500 }) }), false);
+
+  // 2. mergeInventoryWithTransferList deduplicates direct TL cards & tags Club TL-duplicates, then promotes waiting TL copy once Club copy is consumed
+  const bridge = new MockEABridge();
+  const baseClub = await bridge.getClubPlayers();
+  const sampleA = { ...baseClub[0], id: 5001, definitionId: 88001, baseId: 88001, name: 'TL Direct 84', rating: 84, isTradeable: true, marketPrice: 1650 };
+  const sampleACopy2 = { ...sampleA, id: 5002 };
+  const sampleClubB = { ...baseClub[1], id: 5010, definitionId: 88002, baseId: 88002, name: 'Club With TL Dup', rating: 84, isTradeable: false, marketPrice: 1650 };
+  const sampleTlB = { ...sampleClubB, id: 5011, isTradeable: true, isTransferList: true, sourceTag: 'TL' as const };
+
+  const merged1 = mergeInventoryWithTransferList([], [], [sampleClubB], [sampleA, sampleACopy2, sampleTlB]);
+  const directTl = merged1.filter((p) => p.isTransferList);
+  assert.equal(directTl.length, 1, 'At most 1 copy per non-Club definitionId should enter direct TL pool');
+  assert.equal(directTl[0].id, 5001);
+  assert.equal(directTl[0].sourceTag, 'TL');
+  assert.equal(directTl[0].transferListDupCount, 2);
+
+  const clubBAnnotated = merged1.find((p) => p.id === 5010)!;
+  assert.equal(clubBAnnotated.hasTransferListDuplicate, true);
+  assert.equal(clubBAnnotated.transferListDupCount, 1);
+  assert.equal(merged1.some((p) => p.id === 5011), false, 'TL duplicate of Club player must NOT enter direct pool while Club holds same definitionId');
+
+  // Once Club copy 5010 is submitted/consumed, waiting TL copy 5011 automatically promotes into direct pool!
+  const mergedAfterSubmit = mergeInventoryWithTransferList([], [], [sampleClubB], [sampleA, sampleACopy2, sampleTlB], new Set([5010]));
+  const promotedTlB = mergedAfterSubmit.find((p) => p.id === 5011);
+  assert.ok(promotedTlB && promotedTlB.isTransferList === true && promotedTlB.sourceTag === 'TL');
+
+  // 3. Cost ordering under preferTransferList: Club UT w/ TL dup < Direct TL < Storage < Club UT < Club TRD, while expensive TL investment stays protected
+  const settings = freshSettings();
+  const equalStorage = { ...sampleClubB, id: 6001, isStorage: true, hasTransferListDuplicate: undefined };
+  const equalClubUt = { ...sampleClubB, id: 6002, isStorage: false, hasTransferListDuplicate: undefined, isTradeable: false };
+  const equalClubTrd = { ...sampleClubB, id: 6003, isStorage: false, hasTransferListDuplicate: undefined, isTradeable: true };
+  const expensiveTl = { ...directTl[0], id: 6004, marketPrice: 35000 };
+
+  const cClubTlDup = computeEffectiveSolverCost(clubBAnnotated, settings);
+  const cDirectTl = computeEffectiveSolverCost(directTl[0], settings);
+  const cStorage = computeEffectiveSolverCost(equalStorage, settings);
+  const cClubUt = computeEffectiveSolverCost(equalClubUt, settings);
+  const cClubTrd = computeEffectiveSolverCost(equalClubTrd, settings);
+  const cExpensiveTl = computeEffectiveSolverCost(expensiveTl, settings);
+
+  assert.ok(cClubTlDup < cDirectTl && cDirectTl < cStorage && cStorage < cClubUt && cClubUt < cClubTrd);
+  assert.ok(cExpensiveTl > cClubUt, 'Expensive 35K Transfer List investment must NOT beat 1.65K Club fodder');
+
+  // Turning preferTransferList=false restores Storage > Direct TL
+  const settingsNoTl = { ...settings, preferTransferList: false };
+  assert.ok(computeEffectiveSolverCost(equalStorage, settingsNoTl) < computeEffectiveSolverCost(directTl[0], settingsNoTl));
+
+  // 4. RealEABridge.saveTraditionalSquad moves isTransferList players to Club BEFORE saveChallenge (and aborts if move fails!)
+  const origWindow = (globalThis as Record<string, unknown>).window;
+  const callOrder: string[] = [];
+  let allowMove = true;
+  const rawTlItem: any = {
+    id: 7701,
+    definitionId: 97701,
+    rating: 84,
+    pile: 5,
+    tradable: true,
+    isPlayer: () => true,
+    getAuctionData: () => ({ isValid: () => false, tradeState: 'inactive', currentBid: 0 }),
+    _staticData: { name: 'Idle TL 84' },
+  };
+  const rawActiveListed: any = {
+    id: 7702,
+    definitionId: 97702,
+    rating: 84,
+    pile: 5,
+    tradable: true,
+    isPlayer: () => true,
+    getAuctionData: () => ({ isValid: () => true, tradeState: 'active', currentBid: 0 }),
+    _staticData: { name: 'Active Listed 84' },
+  };
+
+  const fakeWin: Record<string, any> = {
+    ItemPile: { TRANSFER: 5, PURCHASED: 6, CLUB: 7, INBOX: 8, STORAGE: 11 },
+    repositories: { Item: { setDirty: () => {} } },
+    services: {
+      Item: {
+        requestTransferItems: () => ({
+          observe: (_ctx: any, cb: any) =>
+            cb(null, { success: true, response: { items: [rawTlItem, rawActiveListed] } }),
+        }),
+        move: (itemsArg: any, pile: number) => {
+          const arr = Array.isArray(itemsArg) ? itemsArg : [itemsArg];
+          callOrder.push(`move:${arr.map((x: any) => x.id).join(',')}:pile=${pile}`);
+          return {
+            observe: (_ctx: any, cb: any) => {
+              if (allowMove) {
+                for (const r of arr) r.pile = pile;
+                cb(null, { success: true });
+              } else {
+                cb(null, { success: false, status: 461 });
+              }
+            },
+          };
+        },
+      },
+      SBC: {
+        saveChallenge: () => {
+          callOrder.push('saveChallenge');
+          return { observe: (_ctx: any, cb: any) => cb(null, { success: true }) };
+        },
+      },
+    },
+  };
+
+  (globalThis as Record<string, unknown>).window = fakeWin;
+  try {
+    const realBridge = new RealEABridge();
+    const idleTl = await realBridge.getTransferPlayers(true);
+    assert.equal(idleTl.length, 1, 'getTransferPlayers must exclude actively listed players');
+    assert.equal(idleTl[0].id, 7701);
+    assert.equal(idleTl[0].isTransferList, true);
+
+    const mockChallenge: TraditionalSBCChallenge = {
+      kind: 'traditional',
+      id: 'tl-save-test',
+      name: 'TL Save Test',
+      formationName: '4-3-3',
+      formation: ['GK', 'LB', 'CB', 'CB', 'RB', 'CDM', 'CM', 'CM', 'LW', 'ST', 'RW'],
+      brickIndices: [],
+      existingPlayers: new Array(11).fill(null),
+      constraints: [],
+      rawChallenge: {
+        squad: { removeAllItems: () => {}, setPlayers: () => {} },
+      },
+    };
+
+    // Case A: move fails -> must abort BEFORE saveChallenge
+    allowMove = false;
+    callOrder.length = 0;
+    const failedSave = await realBridge.saveTraditionalSquad(mockChallenge, [idleTl[0], ...new Array(10).fill(null)]);
+    assert.equal(failedSave.success, false);
+    assert.deepEqual(callOrder, ['move:7701:pile=7'], 'Failed TL->Club move must abort without calling saveChallenge');
+
+    // Case B: move succeeds -> moves TL->Club first, then calls saveChallenge, updates item flags & pile
+    allowMove = true;
+    callOrder.length = 0;
+    const okSave = await realBridge.saveTraditionalSquad(mockChallenge, [idleTl[0], ...new Array(10).fill(null)]);
+    assert.equal(okSave.success, true);
+    assert.deepEqual(callOrder, ['move:7701:pile=7', 'saveChallenge']);
+    assert.equal(idleTl[0].isTransferList, false);
+    assert.equal(idleTl[0].freedFromTransferList, true);
+    assert.equal(rawTlItem.pile, 7);
+    assert.ok(okSave.message.includes('騰出 1 個轉會名單位'));
+  } finally {
+    if (origWindow === undefined) delete (globalThis as Record<string, unknown>).window;
+    else (globalThis as Record<string, unknown>).window = origWindow;
+  }
+});
+
 
 
 

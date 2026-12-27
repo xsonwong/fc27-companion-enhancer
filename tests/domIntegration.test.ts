@@ -99,11 +99,18 @@ test('Built min bundle mounts idempotently in jsdom and runs SBC solve, Streamli
   assert.ok(tradRes && tradRes.success === true);
   assert.ok(!tradRes.squad.some((p: any) => p?.id === sampleCard.id));
 
-  // Verify Drawer shows 6 plan cards and clicking no_storage switches cleanly
+  // Verify Drawer shows 7 plan cards (incl. featured balanced + transfer_first) and clicking no_storage switches cleanly
   api.ui.openDrawer('sbc');
   await new Promise((r) => setTimeout(r, 20));
   const planCards = win.document.querySelectorAll('.fc27e-plan-card');
-  assert.equal(planCards.length, 6);
+  assert.equal(planCards.length, 7);
+  assert.ok(win.document.querySelector('[data-plan-id="balanced"]')?.classList.contains('is-featured'));
+  assert.ok(win.document.querySelector('[data-plan-id="transfer_first"]'), 'Expected transfer_first plan card');
+  assert.ok(
+    win.document.querySelector('#fc27e-drawer .fc27e-ut-badge.is-tl') ||
+      win.document.querySelector('#fc27e-drawer .fc27e-ut-badge.is-tl-dup'),
+    'Balanced SBC solve should highlight freed Transfer List badge in Drawer'
+  );
   const noStorageBtn = win.document.querySelector('[data-plan-id="no_storage"]') as HTMLButtonElement;
   assert.ok(noStorageBtn);
   noStorageBtn.click();
@@ -411,6 +418,9 @@ test('Built min bundle mounts idempotently in jsdom and runs SBC solve, Streamli
 
   const autoRefreshCheckbox = win.document.querySelector('[data-s="autoRefreshPool"]') as HTMLInputElement;
   assert.ok(autoRefreshCheckbox && autoRefreshCheckbox.checked === true);
+  const preferTlCheckbox = win.document.querySelector('[data-s="preferTransferList"]') as HTMLInputElement;
+  assert.ok(preferTlCheckbox && preferTlCheckbox.checked === true, 'preferTransferList must default to checked');
+  assert.ok(win.document.querySelector('[data-el="btn-tl-to-club"]'), 'Expected 1-click Transfer List to Club button');
   const showBadgesCheckbox = win.document.querySelector('[data-s="showCardBadges"]') as HTMLInputElement;
   assert.ok(showBadgesCheckbox && showBadgesCheckbox.checked === true);
   showBadgesCheckbox.checked = false;
@@ -439,7 +449,7 @@ test('Built min bundle mounts idempotently in jsdom and runs SBC solve, Streamli
 
   await api.ui.handleSolveCurrent('complete');
   await new Promise((r) => setTimeout(r, 20));
-  assert.equal(win.document.querySelectorAll('.fc27e-plan-card').length, 6);
+  assert.equal(win.document.querySelectorAll('.fc27e-plan-card').length, 7);
   // Switch to untradeable_only plan and confirm personal cash outlay becomes 0 金幣 (.is-free)
   await api.ui.handleSelectPlan('untradeable_only');
   await new Promise((r) => setTimeout(r, 20));

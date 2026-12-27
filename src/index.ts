@@ -56,6 +56,9 @@ function loadSettings(): PluginSettings {
     if (typeof parsed.preferStorageAndDuplicates === 'boolean') {
       merged.preferStorageAndDuplicates = parsed.preferStorageAndDuplicates;
     }
+    if (typeof parsed.preferTransferList === 'boolean') {
+      merged.preferTransferList = parsed.preferTransferList;
+    }
     if (typeof parsed.rateLimitMinDelayMs === 'number') {
       merged.rateLimitMinDelayMs = parsed.rateLimitMinDelayMs;
     }

@@ -42,6 +42,7 @@ export interface FodderBucketStats {
   club: number;
   storage: number;
   unassigned: number;
+  transfer: number;
   duplicates: number;
   estimatedValue: number;
 }
@@ -61,6 +62,7 @@ export interface FodderAnalysisReport {
   totalDuplicates: number;
   totalStorage: number;
   totalUnassigned: number;
+  totalTransfer: number;
   excludedLoans: number;
   excludedNonMatchingRarity: number;
   totalEstimatedValue: number;
@@ -180,6 +182,7 @@ export function analyzeFodderInventory(
       club: 0,
       storage: 0,
       unassigned: 0,
+      transfer: 0,
       duplicates: 0,
       estimatedValue: 0,
     });
@@ -191,6 +194,7 @@ export function analyzeFodderInventory(
   let totalDuplicates = 0;
   let totalStorage = 0;
   let totalUnassigned = 0;
+  let totalTransfer = 0;
   let excludedLoans = 0;
   let excludedNonMatchingRarity = 0;
   let totalEstimatedValue = 0;
@@ -236,7 +240,10 @@ export function analyzeFodderInventory(
       stat.duplicates += 1;
       totalDuplicates += 1;
     }
-    if (item.isStorage) {
+    if (item.isTransferList) {
+      stat.transfer += 1;
+      totalTransfer += 1;
+    } else if (item.isStorage) {
       stat.storage += 1;
       totalStorage += 1;
     } else if (item.isUnassigned) {
@@ -260,6 +267,7 @@ export function analyzeFodderInventory(
     totalDuplicates,
     totalStorage,
     totalUnassigned,
+    totalTransfer,
     excludedLoans,
     excludedNonMatchingRarity,
     totalEstimatedValue,

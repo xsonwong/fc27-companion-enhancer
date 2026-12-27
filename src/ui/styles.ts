@@ -111,6 +111,16 @@ export const PLUGIN_CSS = `
   color: #f0f9ff;
   border: 1px solid rgba(125, 211, 252, 0.55);
 }
+.fc27e-ut-badge.is-tl {
+  background: rgba(217, 119, 6, 0.95);
+  color: #fffbeb;
+  border: 1px solid rgba(252, 211, 77, 0.7);
+}
+.fc27e-ut-badge.is-tl-dup {
+  background: rgba(16, 185, 129, 0.92);
+  color: #ecfdf5;
+  border: 1px solid rgba(110, 231, 183, 0.7);
+}
 
 .fc27e-source-tag {
   font-size: 9px;
@@ -128,6 +138,7 @@ export const PLUGIN_CSS = `
 .fc27e-tag-evo { background: #059669; }
 .fc27e-tag-dup { background: #dc2626; }
 .fc27e-tag-sto { background: #0d9488; }
+.fc27e-tag-tl { background: #d97706; }
 .fc27e-tag-holo { background: linear-gradient(90deg, #ec4899, #8b5cf6, #06b6d4); }
 
 .fc27e-card-locked {
@@ -643,6 +654,9 @@ export const PLUGIN_CSS = `
   border-color: #38bdf8;
   background: rgba(14, 165, 233, 0.16);
   box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.45);
+}
+.fc27e-plan-card.is-featured {
+  grid-column: 1 / -1;
 }
 .fc27e-plan-card.is-failed {
   opacity: 0.62;

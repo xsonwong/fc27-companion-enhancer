@@ -1,4 +1,4 @@
-export const PLUGIN_VERSION = '1.4.0';
+export const PLUGIN_VERSION = '1.4.1';
 export const REPO_HOMEPAGE_URL = 'https://github.com/xsonwong/fc27-companion-enhancer';
 export const USERSCRIPT_DOWNLOAD_URL =
   'https://raw.githubusercontent.com/xsonwong/fc27-companion-enhancer/main/dist/fc27-companion-enhancer.user.js';
@@ -16,6 +16,7 @@ export type CardSourceTag =
   | 'EVO'
   | 'DUP'
   | 'STO'
+  | 'TL'
   | 'HOLO';
 
 export type MetaTier = 'S' | 'A' | 'B' | 'C' | 'D' | 'E';
@@ -64,6 +65,14 @@ export interface NormalizedPlayerItem {
   isDuplicate: boolean;
   isStorage: boolean;
   isUnassigned: boolean;
+  /** True when the player is currently sitting idle (unlisted / expired unsold) in Transfer List */
+  isTransferList?: boolean;
+  /** True after a Transfer List player was moved to Club during SBC fill (for UI badges & scope counts) */
+  freedFromTransferList?: boolean;
+  /** True on a Club player when an idle copy of the same definitionId is waiting on Transfer List */
+  hasTransferListDuplicate?: boolean;
+  /** Number of idle copies of this player currently sitting in Transfer List */
+  transferListDupCount?: number;
   isAcademy?: boolean;
   concept?: boolean;
   loans: number;
@@ -257,6 +266,7 @@ export interface PluginSettings {
   pricePlatform: 'console' | 'pc';
   autoRefreshPool: boolean;
   preferStorageAndDuplicates: boolean;
+  preferTransferList: boolean;
   solverMaxIterations: number;
   solverRestarts: number;
   rateLimitMinDelayMs: number;
@@ -281,6 +291,7 @@ export const DEFAULT_SETTINGS: PluginSettings = {
   pricePlatform: 'console',
   autoRefreshPool: true,
   preferStorageAndDuplicates: true,
+  preferTransferList: true,
   solverMaxIterations: 5000,
   solverRestarts: 4,
   rateLimitMinDelayMs: 380,
@@ -340,6 +351,7 @@ export interface StreamlinedSolveResult {
 
 export type SBCPlanId =
   | 'balanced'
+  | 'transfer_first'
   | 'storage_only'
   | 'no_storage'
   | 'untradeable_only'
@@ -408,7 +420,7 @@ export interface QueueProgress {
 }
 
 export interface InventoryProgress {
-  phase: 'storage' | 'unassigned' | 'club' | 'done' | 'stopped';
+  phase: 'storage' | 'unassigned' | 'transfer' | 'club' | 'done' | 'stopped';
   page?: number;
   fetchedCount: number;
   fromCache?: boolean;
@@ -427,7 +439,7 @@ export interface SolverProgress {
   message: string;
 }
 
-export type InventoryCacheScope = 'club' | 'storage' | 'unassigned';
+export type InventoryCacheScope = 'club' | 'storage' | 'unassigned' | 'transfer';
 
 export type PoolMutationReason =
   | 'sbc_submit'
@@ -461,7 +473,10 @@ export interface CompanionBridge {
     onProgress?: (progress: InventoryProgress) => void,
     forceRefresh?: boolean
   ): Promise<NormalizedPlayerItem[]>;
-  getTransferPlayers(): Promise<NormalizedPlayerItem[]>;
+  getTransferPlayers(
+    forceRefresh?: boolean,
+    onProgress?: (progress: InventoryProgress) => void
+  ): Promise<NormalizedPlayerItem[]>;
   getAllInventory(
     onProgress?: (progress: InventoryProgress) => void,
     forceRefresh?: boolean

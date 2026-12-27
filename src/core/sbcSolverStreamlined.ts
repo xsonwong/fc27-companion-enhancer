@@ -13,7 +13,7 @@ import { getProtectionReason, type LockManager } from './protection';
 import { computeEffectiveSolverCost, getRawCoinPrice } from './sbcSolverTraditional';
 
 export type StreamlinedSolveMode = 'complete' | 'duplicates_only';
-export type StreamlinedObjective = 'min_cost' | 'min_overshoot';
+export type StreamlinedObjective = 'min_cost' | 'min_overshoot' | 'transfer_first';
 
 function isEligibleForStreamlined(
   item: NormalizedPlayerItem,
@@ -106,9 +106,19 @@ export function solveStreamlinedSBC(
 
     const score = calcStreamlinedItemScore(item);
     const coinPrice = getRawCoinPrice(item);
+    const isTlRel = Boolean(
+      item.isTransferList || item.freedFromTransferList || item.hasTransferListDuplicate
+    );
     const effCost =
-      objective === 'min_overshoot'
-        ? Math.max(1, Math.round(coinPrice * 0.9 + score * 2))
+      objective === 'transfer_first'
+        ? computeEffectiveSolverCost(item, settings, 'transfer_first')
+        : objective === 'min_overshoot'
+        ? Math.max(
+            1,
+            Math.round(
+              (coinPrice * (settings.preferTransferList && isTlRel ? 0.82 : 0.9)) + score * 2
+            )
+          )
         : computeEffectiveSolverCost(item, settings);
     scoredPool.push({
       item,
@@ -323,10 +333,23 @@ export async function solveStreamlinedSBCPlansAsync(
       id: 'balanced',
       name: '綜合最優',
       badge: '🏆',
-      description: '優先消耗重複卡與 SBC 倉庫，最低綜合成本達標',
+      description: '優先消耗轉會名單閒置卡、重複卡與 SBC 倉庫，最低綜合成本達標',
       filter: () => true,
       overrideSettings: (b) => ({ ...b, protection: { ...b.protection } }),
       objective: 'min_cost',
+    },
+    {
+      id: 'transfer_first',
+      name: '優先清轉會',
+      badge: '📤',
+      description: '最高優先級消耗轉會名單閒置卡及可釋放轉會同卡嘅球會卡，騰出轉會名單位',
+      filter: () => true,
+      overrideSettings: (b) => ({
+        ...b,
+        preferTransferList: true,
+        protection: { ...b.protection, untradeableOnly: false },
+      }),
+      objective: 'transfer_first',
     },
     {
       id: 'storage_only',
@@ -341,7 +364,7 @@ export async function solveStreamlinedSBCPlansAsync(
       id: 'no_storage',
       name: '無 SBC 倉庫',
       badge: '🏠',
-      description: '完全唔動 SBC 倉庫，只用球會／未分配卡',
+      description: '完全唔動 SBC 倉庫，只用球會／轉會名單／未分配卡',
       filter: (p) => !p.isStorage,
       overrideSettings: (b) => ({ ...b, protection: { ...b.protection } }),
       objective: 'min_cost',
@@ -362,7 +385,7 @@ export async function solveStreamlinedSBCPlansAsync(
       id: 'tradeable_only',
       name: '全可交易',
       badge: '🪙',
-      description: '只用 Tradeable 可交易卡，保留所有不可交易卡',
+      description: '只用 Tradeable 可交易卡（優先清轉會名單），保留所有不可交易卡',
       filter: (p) => p.isTradeable,
       overrideSettings: (b) => ({
         ...b,
@@ -434,6 +457,16 @@ function getStreamlinedPlanPolicy(
   objective: StreamlinedObjective;
 } {
   switch (planId) {
+    case 'transfer_first':
+      return {
+        filter: () => true,
+        effectiveSettings: {
+          ...baseSettings,
+          preferTransferList: true,
+          protection: { ...baseSettings.protection, untradeableOnly: false },
+        },
+        objective: 'transfer_first',
+      };
     case 'storage_only':
       return { filter: (p) => p.isStorage, effectiveSettings: baseSettings, objective: 'min_cost' };
     case 'no_storage':

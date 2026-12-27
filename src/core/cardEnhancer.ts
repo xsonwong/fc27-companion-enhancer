@@ -1320,6 +1320,7 @@ const SOURCE_TAG_LABELS: Record<CardSourceTag, string> = {
   EVO: 'EVO',
   DUP: 'DUP',
   STO: 'STO',
+  TL: 'TL',
   HOLO: 'HOLO',
 };
 

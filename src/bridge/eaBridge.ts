@@ -24,6 +24,7 @@ const BATCH_SIZE = 91;
 const CLUB_CACHE_TTL_MS = 30 * 60_000; // 30-minute Club cache (incrementally patched on mutations)
 const STORAGE_CACHE_TTL_MS = 15 * 60_000; // 15-minute SBC Storage cache
 const UNASSIGNED_CACHE_TTL_MS = 3 * 60_000; // 3-minute Unassigned cache (invalidated immediately on pack open/move)
+const TRANSFER_CACHE_TTL_MS = 3 * 60_000; // 3-minute Transfer List cache (patched on moves/listings)
 const STOP_STATUS_CODES = new Set([401, 426, 429, 458, 512, 521]);
 
 const sleep = (ms: number) =>
@@ -251,10 +252,12 @@ function detectSourceTag(
     isTradeable: boolean;
     isDuplicate: boolean;
     isStorage: boolean;
+    isTransferList?: boolean;
     holographic: HolographicTier;
   }
 ): CardSourceTag {
   if (opts.isStorage) return 'STO';
+  if (opts.isTransferList) return 'TL';
   if (opts.isDuplicate) return 'DUP';
   if (opts.holographic !== 'none') return 'HOLO';
   if (
@@ -274,9 +277,123 @@ function detectSourceTag(
   return opts.isTradeable ? 'TRD' : 'UT';
 }
 
+/**
+ * Returns true ONLY for idle (unlisted or expired-unsold) Transfer List items.
+ * Strictly excludes active market listings and sold/bid items so they are NEVER touched by SBCs.
+ */
+export function isIdleTransferListRawItem(raw: any): boolean {
+  if (!raw) return false;
+  const auction =
+    typeof raw.getAuctionData === 'function' ? raw.getAuctionData() : raw._auction ?? raw.auction;
+  if (!auction || typeof auction !== 'object') return true;
+
+  const state = String(auction.tradeState ?? '').toLowerCase();
+  const bidState = String(auction.bidState ?? '').toLowerCase();
+  const currentBid = Number(auction.currentBid ?? 0);
+
+  if (state === 'active') return false;
+  if (state === 'closed' || bidState === 'buynow' || currentBid > 0) return false;
+  if (typeof auction.isSold === 'function' && auction.isSold()) return false;
+  if (typeof auction.isActive === 'function' && auction.isActive()) return false;
+
+  if (typeof auction.isValid === 'function') {
+    if (!auction.isValid()) return true;
+    const isExpired =
+      state === 'expired' || (typeof auction.isExpired === 'function' && auction.isExpired());
+    return isExpired && currentBid === 0;
+  }
+
+  return state === '' || state === 'inactive' || state === 'none' || state === 'expired';
+}
+
+/**
+ * Merges Storage, Unassigned, Club, and idle Transfer List items into a unified SBC-safe inventory:
+ * - Idle Transfer List items whose definitionId is NOT in Club enter directly (`isTransferList: true`,
+ *   max 1 copy per definitionId because EA Club only holds 1 copy per definitionId at a time).
+ * - Idle Transfer List items whose definitionId IS already in Club are NOT added directly (EA blocks
+ *   moving a duplicate into Club); instead, the matching Club copy is tagged `hasTransferListDuplicate: true`
+ *   so the SBC solver prioritizes submitting the Club copy to unblock the Transfer List slot!
+ */
+export function mergeInventoryWithTransferList(
+  storage: NormalizedPlayerItem[],
+  unassigned: NormalizedPlayerItem[],
+  club: NormalizedPlayerItem[],
+  transfer: NormalizedPlayerItem[],
+  consumedIds?: Set<number>
+): NormalizedPlayerItem[] {
+  const isAlive = (p: NormalizedPlayerItem) =>
+    !(consumedIds && p.id > 0 && consumedIds.has(p.id));
+
+  const liveStorage = storage.filter(isAlive);
+  const liveUnassigned = unassigned.filter(isAlive);
+  const liveClub = club.filter(isAlive);
+  const liveTransfer = transfer.filter(isAlive);
+
+  const tlCountByDefId = new Map<number, number>();
+  const firstTlByDefId = new Map<number, NormalizedPlayerItem>();
+  for (const t of liveTransfer) {
+    const defId = t.definitionId || t.id;
+    tlCountByDefId.set(defId, (tlCountByDefId.get(defId) ?? 0) + 1);
+    if (!firstTlByDefId.has(defId)) {
+      firstTlByDefId.set(defId, t);
+    }
+  }
+
+  const clubDefIds = new Set<number>();
+  const annotatedClub: NormalizedPlayerItem[] = liveClub.map((c) => {
+    const defId = c.definitionId || c.id;
+    clubDefIds.add(defId);
+    const dupCount = tlCountByDefId.get(defId) ?? 0;
+    if (dupCount > 0) {
+      return {
+        ...c,
+        isTransferList: false,
+        hasTransferListDuplicate: true,
+        transferListDupCount: dupCount,
+      };
+    }
+    if (c.hasTransferListDuplicate || c.transferListDupCount) {
+      return {
+        ...c,
+        isTransferList: false,
+        hasTransferListDuplicate: undefined,
+        transferListDupCount: undefined,
+      };
+    }
+    return c;
+  });
+
+  const directTransfer: NormalizedPlayerItem[] = [];
+  for (const [defId, tlItem] of firstTlByDefId.entries()) {
+    if (clubDefIds.has(defId)) continue;
+    const count = tlCountByDefId.get(defId) ?? 1;
+    directTransfer.push({
+      ...tlItem,
+      isTransferList: true,
+      isStorage: false,
+      isUnassigned: false,
+      isTradeable: true,
+      hasTransferListDuplicate: undefined,
+      transferListDupCount: count > 1 ? count : undefined,
+      sourceTag: 'TL',
+    });
+  }
+
+  const seen = new Set<number>();
+  const all: NormalizedPlayerItem[] = [];
+  for (const item of [...directTransfer, ...liveStorage, ...liveUnassigned, ...annotatedClub]) {
+    if (item.id > 0) {
+      if (seen.has(item.id)) continue;
+      seen.add(item.id);
+    }
+    all.push(item);
+  }
+  return all;
+}
+
 export function normalizeEAItem(
   raw: any,
-  scopeFlags: { isStorage?: boolean; isUnassigned?: boolean } = {}
+  scopeFlags: { isStorage?: boolean; isUnassigned?: boolean; isTransferList?: boolean } = {}
 ): NormalizedPlayerItem {
   const pw = getPageWindow();
   let chemUtil: any = null;
@@ -396,6 +513,12 @@ export function normalizeEAItem(
   const isStorage = Boolean(scopeFlags.isStorage || raw?.isStorage === true || raw?.pile === 11);
   if (isStorage) isTradeable = false;
   const isUnassigned = Boolean(scopeFlags.isUnassigned || raw?.isUnassigned === true || raw?.pile === 6);
+  const isTransferList = Boolean(
+    !isStorage &&
+      !isUnassigned &&
+      (scopeFlags.isTransferList || raw?.isTransferList === true || raw?.pile === 5)
+  );
+  if (isTransferList) isTradeable = true;
   const isLimitedUse = safeCall(raw, 'isLimitedUse') === true;
   const isTimeLimited = safeCall(raw, 'isTimeLimited') === true;
   const isLoanedFlag =
@@ -411,7 +534,13 @@ export function normalizeEAItem(
   const holographic = detectHolographic(raw);
   const quality = detectQuality(raw);
   const isSpecial = quality === 'special';
-  const sourceTag = detectSourceTag(raw, { isTradeable, isDuplicate, isStorage, holographic });
+  const sourceTag = detectSourceTag(raw, {
+    isTradeable,
+    isDuplicate,
+    isStorage,
+    isTransferList,
+    holographic,
+  });
 
   const attrs = Array.isArray(raw?.attributes)
     ? raw.attributes.map((a: any) => Number(a?.value ?? a ?? 70))
@@ -458,6 +587,7 @@ export function normalizeEAItem(
     isDuplicate,
     isStorage,
     isUnassigned,
+    isTransferList: isTransferList || undefined,
     isAcademy,
     concept,
     loans,
@@ -738,12 +868,14 @@ export class RealEABridge implements CompanionBridge {
   private clubCache: { items: NormalizedPlayerItem[]; fetchedAt: number } | null = null;
   private storageCache: { items: NormalizedPlayerItem[]; fetchedAt: number } | null = null;
   private unassignedCache: { items: NormalizedPlayerItem[]; fetchedAt: number } | null = null;
+  private transferCache: { items: NormalizedPlayerItem[]; fetchedAt: number } | null = null;
   private lastUnassignedNonPlayerRaws: any[] = [];
   private consumedItemIds = new Set<number>();
   private cacheGeneration = 0;
   private clubGen = 0;
   private storageGen = 0;
   private unassignedGen = 0;
+  private transferGen = 0;
   private inFlightInventory: {
     generation: number;
     promise: Promise<NormalizedPlayerItem[]>;
@@ -775,6 +907,10 @@ export class RealEABridge implements CompanionBridge {
     if (all || target?.has('unassigned')) {
       this.unassignedGen += 1;
       this.unassignedCache = null;
+    }
+    if (all || target?.has('transfer')) {
+      this.transferGen += 1;
+      this.transferCache = null;
     }
     this.inFlightInventory = null;
   }
@@ -809,6 +945,12 @@ export class RealEABridge implements CompanionBridge {
         items: this.unassignedCache.items.filter((p) => !idSet.has(p.id)),
       };
     }
+    if (this.transferCache) {
+      this.transferCache = {
+        ...this.transferCache,
+        items: this.transferCache.items.filter((p) => !idSet.has(p.id)),
+      };
+    }
   }
 
   /**
@@ -823,7 +965,7 @@ export class RealEABridge implements CompanionBridge {
     if (valid.length === 0) return;
     const idSet = new Set(valid.map((it) => it.id));
 
-    if (destination === 'club' || destination === 'storage') {
+    if (destination === 'club' || destination === 'storage' || destination === 'transfer') {
       for (const id of idSet) {
         this.consumedItemIds.delete(id);
       }
@@ -842,9 +984,10 @@ export class RealEABridge implements CompanionBridge {
           ...it,
           isStorage: false,
           isUnassigned: false,
+          isTransferList: false,
           isDuplicate: false,
           sourceTag:
-            it.sourceTag === 'STO' || it.sourceTag === 'DUP'
+            it.sourceTag === 'STO' || it.sourceTag === 'DUP' || it.sourceTag === 'TL'
               ? it.isTradeable
                 ? 'TRD'
                 : 'UT'
@@ -865,6 +1008,7 @@ export class RealEABridge implements CompanionBridge {
           ...it,
           isStorage: true,
           isUnassigned: false,
+          isTransferList: false,
           isTradeable: false,
           sourceTag: 'STO',
         }));
@@ -874,6 +1018,25 @@ export class RealEABridge implements CompanionBridge {
         };
       } else {
         this.storageCache = { ...this.storageCache, items: remaining };
+      }
+    }
+    if (this.transferCache) {
+      const remaining = this.transferCache.items.filter((p) => !idSet.has(p.id));
+      if (destination === 'transfer') {
+        const movedToTransfer = valid.map<NormalizedPlayerItem>((it) => ({
+          ...it,
+          isStorage: false,
+          isUnassigned: false,
+          isTransferList: true,
+          isTradeable: true,
+          sourceTag: 'TL',
+        }));
+        this.transferCache = {
+          items: [...remaining, ...movedToTransfer],
+          fetchedAt: Date.now(),
+        };
+      } else {
+        this.transferCache = { ...this.transferCache, items: remaining };
       }
     }
   }
@@ -1127,14 +1290,63 @@ export class RealEABridge implements CompanionBridge {
     return normalized;
   }
 
-  public async getTransferPlayers(): Promise<NormalizedPlayerItem[]> {
+  public async getTransferPlayers(
+    forceRefresh = false,
+    onProgress?: (progress: InventoryProgress) => void
+  ): Promise<NormalizedPlayerItem[]> {
+    if (
+      !forceRefresh &&
+      this.transferCache &&
+      Date.now() - this.transferCache.fetchedAt < TRANSFER_CACHE_TTL_MS
+    ) {
+      const liveCached = this.transferCache.items.filter((p) => !this.consumedItemIds.has(p.id));
+      onProgress?.({
+        phase: 'transfer',
+        fetchedCount: liveCached.length,
+        fromCache: true,
+        message: `使用轉會名單快取（閒置 ${liveCached.length} 張）`,
+      });
+      return liveCached;
+    }
+
+    const startGen = this.transferGen;
     const pw = getPageWindow();
-    if (!pw.services?.Item?.requestTransferItems) return [];
-    const res = await observeAsPromise(pw.services.Item.requestTransferItems());
-    const items = res?.response?.items ?? [];
-    return items
-      .filter((r: any) => (typeof r?.isPlayer === 'function' ? r.isPlayer() : true))
-      .map((r: any) => normalizeEAItem(r));
+    if (!pw.services?.Item?.requestTransferItems) {
+      if (this.transferGen === startGen) {
+        this.transferCache = { items: [], fetchedAt: Date.now() };
+      }
+      return [];
+    }
+
+    onProgress?.({
+      phase: 'transfer',
+      fetchedCount: 0,
+      message: '正在讀取轉會名單（只納入未掛牌閒置球員）...',
+    });
+
+    try {
+      const res = await observeAsPromise(pw.services.Item.requestTransferItems());
+      const items = res?.response?.items ?? [];
+      const idlePlayers: NormalizedPlayerItem[] = items
+        .filter(
+          (r: any) =>
+            (typeof r?.isPlayer === 'function' ? r.isPlayer() : true) &&
+            isIdleTransferListRawItem(r)
+        )
+        .map((r: any) => normalizeEAItem(r, { isTransferList: true }))
+        .filter((item: NormalizedPlayerItem) => !this.consumedItemIds.has(item.id));
+      if (this.transferGen === startGen) {
+        this.transferCache = { items: idlePlayers, fetchedAt: Date.now() };
+      }
+      onProgress?.({
+        phase: 'transfer',
+        fetchedCount: idlePlayers.length,
+        message: `轉會名單讀取完成（閒置 ${idlePlayers.length} 張）`,
+      });
+      return idlePlayers;
+    } catch {
+      return [];
+    }
   }
 
   public async getAllInventory(
@@ -1145,7 +1357,7 @@ export class RealEABridge implements CompanionBridge {
       this.invalidateCache();
     }
 
-    // 0ms zero-network fast path when all 3 local caches are warm & unexpired
+    // 0ms zero-network fast path when all 4 local caches are warm & unexpired
     const now = Date.now();
     if (
       !forceRefresh &&
@@ -1154,22 +1366,17 @@ export class RealEABridge implements CompanionBridge {
       this.storageCache &&
       now - this.storageCache.fetchedAt < STORAGE_CACHE_TTL_MS &&
       this.unassignedCache &&
-      now - this.unassignedCache.fetchedAt < UNASSIGNED_CACHE_TTL_MS
+      now - this.unassignedCache.fetchedAt < UNASSIGNED_CACHE_TTL_MS &&
+      this.transferCache &&
+      now - this.transferCache.fetchedAt < TRANSFER_CACHE_TTL_MS
     ) {
-      const seen = new Set<number>();
-      const all: NormalizedPlayerItem[] = [];
-      for (const item of [
-        ...this.storageCache.items,
-        ...this.unassignedCache.items,
-        ...this.clubCache.items,
-      ]) {
-        if (item.id > 0) {
-          if (this.consumedItemIds.has(item.id)) continue;
-          if (seen.has(item.id)) continue;
-          seen.add(item.id);
-        }
-        all.push(item);
-      }
+      const all = mergeInventoryWithTransferList(
+        this.storageCache.items,
+        this.unassignedCache.items,
+        this.clubCache.items,
+        this.transferCache.items,
+        this.consumedItemIds
+      );
       onProgress?.({
         phase: 'done',
         fetchedCount: all.length,
@@ -1206,21 +1413,19 @@ export class RealEABridge implements CompanionBridge {
     const run = (async () => {
       const storage = await this.getStoragePlayers(forceRefresh, emit);
       const unassigned = await this.getUnassignedPlayers(emit, forceRefresh);
+      const transfer = await this.getTransferPlayers(forceRefresh, emit);
       const club = await this.getClubPlayers(forceRefresh, emit);
-      const seen = new Set<number>();
-      const all: NormalizedPlayerItem[] = [];
-      for (const item of [...storage, ...unassigned, ...club]) {
-        if (item.id > 0) {
-          if (this.consumedItemIds.has(item.id)) continue;
-          if (seen.has(item.id)) continue;
-          seen.add(item.id);
-        }
-        all.push(item);
-      }
+      const all = mergeInventoryWithTransferList(
+        storage,
+        unassigned,
+        club,
+        transfer,
+        this.consumedItemIds
+      );
       emit({
         phase: 'done',
         fetchedCount: all.length,
-        message: `卡池讀取完成：共 ${all.length} 張（球會 ${club.length} · 倉庫 ${storage.length} · 未分配 ${unassigned.length}）`,
+        message: `卡池讀取完成：共 ${all.length} 張（球會 ${club.length} · 倉庫 ${storage.length} · 轉會名單閒置 ${transfer.length} · 未分配 ${unassigned.length}）`,
       });
       return all;
     })();
@@ -1502,6 +1707,59 @@ export class RealEABridge implements CompanionBridge {
     }
   }
 
+  private async ensureTransferItemsMovedToClub(
+    items: (NormalizedPlayerItem | null | undefined)[]
+  ): Promise<{ success: boolean; movedCount: number; movedIds: number[]; message: string }> {
+    const pw = getPageWindow();
+    const ItemPile = pw.ItemPile ?? { CLUB: 7, TRANSFER: 5, STORAGE: 11 };
+    const needMove: NormalizedPlayerItem[] = [];
+    for (const p of items) {
+      if (!p || !p.isTransferList) continue;
+      const rawPile = (p.rawRef as any)?.pile;
+      if (typeof rawPile === 'number' && rawPile === (ItemPile.CLUB ?? 7)) {
+        p.isTransferList = false;
+        p.freedFromTransferList = true;
+        continue;
+      }
+      needMove.push(p);
+    }
+    if (needMove.length === 0) {
+      return { success: true, movedCount: 0, movedIds: [], message: '' };
+    }
+
+    const batchRes = await this.moveItemsBatch(needMove, 'club');
+    const movedSet = new Set(batchRes.movedIds);
+    if (!batchRes.success || movedSet.size < needMove.length) {
+      this.invalidateCache(['transfer', 'club']);
+      return {
+        success: false,
+        movedCount: movedSet.size,
+        movedIds: batchRes.movedIds,
+        message: `無法將轉會名單球員移入球會（${movedSet.size}/${needMove.length} 成功，可能已掛牌售出或球會已有同卡），請刷新卡池重試`,
+      };
+    }
+
+    for (const it of needMove) {
+      it.isTransferList = false;
+      it.freedFromTransferList = true;
+      if (it.sourceTag === 'TL') it.sourceTag = it.isTradeable ? 'TRD' : 'UT';
+      if (it.rawRef && typeof it.rawRef === 'object') {
+        try {
+          (it.rawRef as any).pile = ItemPile.CLUB ?? 7;
+        } catch {
+          // ignore read-only pile
+        }
+      }
+    }
+    markEAItemPilesDirty(pw, ['TRANSFER', 'CLUB']);
+    return {
+      success: true,
+      movedCount: needMove.length,
+      movedIds: batchRes.movedIds,
+      message: `已自動從轉會名單移入 ${needMove.length} 位球員到球會（騰出 ${needMove.length} 個轉會名單位）`,
+    };
+  }
+
   public async saveTraditionalSquad(
     challenge: TraditionalSBCChallenge,
     squad: (NormalizedPlayerItem | null)[]
@@ -1512,6 +1770,12 @@ export class RealEABridge implements CompanionBridge {
       return { success: false, message: '找不到 EA SBC 服務實例' };
     }
     try {
+      // EA requires players to be in Club or Storage before saveChallenge; move any Transfer List picks to Club first!
+      const tlMove = await this.ensureTransferItemsMovedToClub(squad);
+      if (!tlMove.success) {
+        return { success: false, message: tlMove.message };
+      }
+
       const rawItems = squad.map((p) => (p ? p.rawRef ?? null : null));
       raw.squad.removeAllItems?.();
       raw.squad.setPlayers?.(rawItems, true);
@@ -1533,7 +1797,19 @@ export class RealEABridge implements CompanionBridge {
       safeCall(raw.onDataChange, 'notify', { squad: reloadedSquad });
       safeCall(raw.squad?.onDataChange, 'notify', reloadedSquad);
       this.syncSBCSquadViews(pw, raw);
-      return { success: true, message: '已成功填入並儲存 SBC 陣容（請於原畫面手動按 Submit 提交）' };
+      if (tlMove.movedCount > 0) {
+        void this.syncMainView({
+          movedDestinations: ['transfer', 'club'],
+          movedIds: tlMove.movedIds,
+        });
+      }
+      return {
+        success: true,
+        message:
+          tlMove.movedCount > 0
+            ? `已自動從轉會名單移入 ${tlMove.movedCount} 位球員並填入 SBC（騰出 ${tlMove.movedCount} 個轉會名單位，請按 Submit 提交）`
+            : '已成功填入並儲存 SBC 陣容（請於原畫面手動按 Submit 提交）',
+      };
     } catch (err) {
       return { success: false, message: `儲存錯誤：${String(err)}` };
     }
@@ -1549,6 +1825,15 @@ export class RealEABridge implements CompanionBridge {
     const workAreaCtrl = wrapped?.workAreaCtrl;
 
     try {
+      const tlMove = await this.ensureTransferItemsMovedToClub(items);
+      if (!tlMove.success) {
+        return {
+          success: false,
+          newScore: challenge.currentScore,
+          message: tlMove.message,
+        };
+      }
+
       // Safe mode: clear stale selection then select items inside EA's native One-Click SBC screen
       const vm = safeCall(workAreaCtrl, 'getViewModel') ?? workAreaCtrl?._viewModel;
       if (vm && typeof vm.selectItem === 'function') {
@@ -1567,10 +1852,19 @@ export class RealEABridge implements CompanionBridge {
         safeCall(workAreaCtrl, 'refresh');
         safeCall(workAreaCtrl, 'updateView');
         safeCall(workAreaCtrl, 'renderView');
+        if (tlMove.movedCount > 0) {
+          void this.syncMainView({
+            movedDestinations: ['transfer', 'club'],
+            movedIds: tlMove.movedIds,
+          });
+        }
         return {
           success: true,
           newScore: challenge.currentScore,
-          message: `已喺 EA 畫面勾選 ${selectedIds.length} 位球員，請自行檢查後按提交`,
+          message:
+            tlMove.movedCount > 0
+              ? `已自動從轉會名單移入 ${tlMove.movedCount} 位球員並勾選共 ${selectedIds.length} 位球員，請自行檢查後按提交`
+              : `已喺 EA 畫面勾選 ${selectedIds.length} 位球員，請自行檢查後按提交`,
         };
       }
 
@@ -1583,9 +1877,19 @@ export class RealEABridge implements CompanionBridge {
           this.removeItemsFromCache(itemIds, true);
           safeCall(workAreaCtrl, 'refresh');
           safeCall(workAreaCtrl, 'updateView');
-          await this.syncMainView({ movedDestinations: ['storage', 'club'], movedIds: itemIds });
+          await this.syncMainView({
+            movedDestinations: tlMove.movedCount > 0 ? ['transfer', 'storage', 'club'] : ['storage', 'club'],
+            movedIds: itemIds,
+          });
           const newScore = Number(res?.response?.currentScore ?? challenge.currentScore);
-          return { success: true, newScore, message: 'Streamlined SBC 已提交進度並同步主介面' };
+          return {
+            success: true,
+            newScore,
+            message:
+              tlMove.movedCount > 0
+                ? `Streamlined SBC 已提交進度（同時釋放 ${tlMove.movedCount} 個轉會名單位）`
+                : 'Streamlined SBC 已提交進度並同步主介面',
+          };
         }
       }
       return {
@@ -3309,7 +3613,12 @@ export function installEAPrototypeHooks(handlersRef: { current: CardHookHandlers
         const id = Number(rawItem.id ?? rawItem._metaData?.id ?? 0);
         const defId = Number(rawItem.definitionId ?? rawItem.resourceId ?? 0);
         if (id > 0 && defId > 0) {
-          moved.push(normalizeEAItem(rawItem, { isStorage: dest === 'storage' }));
+          moved.push(
+            normalizeEAItem(rawItem, {
+              isStorage: dest === 'storage',
+              isTransferList: dest === 'transfer',
+            })
+          );
         }
       }
       return moved;

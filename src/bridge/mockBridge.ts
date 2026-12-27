@@ -9,6 +9,7 @@ import type {
   StreamlinedSBCChallenge,
   TraditionalSBCChallenge,
 } from '../types';
+import { mergeInventoryWithTransferList } from './eaBridge';
 
 function makePlayer(p: {
   id: number;
@@ -30,6 +31,7 @@ function makePlayer(p: {
   isDuplicate?: boolean;
   isStorage?: boolean;
   isUnassigned?: boolean;
+  isTransferList?: boolean;
   holographic?: HolographicTier;
   sourceTag?: CardSourceTag;
   price?: number;
@@ -47,7 +49,8 @@ function makePlayer(p: {
     p.quality ?? (p.rating >= 75 ? 'gold' : p.rating >= 65 ? 'silver' : 'bronze');
   const isSpecial = quality === 'special';
   const holographic: HolographicTier = p.holographic ?? 'none';
-  const isTradeable = p.isTradeable ?? false;
+  const isTransferList = p.isTransferList ?? false;
+  const isTradeable = isTransferList ? true : p.isTradeable ?? false;
   const isDuplicate = p.isDuplicate ?? false;
   const isStorage = p.isStorage ?? false;
   const isUnassigned = p.isUnassigned ?? false;
@@ -55,6 +58,8 @@ function makePlayer(p: {
     p.sourceTag ??
     (isStorage
       ? 'STO'
+      : isTransferList
+      ? 'TL'
       : isDuplicate
       ? 'DUP'
       : holographic !== 'none'
@@ -99,6 +104,7 @@ function makePlayer(p: {
     isDuplicate,
     isStorage,
     isUnassigned,
+    isTransferList: isTransferList || undefined,
     loans: -1,
     isTimeLimited: false,
     sourceTag,
@@ -227,7 +233,10 @@ export class MockEABridge implements CompanionBridge {
     this.storagePlayers = storage;
     this.unassignedPlayers = unassigned;
     this.transferPlayers = [
-      makePlayer({ id: 4001, defId: 6210, name: 'L. Modrić', rating: 86, pos: 'CM', teamId: 243, leagueId: 53, nationId: 10, isTradeable: true, price: 7500 }),
+      // Duplicate of Club L. Modrić (id 1210) -> submitting Club Modrić unblocks this TL slot
+      makePlayer({ id: 4001, defId: 6210, name: 'L. Modrić', rating: 86, pos: 'CM', teamId: 243, leagueId: 53, nationId: 10, isTradeable: true, isTransferList: true, price: 7500 }),
+      // Direct idle Transfer List fodder (not in Club) -> auto-moved to Club & placed directly into SBC
+      makePlayer({ id: 4002, defId: 6491, name: 'J. Maddison', rating: 84, pos: 'CAM', altPos: ['CM'], teamId: 18, leagueId: 13, nationId: 14, isTradeable: true, isTransferList: true, price: 1650 }),
     ];
 
     const trad84: TraditionalSBCChallenge = {
@@ -381,7 +390,15 @@ export class MockEABridge implements CompanionBridge {
     return this.unassignedPlayers.slice();
   }
 
-  public async getTransferPlayers(): Promise<NormalizedPlayerItem[]> {
+  public async getTransferPlayers(
+    _forceRefresh = false,
+    onProgress?: (progress: import('../types').InventoryProgress) => void
+  ): Promise<NormalizedPlayerItem[]> {
+    onProgress?.({
+      phase: 'transfer',
+      fetchedCount: this.transferPlayers.length,
+      message: `正在讀取轉會名單（閒置 ${this.transferPlayers.length} 張）...`,
+    });
     return this.transferPlayers.slice();
   }
 
@@ -399,6 +416,7 @@ export class MockEABridge implements CompanionBridge {
     this.clubPlayers = this.clubPlayers.filter((p) => !idSet.has(p.id));
     this.storagePlayers = this.storagePlayers.filter((p) => !idSet.has(p.id));
     this.unassignedPlayers = this.unassignedPlayers.filter((p) => !idSet.has(p.id));
+    this.transferPlayers = this.transferPlayers.filter((p) => !idSet.has(p.id));
   }
 
   public applyLocalMoveToCache(
@@ -416,6 +434,7 @@ export class MockEABridge implements CompanionBridge {
           ...item,
           isStorage: true,
           isUnassigned: false,
+          isTransferList: false,
           isTradeable: false,
           sourceTag: 'STO',
         });
@@ -424,6 +443,7 @@ export class MockEABridge implements CompanionBridge {
           ...item,
           isStorage: false,
           isUnassigned: false,
+          isTransferList: false,
           isDuplicate: false,
           sourceTag: item.isTradeable ? 'TRD' : 'UT',
         });
@@ -432,7 +452,9 @@ export class MockEABridge implements CompanionBridge {
           ...item,
           isStorage: false,
           isUnassigned: false,
-          sourceTag: 'TRD',
+          isTransferList: true,
+          isTradeable: true,
+          sourceTag: 'TL',
         });
       }
     }
@@ -444,12 +466,13 @@ export class MockEABridge implements CompanionBridge {
   ): Promise<NormalizedPlayerItem[]> {
     const storage = await this.getStoragePlayers(false, onProgress);
     const unassigned = await this.getUnassignedPlayers(onProgress);
+    const transfer = await this.getTransferPlayers(false, onProgress);
     const club = await this.getClubPlayers(false, onProgress);
-    const all = [...storage, ...unassigned, ...club];
+    const all = mergeInventoryWithTransferList(storage, unassigned, club, transfer);
     onProgress?.({
       phase: 'done',
       fetchedCount: all.length,
-      message: `卡池讀取完成：共 ${all.length} 張（球會 ${club.length} · 倉庫 ${storage.length} · 未分配 ${unassigned.length}）`,
+      message: `卡池讀取完成：共 ${all.length} 張（球會 ${club.length} · 倉庫 ${storage.length} · 轉會名單閒置 ${transfer.length} · 未分配 ${unassigned.length}）`,
     });
     return all;
   }
@@ -480,22 +503,47 @@ export class MockEABridge implements CompanionBridge {
     challenge: TraditionalSBCChallenge,
     squad: (NormalizedPlayerItem | null)[]
   ): Promise<{ success: boolean; message: string }> {
+    const tlItems = squad.filter((p): p is NormalizedPlayerItem => Boolean(p && p.isTransferList));
+    if (tlItems.length > 0) {
+      await this.moveItemsBatch(tlItems, 'club');
+      for (const it of tlItems) {
+        it.isTransferList = false;
+        it.freedFromTransferList = true;
+        if (it.sourceTag === 'TL') it.sourceTag = 'TRD';
+      }
+    }
     const idx = this.challenges.findIndex((c) => c.id === challenge.id);
     if (idx >= 0 && this.challenges[idx].kind === 'traditional') {
       (this.challenges[idx] as TraditionalSBCChallenge).existingPlayers = squad.slice(0, 11);
     }
-    return { success: true, message: `已將 ${squad.filter(Boolean).length} 位球員填入「${challenge.name}」` };
+    return {
+      success: true,
+      message:
+        tlItems.length > 0
+          ? `已自動將 ${tlItems.length} 位轉會名單球員移入球會並填入「${challenge.name}」（騰出 ${tlItems.length} 個轉會名單位）`
+          : `已將 ${squad.filter(Boolean).length} 位球員填入「${challenge.name}」`,
+    };
   }
 
   public async submitStreamlinedItems(
     challenge: StreamlinedSBCChallenge,
     items: NormalizedPlayerItem[]
   ): Promise<{ success: boolean; newScore: number; message: string }> {
+    const tlItems = items.filter((p) => p.isTransferList);
+    if (tlItems.length > 0) {
+      await this.moveItemsBatch(tlItems, 'club');
+      for (const it of tlItems) {
+        it.isTransferList = false;
+        it.freedFromTransferList = true;
+        if (it.sourceTag === 'TL') it.sourceTag = 'TRD';
+      }
+    }
     const added = items.reduce((s, p) => s + calcStreamlinedItemScore(p), 0);
     const ids = new Set(items.map((p) => p.id));
     this.storagePlayers = this.storagePlayers.filter((p) => !ids.has(p.id));
     this.unassignedPlayers = this.unassignedPlayers.filter((p) => !ids.has(p.id));
     this.clubPlayers = this.clubPlayers.filter((p) => !ids.has(p.id));
+    this.transferPlayers = this.transferPlayers.filter((p) => !ids.has(p.id));
 
     const newScore = challenge.currentScore + added;
     const idx = this.challenges.findIndex((c) => c.id === challenge.id);
@@ -505,7 +553,10 @@ export class MockEABridge implements CompanionBridge {
     return {
       success: true,
       newScore,
-      message: `已提交 ${items.length} 位球員 (+${added} 分，總進度 ${newScore}/${challenge.targetScore})`,
+      message:
+        tlItems.length > 0
+          ? `已提交 ${items.length} 位球員 (+${added} 分，同時騰出 ${tlItems.length} 個轉會名單位)`
+          : `已提交 ${items.length} 位球員 (+${added} 分，總進度 ${newScore}/${challenge.targetScore})`,
     };
   }
 
@@ -523,17 +574,31 @@ export class MockEABridge implements CompanionBridge {
       if (this.storagePlayers.length >= this.maxStorage) {
         return { success: false, message: 'SBC 倉庫已滿' };
       }
-      this.storagePlayers.push({ ...item, isStorage: true, isUnassigned: false, sourceTag: 'STO' });
+      this.storagePlayers.push({
+        ...item,
+        isStorage: true,
+        isUnassigned: false,
+        isTransferList: false,
+        sourceTag: 'STO',
+      });
       return { success: true, message: `${item.name} 已送入 SBC 倉庫` };
     }
     if (destination === 'transfer') {
-      this.transferPlayers.push({ ...item, isStorage: false, isUnassigned: false, sourceTag: 'TRD' });
+      this.transferPlayers.push({
+        ...item,
+        isStorage: false,
+        isUnassigned: false,
+        isTransferList: true,
+        isTradeable: true,
+        sourceTag: 'TL',
+      });
       return { success: true, message: `${item.name} 已送至轉會名單` };
     }
     this.clubPlayers.push({
       ...item,
       isStorage: false,
       isUnassigned: false,
+      isTransferList: false,
       isDuplicate: false,
       sourceTag: item.isTradeable ? 'TRD' : 'UT',
     });
