@@ -12,9 +12,13 @@ import {
 import { MockEABridge } from '../src/bridge/mockBridge.ts';
 import {
   computeMetaBadge,
+  decodeFutggDeltaIds,
   formatCompactPrice,
   getNonCommonRarityBadge,
   isNonCommonCard,
+  MetaRatingService,
+  parseEasySBCPlayerResponse,
+  PriceService,
 } from '../src/core/cardEnhancer.ts';
 import {
   analyzeFodderInventory,
@@ -2380,6 +2384,207 @@ test('v1.3.5 pack organize harvests live Reveal Modal / Unassigned items when AP
     else (globalThis as Record<string, unknown>).window = origWindow;
   }
 });
+
+test('FUT.GG R2 PriceService decodes delta IDs, syncs PS5/PC catalogs, tags SBC/OBJ/Extinct, and uses 5-min warm cache', async () => {
+  assert.deepEqual(decodeFutggDeltaIds({ id0: 100000, d: [50, 200, 10] }), [
+    100000, 100050, 100250, 100260,
+  ]);
+
+  const bridge = new MockEABridge();
+  const inv = await bridge.getAllInventory();
+  const base = inv[0];
+  const cardNormal = { ...base, id: 9101, definitionId: 100000, marketPrice: null, sourceTag: 'TRD' as const, isTradeable: true };
+  const cardSbc = { ...base, id: 9102, definitionId: 100050, marketPrice: null, sourceTag: 'UT' as const, isTradeable: false };
+  const cardObj = { ...base, id: 9103, definitionId: 100250, marketPrice: null, sourceTag: 'UT' as const, isTradeable: false };
+  const cardExtinct = { ...base, id: 9104, definitionId: 100260, marketPrice: null, sourceTag: 'TRD' as const, isTradeable: true };
+
+  const requestedUrls: string[] = [];
+  const mockFetcher = async <T = unknown>(url: string): Promise<T | null> => {
+    requestedUrls.push(url);
+    if (url.endsWith('/manifest.json')) {
+      return {
+        _version: 2,
+        'player-prices-index': 'idx123',
+        'player-prices-ps5-dyn': 'ps5abc',
+        'player-prices-pc-dyn': 'pcxyz',
+      } as T;
+    }
+    if (url.includes('player-prices-index.v2.idx123.json')) {
+      return { id0: 100000, d: [50, 200, 10] } as T;
+    }
+    if (url.includes('player-prices-ps5-dyn.v2.ps5abc.json')) {
+      return { p: [45000, null, null, 0], s: [0, 1, 2, 4] } as T;
+    }
+    if (url.includes('player-prices-pc-dyn.v2.pcxyz.json')) {
+      return { p: [62000, null, null, 18500], s: [0, 1, 2, 0] } as T;
+    }
+    return null;
+  };
+
+  const priceService = new PriceService({ platform: 'console', fetcher: mockFetcher });
+  let updates = 0;
+  priceService.onUpdate(() => {
+    updates += 1;
+  });
+
+  // 1. Initial Console/PS5 sync downloads manifest + index + ps5-dyn (3 requests)
+  const sync1 = await priceService.syncFromFutggR2(false);
+  assert.equal(sync1.error, undefined);
+  assert.equal(sync1.loaded, 4);
+  assert.equal(sync1.platform, 'console');
+  assert.equal(sync1.fromCache, false);
+  assert.equal(requestedUrls.length, 3);
+  assert.equal(updates, 1);
+
+  // 2. Immediate second call hits 5-minute warm cache (0 extra requests)
+  const sync2 = await priceService.syncFromFutggR2(false);
+  assert.equal(sync2.fromCache, true);
+  assert.equal(sync2.loaded, 4);
+  assert.equal(requestedUrls.length, 3);
+
+  // 3. Display prices & SBC/OBJ/Extinct tags match PS5 feed
+  const dispNormal = priceService.getDisplayPrice(cardNormal);
+  assert.equal(dispNormal.price, 45000);
+  assert.equal(dispNormal.isEstimated, false);
+  assert.equal(dispNormal.source, 'futgg_r2');
+
+  const dispSbc = priceService.getDisplayPrice(cardSbc);
+  assert.equal(dispSbc.isSbc, true);
+
+  const dispObj = priceService.getDisplayPrice(cardObj);
+  assert.equal(dispObj.isObjective, true);
+
+  const dispExtinct = priceService.getDisplayPrice(cardExtinct);
+  assert.equal(dispExtinct.isExtinct, true);
+  assert.equal(dispExtinct.isEstimated, false);
+  assert.equal(dispExtinct.source, 'futgg_r2');
+
+  // 4. applyPricesToItems injects real marketPrice & SBC/OBJ/Extinct flags directly onto inventory
+  const applied = priceService.applyPricesToItems([cardNormal, cardSbc, cardObj, cardExtinct]);
+  assert.equal(applied, 1);
+  assert.equal(cardNormal.marketPrice, 45000);
+  assert.equal(cardSbc.sourceTag, 'SBC');
+  assert.equal(cardObj.sourceTag, 'OBJ');
+  assert.equal(cardExtinct.isExtinct, true);
+
+  // 5. Switching to PC platform clears PS5 map & fetches player-prices-pc-dyn
+  priceService.setPlatform('pc');
+  assert.equal(priceService.getR2Stats().loadedCount, 0);
+  const syncPc = await priceService.syncFromFutggR2(false);
+  assert.equal(syncPc.platform, 'pc');
+  assert.equal(syncPc.loaded, 4);
+  assert.ok(requestedUrls.some((u) => u.includes('player-prices-pc-dyn.v2.pcxyz.json')));
+  assert.equal(priceService.getDisplayPrice(cardNormal).price, 62000);
+  priceService.applyPricesToItems([cardNormal, cardExtinct]);
+  assert.equal(cardNormal.marketPrice, 62000);
+  assert.equal(cardExtinct.marketPrice, 18500);
+  assert.equal(cardExtinct.isExtinct, false);
+});
+
+test('EasySBC MetaRatingService parses best 3-chem role/chemstyle + 0-chem subScore, caches 7d hits & 24h misses, and skips low common cards', async () => {
+  const samplePayload = {
+    bestPlayerRoleId: 36,
+    metaRatings: [
+      { playerRoleId: 35, chemistry: 3, chemstyleId: 260, metaRating: 84.1 },
+      { playerRoleId: 36, chemistry: 3, chemstyleId: 266, metaRating: 87.4, isBestChemstyleAtChem: true },
+      { playerRoleId: 36, chemistry: 0, chemstyleId: 250, metaRating: 81.2 },
+    ],
+  };
+
+  const parsed = parseEasySBCPlayerResponse(50583254, samplePayload);
+  assert.ok(parsed);
+  assert.equal(parsed.score, 87.4);
+  assert.equal(parsed.subScore, 81.2);
+  assert.equal(parsed.tier, 'A');
+  assert.equal(parsed.displayTier, 'A+');
+  assert.equal(parsed.bestRole, 'RW Inside Forward');
+  assert.equal(parsed.bestChemStyle, 'Hunter');
+
+  let fetchCalls = 0;
+  const mockFetcher = async <T = unknown>(url: string): Promise<T | null> => {
+    fetchCalls += 1;
+    if (url.includes('/players/50583254?expanded=false')) {
+      return samplePayload as T;
+    }
+    return null;
+  };
+
+  const metaService = new MetaRatingService({ fetcher: mockFetcher, minIntervalMs: 0 });
+  const updatedIds: number[] = [];
+  metaService.onUpdate((defId) => updatedIds.push(defId));
+
+  const bridge = new MockEABridge();
+  const inv = await bridge.getAllInventory();
+  const sample = inv[0];
+  const fujinoTotw = {
+    ...sample,
+    id: 9201,
+    definitionId: 50583254,
+    rating: 85,
+    rarityId: 3,
+    isSpecial: true,
+    preferredPosition: 'RW',
+  };
+  const commonSilver = {
+    ...sample,
+    id: 9202,
+    definitionId: 123456,
+    rating: 71,
+    rarityId: 0,
+    isSpecial: false,
+    isIcon: false,
+    isHero: false,
+    concept: false,
+  };
+
+  assert.equal(metaService.shouldAutoFetch(commonSilver), false, 'Should skip low-rated common bronze/silver cards');
+  assert.equal(metaService.shouldAutoFetch(fujinoTotw), true, 'Should fetch 85 TOTW card');
+
+  // Before fetch -> falls back to local estimation
+  const before = metaService.getDisplayMeta(fujinoTotw);
+  assert.equal(before.source, 'local');
+  assert.equal(before.isEstimated, true);
+
+  // Fetch once -> hits primary EasySBC endpoint, caches for 7 days, emits update
+  const hit = await metaService.fetchOne(50583254, 'RW');
+  assert.ok(hit);
+  assert.equal(fetchCalls, 1);
+  assert.deepEqual(updatedIds, [50583254]);
+
+  const after = metaService.getDisplayMeta(fujinoTotw);
+  assert.equal(after.source, 'easysbc');
+  assert.equal(after.isEstimated, false);
+  assert.equal(after.displayTier, 'A+');
+  assert.equal(after.score, 87.4);
+  assert.equal(after.subScore, 81.2);
+  assert.equal(after.bestRole, 'RW Inside Forward');
+  assert.equal(after.bestChemStyle, 'Hunter');
+
+  // Second fetch -> 0 extra network requests (7-day cache hit)
+  const hit2 = await metaService.fetchOne(50583254, 'RW');
+  assert.ok(hit2);
+  assert.equal(fetchCalls, 1);
+
+  // Unknown card -> negative 24h cache prevents duplicate retries
+  const callsBeforeMiss = fetchCalls;
+  const miss1 = await metaService.fetchOne(9999999, 'ST');
+  assert.equal(miss1, null);
+  const callsAfterMiss1 = fetchCalls;
+  assert.ok(callsAfterMiss1 > callsBeforeMiss);
+  const miss2 = await metaService.fetchOne(9999999, 'ST');
+  assert.equal(miss2, null);
+  assert.equal(fetchCalls, callsAfterMiss1, '24h negative cache must prevent repeated fetches for unknown cards');
+
+  const stats = metaService.getStats();
+  assert.equal(stats.cachedCount, 1);
+  assert.equal(stats.negativeCount, 1);
+
+  // Clear cache restores local fallback
+  await metaService.clearCache();
+  assert.equal(metaService.getStats().cachedCount, 0);
+  assert.equal(metaService.getDisplayMeta(fujinoTotw).source, 'local');
+});
+
 
 
 

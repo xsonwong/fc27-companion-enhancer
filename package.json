@@ -1,6 +1,6 @@
 {
   "name": "fc27-companion-enhancer",
-  "version": "1.3.5",
+  "version": "1.4.0",
   "description": "EA SPORTS FC 27 Companion / Web App JS Plugin (Userscript + Bookmarklet) with Dual-Mode SBC Solver, fut.to-style Card Badges, Fodder Analyzer, Protection Locks & Pack Duplicate Tools.",
   "type": "module",
   "scripts": {

@@ -32,6 +32,9 @@ const USERSCRIPT_HEADER = `// ==UserScript==
 // @grant        unsafeWindow
 // @grant        GM_xmlhttpRequest
 // @grant        GM_addStyle
+// @connect      r2.fut.gg
+// @connect      api-fc27.easysbc.io
+// @connect      api.easysbc.io
 // @connect      fut.gg
 // @connect      api.fut.gg
 // @run-at       document-idle

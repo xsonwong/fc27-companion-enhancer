@@ -3,6 +3,7 @@ import {
   decorateCardElement,
   formatCompactPrice,
   getNonCommonRarityBadge,
+  type MetaRatingService,
   type PriceService,
 } from '../core/cardEnhancer';
 import { calcStreamlinedItemScore } from '../core/eaMath';
@@ -99,6 +100,7 @@ export interface AppUIDeps {
   bridge: CompanionBridge;
   lockManager: LockManager;
   priceService: PriceService;
+  metaRatingService?: MetaRatingService;
   templateStore: TemplateStore;
   actionQueue: ActionQueue;
   settings: PluginSettings;
@@ -141,6 +143,8 @@ export class AppUI {
   private lastPackBarEventType = '';
   private lastPackBarActAt = 0;
   private unsubscribeLock: (() => void) | null = null;
+  private unsubscribePrices: (() => void) | null = null;
+  private unsubscribeMeta: (() => void) | null = null;
   private decoratedCards = new WeakMap<HTMLElement, NormalizedPlayerItem>();
   private decoratedSbcTiles = new WeakMap<HTMLElement, SBCSetSummary>();
   private fodderRarityFilter: FodderRarityFilter = 'standard_gsb';
@@ -217,6 +221,34 @@ export class AppUI {
       }
     });
 
+    this.unsubscribePrices = this.deps.priceService.onUpdate(() => {
+      if (this.lastSolvePool.length > 0) {
+        this.deps.priceService.applyPricesToItems(this.lastSolvePool);
+      }
+      this.redecorateVisibleCards();
+      if (this.isOpen && this.activeTab === 'pack') {
+        const activeEl = document.activeElement as HTMLElement | null;
+        const editingInput =
+          activeEl && (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA');
+        if (!editingInput) {
+          void this.renderDrawer();
+        }
+      }
+    });
+
+    this.unsubscribeMeta =
+      this.deps.metaRatingService?.onUpdate((definitionId) => {
+        this.redecorateCardsByDefId(definitionId);
+        if (this.isOpen && this.activeTab === 'pack') {
+          const activeEl = document.activeElement as HTMLElement | null;
+          const editingInput =
+            activeEl && (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA');
+          if (!editingInput) {
+            void this.renderDrawer();
+          }
+        }
+      }) ?? null;
+
     this.keyHandler = (e: KeyboardEvent) => {
       if (!this.deps.settings.enableKeyboardShortcuts) return;
       if (!e.altKey) return;
@@ -289,6 +321,10 @@ export class AppUI {
     }
     this.unsubscribeLock?.();
     this.unsubscribeLock = null;
+    this.unsubscribePrices?.();
+    this.unsubscribePrices = null;
+    this.unsubscribeMeta?.();
+    this.unsubscribeMeta = null;
     this.fab = null;
     this.drawer = null;
   }
@@ -768,7 +804,7 @@ export class AppUI {
       }
 
       // forceFull=false only re-fetches invalidated scopes while reusing warm Club & Storage caches!
-      const inventory = await this.deps.bridge.getAllInventory((p) => {
+      const inventory = await this.fetchEnrichedInventory((p) => {
         if (!this.busy && this.mounted) {
           this.handleInventoryProgress(p);
         }
@@ -850,15 +886,27 @@ export class AppUI {
     };
   }
 
+  private async fetchEnrichedInventory(
+    onProgress?: (progress: InventoryProgress) => void,
+    forceRefresh?: boolean
+  ): Promise<NormalizedPlayerItem[]> {
+    const items = await this.deps.bridge.getAllInventory(onProgress, forceRefresh);
+    this.deps.priceService.applyPricesToItems(items);
+    return items;
+  }
+
   public decorateCard(rootEl: HTMLElement, item: NormalizedPlayerItem): void {
     if (!rootEl) return;
     this.decoratedCards.set(rootEl, item);
     rootEl.dataset.fc27eCard = '1';
     decorateCardElement(rootEl, item, {
       priceService: this.deps.priceService,
+      metaRatingService: this.deps.metaRatingService,
       lockManager: this.deps.lockManager,
       preciousThreshold: this.deps.settings.protection.maxCardPrice,
       showBadges: this.deps.settings.showCardBadges,
+      allowExternalMetaFetch:
+        !this.deps.bridge.isMock && this.deps.settings.autoFetchMetaRatings,
       onLockToggle: (it, locked) => {
         this.showToast(
           locked ? `已鎖定 ${it.name} (${it.rating})` : `已解鎖 ${it.name}`,
@@ -866,6 +914,16 @@ export class AppUI {
         );
         this.deps.onStateChange?.();
       },
+    });
+  }
+
+  private redecorateCardsByDefId(definitionId: number): void {
+    if (typeof document === 'undefined') return;
+    document.querySelectorAll<HTMLElement>('[data-fc27e-card="1"]').forEach((el) => {
+      const item = this.decoratedCards.get(el);
+      if (item && item.definitionId === definitionId) {
+        this.decorateCard(el, item);
+      }
     });
   }
 
@@ -1122,7 +1180,7 @@ export class AppUI {
 
     try {
       const activeIds = await this.deps.bridge.getActiveSquadPlayerIds();
-      const inventory = await this.deps.bridge.getAllInventory(
+      const inventory = await this.fetchEnrichedInventory(
         this.handleInventoryProgress,
         mustForceFull
       );
@@ -1380,7 +1438,7 @@ export class AppUI {
 
     if (this.lastSolvePool.length === 0) {
       const [inv, activeIds] = await Promise.all([
-        this.deps.bridge.getAllInventory(this.handleInventoryProgress),
+        this.fetchEnrichedInventory(this.handleInventoryProgress),
         this.deps.bridge.getActiveSquadPlayerIds(),
       ]);
       this.lastSolvePool = inv.slice();
@@ -1489,7 +1547,7 @@ export class AppUI {
 
     if (this.lastSolvePool.length === 0) {
       const [inv, activeIds] = await Promise.all([
-        this.deps.bridge.getAllInventory(this.handleInventoryProgress),
+        this.fetchEnrichedInventory(this.handleInventoryProgress),
         this.deps.bridge.getActiveSquadPlayerIds(),
       ]);
       this.lastSolvePool = inv.slice();
@@ -1575,7 +1633,7 @@ export class AppUI {
 
     if (this.lastSolvePool.length === 0) {
       const [inv, activeIds] = await Promise.all([
-        this.deps.bridge.getAllInventory(this.handleInventoryProgress),
+        this.fetchEnrichedInventory(this.handleInventoryProgress),
         this.deps.bridge.getActiveSquadPlayerIds(),
       ]);
       this.lastSolvePool = inv.slice();
@@ -1729,7 +1787,7 @@ export class AppUI {
 
     try {
       const activeIds = await this.deps.bridge.getActiveSquadPlayerIds();
-      const inventory = await this.deps.bridge.getAllInventory(this.handleInventoryProgress);
+      const inventory = await this.fetchEnrichedInventory(this.handleInventoryProgress);
       this.lastPoolCount = inventory.length;
       this.lastPoolRefreshAt = Date.now();
       this.poolStale = false;
@@ -1963,7 +2021,7 @@ export class AppUI {
 
         // Only update local counts from warm patched cache (0 Club pages, 0 Storage pages!)
         if (this.deps.settings.autoRefreshPool && this.deps.bridge.hasWarmInventoryCache?.()) {
-          const refreshed = await this.deps.bridge.getAllInventory(undefined, false);
+          const refreshed = await this.fetchEnrichedInventory(undefined, false);
           this.lastPoolCount = refreshed.length;
           this.lastPoolRefreshAt = Date.now();
           this.lastSolvePool = refreshed.slice();
@@ -2607,7 +2665,7 @@ export class AppUI {
         }
         if (this.lastSolvePool.length === 0) {
           const [inv, activeIds] = await Promise.all([
-            this.deps.bridge.getAllInventory(this.handleInventoryProgress),
+            this.fetchEnrichedInventory(this.handleInventoryProgress),
             this.deps.bridge.getActiveSquadPlayerIds(),
           ]);
           this.lastSolvePool = inv.slice();
@@ -2644,7 +2702,7 @@ export class AppUI {
         }
         if (this.lastSolvePool.length === 0) {
           const [inv, activeIds] = await Promise.all([
-            this.deps.bridge.getAllInventory(this.handleInventoryProgress),
+            this.fetchEnrichedInventory(this.handleInventoryProgress),
             this.deps.bridge.getActiveSquadPlayerIds(),
           ]);
           this.lastSolvePool = inv.slice();
@@ -2801,7 +2859,7 @@ export class AppUI {
       body.innerHTML = `<div class="fc27e-card"><div class="fc27e-live-status-main"><span class="fc27e-spinner"></span><span>正在讀取球會與倉庫卡池...</span></div></div>`;
     }
     const [inventory, activeIds] = await Promise.all([
-      this.deps.bridge.getAllInventory(this.handleInventoryProgress),
+      this.fetchEnrichedInventory(this.handleInventoryProgress),
       this.deps.bridge.getActiveSquadPlayerIds(),
     ]);
     const p = this.deps.settings.protection;
@@ -2847,21 +2905,37 @@ export class AppUI {
         .map((item) => {
           const locked = this.deps.lockManager.isLocked(item);
           const reason = getProtectionReason(item, p, this.deps.lockManager, activeIds);
-          const meta = computeMetaBadge(item);
+          const meta = this.deps.metaRatingService
+            ? this.deps.metaRatingService.getDisplayMeta(item)
+            : (() => {
+                const local = computeMetaBadge(item);
+                return {
+                  tier: local.tier,
+                  displayTier: local.tier,
+                  score: local.score,
+                  source: 'local' as const,
+                  isEstimated: true,
+                };
+              })();
+          const metaLabel =
+            meta.source === 'easysbc' && !meta.isEstimated
+              ? `${meta.displayTier} ${Math.round(meta.score)}`
+              : `~${meta.tier}`;
           const rb = getNonCommonRarityBadge(item);
           const rarityHtml = rb
             ? `<span class="fc27e-rarity-badge is-inline is-${rb.variant}" title="${rb.title.replace(/"/g, '&quot;')}">${rb.label}</span>`
             : '';
           const price = this.deps.priceService.getDisplayPrice(item);
+          const priceLabel = `${price.isEstimated ? '~' : ''}${formatCompactPrice(price.price, price.isExtinct)}`;
           return `<div class="fc27e-player-row">
             <div style="min-width:0;">
               <div style="font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
-                [${meta.tier}] ${item.name} (${item.rating}) ${item.preferredPosition}
+                [${metaLabel}] ${item.name} (${item.rating}) ${item.preferredPosition}
               </div>
               <div style="font-size:10px;color:${reason ? '#fca5a5' : '#34d399'};display:flex;align-items:center;gap:4px;flex-wrap:wrap;">
                 ${rarityHtml}
                 <span class="fc27e-ut-badge ${item.isTradeable ? 'is-trd' : 'is-ut'}">${item.isTradeable ? 'TRD' : '⊘UT'}</span>
-                <span>${item.sourceTag} · ${formatCompactPrice(price.price)} · ${reason ?? '可用作 SBC'}</span>
+                <span>${item.sourceTag} · ${priceLabel} · ${reason ?? '可用作 SBC'}</span>
               </div>
             </div>
             <button type="button" class="fc27e-btn fc27e-btn-sm ${locked ? 'fc27e-btn-danger' : ''}" data-lock-id="${item.id}">
@@ -2914,7 +2988,7 @@ export class AppUI {
       body.innerHTML = `<div class="fc27e-card"><div class="fc27e-live-status-main"><span class="fc27e-spinner"></span><span>正在讀取卡池並統計各 OVR 肥料庫存...</span></div></div>`;
     }
     const [inventory, activeIds] = await Promise.all([
-      this.deps.bridge.getAllInventory(this.handleInventoryProgress),
+      this.fetchEnrichedInventory(this.handleInventoryProgress),
       this.deps.bridge.getActiveSquadPlayerIds(),
     ]);
 
@@ -3035,6 +3109,27 @@ export class AppUI {
       this.deps.bridge.getStorageCapacity(),
     ]);
     const s = this.deps.settings;
+    const r2Stats = this.deps.priceService.getR2Stats();
+    const metaStats = this.deps.metaRatingService?.getStats() ?? {
+      cachedCount: 0,
+      negativeCount: 0,
+      pendingCount: 0,
+      draining: false,
+    };
+    const r2AgeMin =
+      r2Stats.updatedAt > 0
+        ? Math.max(0, Math.round((Date.now() - r2Stats.updatedAt) / 60_000))
+        : null;
+    const r2StatusText = r2Stats.syncing
+      ? '同步中...'
+      : r2Stats.loadedCount > 0
+      ? `已載入 ${r2Stats.loadedCount.toLocaleString()} 張（${
+          r2Stats.platform === 'pc' ? 'PC' : 'PS5/Console'
+        }${r2AgeMin !== null ? ` · ${r2AgeMin === 0 ? '剛剛' : `${r2AgeMin} 分鐘前`}` : ''}）`
+      : '尚未同步（使用本地肥料估值）';
+    const metaStatusText = `已快取 ${metaStats.cachedCount.toLocaleString()} 張（7 日有效${
+      metaStats.pendingCount > 0 ? ` · 抓取中 ${metaStats.pendingCount}` : ''
+    }）`;
 
     body.innerHTML = `
       <div class="fc27e-card">
@@ -3051,6 +3146,27 @@ export class AppUI {
           ${this.deps.actionQueue.isRunning() ? `<button type="button" class="fc27e-btn fc27e-btn-danger fc27e-btn-sm" data-el="btn-abort">停止</button>` : ''}
         </div>
         <div class="fc27e-queue-status" style="font-size:11px;color:#38bdf8;">${this.statusText}</div>
+      </div>
+      <div class="fc27e-card">
+        <div class="fc27e-card-title">
+          <span>📊 權威評分 & 實時市價</span>
+          <span class="fc27e-chip">EasySBC + FUT.GG</span>
+        </div>
+        <label class="fc27e-toggle-row"><span>自動抓取 EasySBC 權威 Meta 評分（7 日本地快取）</span><input type="checkbox" data-s="autoFetchMetaRatings" ${s.autoFetchMetaRatings ? 'checked' : ''} /></label>
+        <label class="fc27e-toggle-row"><span>自動同步 FUT.GG 全庫實時市價（R2 公開源）</span><input type="checkbox" data-s="autoFetchPrices" ${s.autoFetchPrices ? 'checked' : ''} /></label>
+        <div style="font-size:10px;color:#94a3b8;margin:6px 0 4px;">市價平台（套用於卡面、SBC 求解、肥料估值與高價鎖）</div>
+        <div class="fc27e-seg-toggle" role="tablist" aria-label="市價平台選擇" style="margin-bottom:8px;">
+          <button type="button" class="fc27e-seg-btn ${s.pricePlatform === 'console' ? 'is-active' : ''}" data-price-platform="console">🎮 Console (PS5/Xbox)</button>
+          <button type="button" class="fc27e-seg-btn ${s.pricePlatform === 'pc' ? 'is-active' : ''}" data-price-platform="pc">💻 PC</button>
+        </div>
+        <div style="font-size:11px;color:#cbd5e1;line-height:1.5;margin-bottom:8px;" data-el="ext-data-stats">
+          <div>💰 FUT.GG 市價：<strong>${r2StatusText}</strong></div>
+          <div>🏅 EasySBC 評分：<strong>${metaStatusText}</strong></div>
+        </div>
+        <div class="fc27e-row">
+          <button type="button" class="fc27e-btn fc27e-btn-primary fc27e-btn-sm" data-el="btn-sync-r2">💰 立即刷新 FUT.GG 市價</button>
+          <button type="button" class="fc27e-btn fc27e-btn-sm" data-el="btn-clear-meta">🗑️ 清除 EasySBC 快取</button>
+        </div>
       </div>
       <div class="fc27e-card">
         <div class="fc27e-card-title"><span>顯示與安全設定（防 Softban）</span></div>
@@ -3102,6 +3218,64 @@ export class AppUI {
     body.querySelector('[data-el="btn-abort"]')?.addEventListener('click', () => {
       this.deps.actionQueue.abort();
     });
+    body.querySelectorAll<HTMLButtonElement>('[data-price-platform]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const next = btn.dataset.pricePlatform as 'console' | 'pc' | undefined;
+        if (!next || next === this.deps.settings.pricePlatform) return;
+        this.deps.settings.pricePlatform = next;
+        this.persistSettings();
+        this.deps.priceService.setPlatform(next);
+        if (!this.deps.bridge.isMock) {
+          this.showToast(
+            `正在切換並同步 FUT.GG ${next === 'pc' ? 'PC' : 'PS5/Console'} 市價...`,
+            'info'
+          );
+          const res = await this.deps.priceService.syncFromFutggR2(true);
+          if (res.error) {
+            this.showToast(`FUT.GG 市價同步失敗：${res.error}`, 'warning');
+          } else {
+            this.deps.priceService.applyPricesToItems(this.lastSolvePool);
+            this.showToast(
+              `✅ 已載入 FUT.GG ${next === 'pc' ? 'PC' : 'PS5'} 市價（${res.loaded.toLocaleString()} 張）`,
+              'success'
+            );
+          }
+        } else {
+          this.showToast(
+            `已切換市價平台為 ${next === 'pc' ? 'PC' : 'Console (PS5/Xbox)'}`,
+            'info'
+          );
+        }
+        this.redecorateVisibleCards();
+        void this.renderDrawer();
+      });
+    });
+    body.querySelector('[data-el="btn-sync-r2"]')?.addEventListener('click', async () => {
+      if (this.deps.bridge.isMock) {
+        this.showToast('模擬模式下不會連線外部 FUT.GG 伺服器', 'info');
+        return;
+      }
+      this.showToast('正在同步 FUT.GG R2 全庫實時市價...', 'info');
+      const res = await this.deps.priceService.syncFromFutggR2(true);
+      if (res.error) {
+        this.showToast(`FUT.GG 市價同步失敗：${res.error}`, 'warning');
+      } else {
+        this.deps.priceService.applyPricesToItems(this.lastSolvePool);
+        this.redecorateVisibleCards();
+        this.showToast(
+          `✅ 已更新 FUT.GG ${res.platform === 'pc' ? 'PC' : 'PS5'} 實時市價（${res.loaded.toLocaleString()} 張）`,
+          'success'
+        );
+      }
+      void this.renderDrawer();
+    });
+    body.querySelector('[data-el="btn-clear-meta"]')?.addEventListener('click', async () => {
+      if (!this.deps.metaRatingService) return;
+      await this.deps.metaRatingService.clearCache();
+      this.redecorateVisibleCards();
+      this.showToast('🗑️ 已清除 EasySBC 本地評分快取', 'info');
+      void this.renderDrawer();
+    });
     body.querySelectorAll('[data-s]').forEach((input) => {
       input.addEventListener('change', () => {
         const key = (input as HTMLElement).dataset.s as keyof PluginSettings;
@@ -3112,11 +3286,13 @@ export class AppUI {
         ) {
           this.deps.settings[key] = Math.max(0, Number((input as HTMLInputElement).value) || 0);
         } else {
-          (this.deps.settings as unknown as Record<string, unknown>)[key] = (
-            input as HTMLInputElement
-          ).checked;
-          if (key === 'showCardBadges') {
+          const checked = (input as HTMLInputElement).checked;
+          (this.deps.settings as unknown as Record<string, unknown>)[key] = checked;
+          if (key === 'showCardBadges' || key === 'autoFetchMetaRatings') {
             this.redecorateVisibleCards();
+          }
+          if (key === 'autoFetchPrices' && checked && !this.deps.bridge.isMock) {
+            void this.deps.priceService.syncFromFutggR2(false);
           }
         }
         this.persistSettings();

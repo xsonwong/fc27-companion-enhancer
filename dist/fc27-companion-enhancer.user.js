@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FC 27 Companion Enhancer (SBC 一鍵填陣 / fut.to 卡面增強)
 // @namespace    https://github.com/xsonwong/fc27-companion-enhancer
-// @version      1.3.5
+// @version      1.4.0
 // @description  EA SPORTS FC 27 Web App / Companion 插件：支援傳統 11 人及 FC 27 Streamlined 分數制一鍵 SBC、SBC 性價比「值唔值得做」評級與 FUT.GG/FUTBIN 快速查評、條件模板、卡面價格/Meta 徽章、Holographic/主力防呆鎖定、Fodder 庫存分析及重複卡整理。
 // @author       FC 27 Community
 // @license      MIT
@@ -16,6 +16,9 @@
 // @grant        unsafeWindow
 // @grant        GM_xmlhttpRequest
 // @grant        GM_addStyle
+// @connect      r2.fut.gg
+// @connect      api-fc27.easysbc.io
+// @connect      api.easysbc.io
 // @connect      fut.gg
 // @connect      api.fut.gg
 // @run-at       document-idle
@@ -244,7 +247,7 @@
     (document.head || document.documentElement).appendChild(style);
     return style;
   }
-  async function httpGetJson(url, timeoutMs = 6e3) {
+  async function httpGetJson(url, timeoutMs = 6e3, extraHeaders) {
     try {
       if (typeof GM_xmlhttpRequest === "function") {
         return await new Promise((resolve) => {
@@ -253,7 +256,7 @@
               method: "GET",
               url,
               timeout: timeoutMs,
-              headers: { Accept: "application/json" },
+              headers: { Accept: "application/json", ...extraHeaders ?? {} },
               onload: (res) => {
                 if (res.status >= 200 && res.status < 300) {
                   try {
@@ -277,9 +280,17 @@
       const controller = typeof AbortController !== "undefined" ? new AbortController() : void 0;
       const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : void 0;
       try {
+        const safeHeaders = { Accept: "application/json" };
+        if (extraHeaders) {
+          for (const [k, v] of Object.entries(extraHeaders)) {
+            const low = k.toLowerCase();
+            if (low === "origin" || low === "referer" || low === "user-agent") continue;
+            safeHeaders[k] = v;
+          }
+        }
         const res = await fetch(url, {
           method: "GET",
-          headers: { Accept: "application/json" },
+          headers: safeHeaders,
           signal: controller?.signal
         });
         if (!res.ok) return null;
@@ -3696,46 +3707,154 @@
     }
     return isSpecial ? Math.max(floor, 1e4) : floor;
   }
-  var PRICE_LS_KEY = "fc27_enhancer_prices_v1";
-  var PRICE_DB_NAME = "fc27EnhancerDB";
+  var ENHANCER_DB_NAME = "fc27EnhancerDB";
+  var ENHANCER_DB_VERSION = 2;
   var PRICE_STORE_NAME = "prices";
+  var R2_SNAPSHOT_STORE_NAME = "r2Snapshots";
+  var META_RATING_STORE_NAME = "metaRatings";
+  var sharedDbPromise = null;
+  function openEnhancerDb() {
+    if (sharedDbPromise) return sharedDbPromise;
+    if (typeof indexedDB === "undefined") {
+      sharedDbPromise = Promise.resolve(null);
+      return sharedDbPromise;
+    }
+    sharedDbPromise = new Promise((resolve) => {
+      try {
+        const req = indexedDB.open(ENHANCER_DB_NAME, ENHANCER_DB_VERSION);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains(PRICE_STORE_NAME)) {
+            db.createObjectStore(PRICE_STORE_NAME, { keyPath: "definitionId" });
+          }
+          if (!db.objectStoreNames.contains(R2_SNAPSHOT_STORE_NAME)) {
+            db.createObjectStore(R2_SNAPSHOT_STORE_NAME, { keyPath: "key" });
+          }
+          if (!db.objectStoreNames.contains(META_RATING_STORE_NAME)) {
+            db.createObjectStore(META_RATING_STORE_NAME, { keyPath: "definitionId" });
+          }
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => resolve(null);
+      } catch {
+        resolve(null);
+      }
+    });
+    return sharedDbPromise;
+  }
+  var PRICE_LS_KEY = "fc27_enhancer_prices_v1";
   var PRICE_TTL_MS = 30 * 60 * 1e3;
+  var R2_PRICE_TTL_MS = 5 * 60 * 1e3;
+  var FUTGG_R2_BASE = "https://r2.fut.gg/27";
+  function decodeFutggDeltaIds(encoded) {
+    if (!encoded || !Number.isFinite(Number(encoded.id0)) || !Array.isArray(encoded.d)) {
+      return [];
+    }
+    const ids = [Number(encoded.id0)];
+    let cur = Number(encoded.id0);
+    for (const delta of encoded.d) {
+      cur += Number(delta) || 0;
+      ids.push(cur);
+    }
+    return ids;
+  }
   var PriceService = class {
-    constructor() {
+    constructor(options = {}) {
       __publicField(this, "memoryCache", /* @__PURE__ */ new Map());
-      __publicField(this, "dbPromise", null);
+      __publicField(this, "r2PriceMap", /* @__PURE__ */ new Map());
+      __publicField(this, "r2UpdatedAt", 0);
+      __publicField(this, "r2Platform", null);
+      __publicField(this, "inFlightR2Sync", null);
       __publicField(this, "platform", "console");
       __publicField(this, "initialized", false);
+      __publicField(this, "updateListeners", /* @__PURE__ */ new Set());
+      __publicField(this, "fetcher");
+      this.platform = options.platform ?? "console";
+      this.fetcher = options.fetcher ?? httpGetJson;
+    }
+    onUpdate(cb) {
+      this.updateListeners.add(cb);
+      return () => this.updateListeners.delete(cb);
+    }
+    emitUpdate() {
+      for (const cb of Array.from(this.updateListeners)) {
+        try {
+          cb();
+        } catch {
+        }
+      }
     }
     setPlatform(platform) {
+      if (this.platform === platform) return;
       this.platform = platform;
+      if (this.r2Platform && this.r2Platform !== platform) {
+        this.r2PriceMap.clear();
+        this.r2UpdatedAt = 0;
+        this.r2Platform = null;
+      }
     }
     getPlatform() {
       return this.platform;
+    }
+    getR2Stats() {
+      return {
+        loadedCount: this.r2PriceMap.size,
+        platform: this.platform,
+        updatedAt: this.r2UpdatedAt,
+        syncing: Boolean(this.inFlightR2Sync)
+      };
     }
     async init() {
       if (this.initialized) return;
       this.initialized = true;
       this.loadFromLocalStorage();
-      const db = await this.openDb();
+      const db = await openEnhancerDb();
       if (!db) return;
-      await new Promise((resolve) => {
-        try {
-          const tx = db.transaction(PRICE_STORE_NAME, "readonly");
-          const store = tx.objectStore(PRICE_STORE_NAME);
-          const req = store.getAll();
-          req.onsuccess = () => {
-            const rows = Array.isArray(req.result) ? req.result : [];
-            for (const row of rows) {
-              if (row && typeof row.definitionId === "number" && typeof row.price === "number") {
-                this.memoryCache.set(row.definitionId, {
-                  price: row.price,
-                  isExtinct: Boolean(row.isExtinct),
-                  sourceTag: row.sourceTag,
-                  updatedAt: row.updatedAt || 0,
-                  platform: row.platform === "pc" ? "pc" : "console"
-                });
+      await Promise.all([
+        new Promise((resolve) => {
+          try {
+            const tx = db.transaction(PRICE_STORE_NAME, "readonly");
+            const store = tx.objectStore(PRICE_STORE_NAME);
+            const req = store.getAll();
+            req.onsuccess = () => {
+              const rows = Array.isArray(req.result) ? req.result : [];
+              for (const row of rows) {
+                if (row && typeof row.definitionId === "number" && typeof row.price === "number") {
+                  this.memoryCache.set(row.definitionId, {
+                    price: row.price,
+                    isExtinct: Boolean(row.isExtinct),
+                    isSbc: Boolean(row.isSbc),
+                    isObjective: Boolean(row.isObjective),
+                    sourceTag: row.sourceTag,
+                    updatedAt: row.updatedAt || 0,
+                    platform: row.platform === "pc" ? "pc" : "console"
+                  });
+                }
               }
+              resolve();
+            };
+            req.onerror = () => resolve();
+          } catch {
+            resolve();
+          }
+        }),
+        this.hydrateR2FromDb(db, this.platform)
+      ]);
+    }
+    hydrateR2FromDb(db, platform) {
+      return new Promise((resolve) => {
+        try {
+          if (!db.objectStoreNames.contains(R2_SNAPSHOT_STORE_NAME)) {
+            resolve();
+            return;
+          }
+          const tx = db.transaction(R2_SNAPSHOT_STORE_NAME, "readonly");
+          const req = tx.objectStore(R2_SNAPSHOT_STORE_NAME).get(`27-${platform}`);
+          req.onsuccess = () => {
+            const snap = req.result;
+            if (snap && Array.isArray(snap.d) && Array.isArray(snap.p) && Array.isArray(snap.s)) {
+              this.populateR2Map(snap.id0, snap.d, snap.p, snap.s, platform, snap.updatedAt || 0);
+              if (this.r2PriceMap.size > 0) this.emitUpdate();
             }
             resolve();
           };
@@ -3745,28 +3864,192 @@
         }
       });
     }
-    openDb() {
-      if (this.dbPromise) return this.dbPromise;
-      if (typeof indexedDB === "undefined") {
-        this.dbPromise = Promise.resolve(null);
-        return this.dbPromise;
+    populateR2Map(id0, d, p, s, platform, updatedAt) {
+      const ids = decodeFutggDeltaIds({ id0, d });
+      if (ids.length === 0 || p.length !== ids.length || s.length !== ids.length) {
+        return 0;
       }
-      this.dbPromise = new Promise((resolve) => {
+      const next = /* @__PURE__ */ new Map();
+      for (let i = 0; i < ids.length; i++) {
+        const defId = ids[i];
+        const rawPrice = Number(p[i] ?? 0);
+        const status = Number(s[i] ?? 0);
+        const isSbc = status === 1;
+        const isObjective = status === 2;
+        const isExtinct = status === 4 && rawPrice <= 0;
+        next.set(defId, {
+          price: rawPrice > 0 ? Math.round(rawPrice) : null,
+          isExtinct,
+          isSbc,
+          isObjective
+        });
+      }
+      this.r2PriceMap = next;
+      this.r2Platform = platform;
+      this.r2UpdatedAt = updatedAt;
+      return next.size;
+    }
+    /**
+     * Loads a delta-encoded FUT.GG R2 catalog directly into memory and notifies listeners.
+     */
+    loadR2Data(id0, d, p, s, platform = this.platform, updatedAt = Date.now()) {
+      const loaded = this.populateR2Map(id0, d, p, s, platform, updatedAt);
+      if (loaded > 0) this.emitUpdate();
+      return loaded;
+    }
+    persistR2Snapshot(snap) {
+      openEnhancerDb().then((db) => {
+        if (!db || !db.objectStoreNames.contains(R2_SNAPSHOT_STORE_NAME)) return;
         try {
-          const req = indexedDB.open(PRICE_DB_NAME, 1);
-          req.onupgradeneeded = () => {
-            const db = req.result;
-            if (!db.objectStoreNames.contains(PRICE_STORE_NAME)) {
-              db.createObjectStore(PRICE_STORE_NAME, { keyPath: "definitionId" });
-            }
-          };
-          req.onsuccess = () => resolve(req.result);
-          req.onerror = () => resolve(null);
+          const tx = db.transaction(R2_SNAPSHOT_STORE_NAME, "readwrite");
+          tx.objectStore(R2_SNAPSHOT_STORE_NAME).put(snap);
         } catch {
-          resolve(null);
         }
       });
-      return this.dbPromise;
+    }
+    /**
+     * Downloads the full FUT.GG public Cloudflare R2 price catalog (~20,800 FC 27 cards) in 3 small
+     * static JSON requests (same public CDN used by PaleTools — zero Cloudflare challenge).
+     */
+    async syncFromFutggR2(forceRefresh = false) {
+      const targetPlatform = this.platform;
+      if (!forceRefresh && this.r2Platform === targetPlatform && this.r2PriceMap.size > 0 && Date.now() - this.r2UpdatedAt < R2_PRICE_TTL_MS) {
+        return {
+          loaded: this.r2PriceMap.size,
+          platform: targetPlatform,
+          fromCache: true,
+          updatedAt: this.r2UpdatedAt
+        };
+      }
+      if (this.inFlightR2Sync && !forceRefresh) {
+        return this.inFlightR2Sync;
+      }
+      const run = (async () => {
+        try {
+          const manifest = await this.fetcher(`${FUTGG_R2_BASE}/manifest.json`, 8e3);
+          if (!manifest || manifest._version === void 0) {
+            return {
+              loaded: this.r2PriceMap.size,
+              platform: targetPlatform,
+              fromCache: false,
+              updatedAt: this.r2UpdatedAt,
+              error: "\u7121\u6CD5\u8B80\u53D6 FUT.GG R2 manifest\uFF08\u8ACB\u78BA\u8A8D\u64F4\u5145\u5957\u4EF6\u5DF2\u5141\u8A31\u9023\u7DDA r2.fut.gg\uFF09"
+            };
+          }
+          const version = String(manifest._version);
+          const indexKey = "player-prices-index";
+          const dynKey = targetPlatform === "pc" ? "player-prices-pc-dyn" : "player-prices-ps5-dyn";
+          const indexHash = manifest[indexKey];
+          const dynHash = manifest[dynKey];
+          if (typeof indexHash !== "string" || typeof dynHash !== "string") {
+            return {
+              loaded: this.r2PriceMap.size,
+              platform: targetPlatform,
+              fromCache: false,
+              updatedAt: this.r2UpdatedAt,
+              error: `FUT.GG R2 manifest \u7F3A\u5C11 ${dynKey}`
+            };
+          }
+          const [indexFile, dynFile] = await Promise.all([
+            this.fetcher(
+              `${FUTGG_R2_BASE}/${indexKey}.v${version}.${indexHash}.json`,
+              12e3
+            ),
+            this.fetcher(
+              `${FUTGG_R2_BASE}/${dynKey}.v${version}.${dynHash}.json`,
+              12e3
+            )
+          ]);
+          if (!indexFile || !dynFile || !Array.isArray(dynFile.p) || !Array.isArray(dynFile.s)) {
+            return {
+              loaded: this.r2PriceMap.size,
+              platform: targetPlatform,
+              fromCache: false,
+              updatedAt: this.r2UpdatedAt,
+              error: "FUT.GG R2 \u50F9\u683C\u6A94\u4E0B\u8F09\u5931\u6557"
+            };
+          }
+          const now = Date.now();
+          const loaded = this.populateR2Map(
+            indexFile.id0,
+            indexFile.d,
+            dynFile.p,
+            dynFile.s,
+            targetPlatform,
+            now
+          );
+          if (loaded === 0) {
+            return {
+              loaded: 0,
+              platform: targetPlatform,
+              fromCache: false,
+              updatedAt: this.r2UpdatedAt,
+              error: "FUT.GG R2 \u50F9\u683C\u7D22\u5F15\u9577\u5EA6\u4E0D\u4E00\u81F4"
+            };
+          }
+          this.persistR2Snapshot({
+            key: `27-${targetPlatform}`,
+            platform: targetPlatform,
+            updatedAt: now,
+            id0: indexFile.id0,
+            d: indexFile.d,
+            p: dynFile.p,
+            s: dynFile.s
+          });
+          this.emitUpdate();
+          return {
+            loaded,
+            platform: targetPlatform,
+            fromCache: false,
+            updatedAt: now
+          };
+        } catch (err) {
+          return {
+            loaded: this.r2PriceMap.size,
+            platform: targetPlatform,
+            fromCache: false,
+            updatedAt: this.r2UpdatedAt,
+            error: String(err)
+          };
+        }
+      })();
+      this.inFlightR2Sync = run;
+      try {
+        return await run;
+      } finally {
+        if (this.inFlightR2Sync === run) {
+          this.inFlightR2Sync = null;
+        }
+      }
+    }
+    /**
+     * Injects real FUT.GG R2 market prices (and SBC/OBJ flags) onto an inventory array in < 1ms
+     * so SBC solvers, Fodder Analyzer, and price protection locks all use live market values.
+     */
+    applyPricesToItems(items) {
+      let applied = 0;
+      for (const item of items) {
+        const r2 = this.r2PriceMap.get(item.definitionId);
+        if (r2) {
+          if (r2.price !== null && r2.price > 0) {
+            item.marketPrice = r2.price;
+            applied += 1;
+          }
+          item.isExtinct = r2.isExtinct;
+          if (item.sourceTag === "UT") {
+            if (r2.isSbc) item.sourceTag = "SBC";
+            else if (r2.isObjective) item.sourceTag = "OBJ";
+          }
+          continue;
+        }
+        const cached = this.getCachedPrice(item.definitionId);
+        if (cached && cached.price > 0) {
+          item.marketPrice = cached.price;
+          if (cached.isExtinct) item.isExtinct = true;
+          applied += 1;
+        }
+      }
+      return applied;
     }
     loadFromLocalStorage() {
       const raw = safeLocalStorageGet(PRICE_LS_KEY);
@@ -3793,7 +4076,7 @@
         safeLocalStorageSet(PRICE_LS_KEY, JSON.stringify(serialized));
       } catch {
       }
-      this.openDb().then((db) => {
+      openEnhancerDb().then((db) => {
         if (!db) return;
         try {
           const tx = db.transaction(PRICE_STORE_NAME, "readwrite");
@@ -3809,39 +4092,95 @@
       return entry;
     }
     getDisplayPrice(item) {
+      const r2 = this.r2PriceMap.get(item.definitionId);
+      if (r2) {
+        if (r2.price !== null && r2.price > 0) {
+          return {
+            price: r2.price,
+            isExtinct: r2.isExtinct,
+            isEstimated: false,
+            isSbc: r2.isSbc,
+            isObjective: r2.isObjective,
+            source: "futgg_r2"
+          };
+        }
+        if (r2.isExtinct) {
+          return {
+            price: estimateFodderFloorPrice(item.rating, item.quality, item.isSpecial),
+            isExtinct: true,
+            isEstimated: false,
+            isSbc: r2.isSbc,
+            isObjective: r2.isObjective,
+            source: "futgg_r2"
+          };
+        }
+      }
       const cached = this.getCachedPrice(item.definitionId);
-      if (cached) {
+      if (cached && cached.platform === this.platform) {
         return {
           price: cached.price,
           isExtinct: Boolean(cached.isExtinct),
-          isEstimated: false
+          isEstimated: false,
+          isSbc: cached.isSbc,
+          isObjective: cached.isObjective,
+          source: "cache"
         };
       }
       if (item.marketPrice !== null && item.marketPrice > 0) {
         return {
           price: item.marketPrice,
           isExtinct: Boolean(item.isExtinct),
-          isEstimated: false
+          isEstimated: false,
+          isSbc: r2?.isSbc,
+          isObjective: r2?.isObjective,
+          source: "item"
         };
       }
       return {
         price: estimateFodderFloorPrice(item.rating, item.quality, item.isSpecial),
         isExtinct: Boolean(item.isExtinct),
-        isEstimated: true
+        isEstimated: true,
+        isSbc: r2?.isSbc,
+        isObjective: r2?.isObjective,
+        source: "estimated"
       };
     }
     /**
-     * Optional remote price lookup via GM_xmlhttpRequest (Tampermonkey) or fetch (if CORS allowed).
-     * Always gracefully falls back to local cache / fodder floor with zero thrown errors.
+     * Optional per-card price lookup fallback (uses R2 catalog first, then per-card FUT.GG API).
      */
     async fetchPriceIfNeeded(item, allowNetwork = true) {
+      const r2 = this.r2PriceMap.get(item.definitionId);
+      if (r2 && r2.price && r2.price > 0) {
+        return {
+          price: r2.price,
+          isExtinct: r2.isExtinct,
+          isSbc: r2.isSbc,
+          isObjective: r2.isObjective,
+          updatedAt: this.r2UpdatedAt || Date.now(),
+          platform: this.platform
+        };
+      }
       const cached = this.getCachedPrice(item.definitionId);
-      if (cached) return cached;
+      if (cached && cached.platform === this.platform) return cached;
       if (!allowNetwork) return null;
+      if (this.r2PriceMap.size === 0) {
+        await this.syncFromFutggR2(false);
+        const afterR2 = this.r2PriceMap.get(item.definitionId);
+        if (afterR2 && afterR2.price && afterR2.price > 0) {
+          return {
+            price: afterR2.price,
+            isExtinct: afterR2.isExtinct,
+            isSbc: afterR2.isSbc,
+            isObjective: afterR2.isObjective,
+            updatedAt: this.r2UpdatedAt || Date.now(),
+            platform: this.platform
+          };
+        }
+      }
       const url = `https://www.fut.gg/api/fut/player-prices/27/?ids=${encodeURIComponent(
         String(item.definitionId)
       )}`;
-      const payload = await httpGetJson(url, 4500);
+      const payload = await this.fetcher(url, 4500);
       const row = payload?.data?.find((d) => Number(d.eaId) === item.definitionId);
       if (!row) return null;
       const rawPrice = this.platform === "pc" ? row.pcPrice ?? row.price : row.price;
@@ -3854,6 +4193,423 @@
       };
       this.persistEntry(item.definitionId, entry);
       return entry;
+    }
+  };
+  var META_LS_KEY = "fc27_enhancer_meta_v1";
+  var META_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1e3;
+  var META_NEGATIVE_TTL_MS = 24 * 60 * 60 * 1e3;
+  var EASYSBC_API_PRIMARY = "https://api-fc27.easysbc.io";
+  var EASYSBC_API_FALLBACK = "https://api.easysbc.io";
+  var EASYSBC_HEADERS = {
+    Platform: "Playstation",
+    Origin: "https://www.easysbc.io",
+    Referer: "https://www.easysbc.io/"
+  };
+  var ES_CHEM_STYLE_NAMES = {
+    250: "Basic",
+    251: "Sniper",
+    252: "Finisher",
+    253: "Deadeye",
+    254: "Marksman",
+    255: "Hawk",
+    256: "Artist",
+    257: "Architect",
+    258: "Powerhouse",
+    259: "Maestro",
+    260: "Engine",
+    261: "Sentinel",
+    262: "Guardian",
+    263: "Gladiator",
+    264: "Backbone",
+    265: "Anchor",
+    266: "Hunter",
+    267: "Catalyst",
+    268: "Shadow",
+    269: "GK Wall",
+    270: "GK Shield",
+    271: "GK Cat",
+    272: "GK Glove",
+    273: "GK Basic"
+  };
+  var ES_ROLE_NAMES = {
+    1: "GK Goalkeeper",
+    2: "GK Sweeper Keeper",
+    3: "RB Fullback",
+    4: "RB Falseback",
+    5: "RB Wingback",
+    6: "RB Attacking Wingback",
+    7: "LB Fullback",
+    8: "LB Falseback",
+    9: "LB Wingback",
+    10: "LB Attacking Wingback",
+    11: "CB Defender",
+    12: "CB Stopper",
+    13: "CB Ball-Playing Defender",
+    14: "CDM Holding",
+    15: "CDM Centre-Half",
+    16: "CDM Deep-Lying Playmaker",
+    17: "CDM Wide Half",
+    18: "CM Box to Box",
+    19: "CM Holding",
+    20: "CM Deep-Lying Playmaker",
+    21: "CM Playmaker",
+    22: "CM Half-Winger",
+    23: "RM Winger",
+    24: "RM Wide Midfielder",
+    25: "RM Wide Playmaker",
+    26: "RM Inside Forward",
+    27: "LM Winger",
+    28: "LM Wide Midfielder",
+    29: "LM Wide Playmaker",
+    30: "LM Inside Forward",
+    31: "CAM Playmaker",
+    32: "CAM Shadow Striker",
+    33: "CAM Half Winger",
+    34: "CAM Classic 10",
+    35: "RW Winger",
+    36: "RW Inside Forward",
+    37: "RW Wide Playmaker",
+    38: "LW Winger",
+    39: "LW Inside Forward",
+    40: "LW Wide Playmaker",
+    41: "ST Advanced Forward",
+    42: "ST Poacher",
+    43: "ST False 9",
+    44: "ST Target Forward",
+    45: "GK Ball Playing Keeper",
+    46: "RB Inverted Wingback",
+    47: "LB Inverted Wingback",
+    48: "CB Wide Back",
+    49: "CDM Box Crasher"
+  };
+  var DEFAULT_ES_ROLE_BY_POS = {
+    GK: 1,
+    RB: 3,
+    RWB: 5,
+    LB: 7,
+    LWB: 9,
+    CB: 11,
+    CDM: 14,
+    CM: 18,
+    RM: 23,
+    LM: 27,
+    CAM: 31,
+    RW: 36,
+    LW: 39,
+    ST: 41,
+    CF: 41
+  };
+  function mapEasySBCScoreToTier(score) {
+    if (score >= 90) return { tier: "S", displayTier: "S" };
+    if (score >= 86) return { tier: "A", displayTier: "A+" };
+    if (score >= 82) return { tier: "A", displayTier: "A" };
+    if (score >= 78) return { tier: "B", displayTier: "B+" };
+    if (score >= 74) return { tier: "B", displayTier: "B" };
+    if (score >= 68) return { tier: "C", displayTier: "C" };
+    if (score >= 62) return { tier: "D", displayTier: "D" };
+    return { tier: "E", displayTier: "E" };
+  }
+  function parseEasySBCPlayerResponse(definitionId, payload) {
+    if (!payload || typeof payload !== "object") return null;
+    const root = payload;
+    const data = root.data && typeof root.data === "object" ? root.data : root;
+    const rawRows = Array.isArray(data.metaRatings) ? data.metaRatings : Array.isArray(root.metaRatings) ? root.metaRatings : [];
+    const validRows = rawRows.filter(
+      (r) => r && typeof r.metaRating === "number" && Number.isFinite(r.metaRating) && r.metaRating > 0
+    );
+    if (validRows.length > 0) {
+      const chem3Rows = validRows.filter((r) => r.chemistry === 3);
+      const pool = chem3Rows.length > 0 ? chem3Rows : validRows;
+      let best = pool[0];
+      for (const row of pool) {
+        if ((row.metaRating ?? 0) > (best.metaRating ?? 0)) {
+          best = row;
+        }
+      }
+      const chem0Rows = validRows.filter((r) => r.chemistry === 0);
+      let bestSub = null;
+      for (const row of chem0Rows) {
+        if (!bestSub || (row.metaRating ?? 0) > (bestSub.metaRating ?? 0)) {
+          bestSub = row;
+        }
+      }
+      const score = Math.round((best.metaRating ?? 0) * 10) / 10;
+      const subScore = bestSub && typeof bestSub.metaRating === "number" ? Math.round(bestSub.metaRating * 10) / 10 : void 0;
+      const roleId = Number(best.playerRoleId ?? data.bestPlayerRoleId ?? 0);
+      const chemId = Number(best.chemstyleId ?? 0);
+      const { tier, displayTier } = mapEasySBCScoreToTier(score);
+      return {
+        definitionId,
+        score,
+        subScore,
+        tier,
+        displayTier,
+        bestRole: roleId > 0 ? ES_ROLE_NAMES[roleId] : void 0,
+        bestChemStyle: chemId > 0 ? ES_CHEM_STYLE_NAMES[chemId] : void 0,
+        source: "easysbc",
+        updatedAt: Date.now()
+      };
+    }
+    const scalar = Number(
+      data.bestMetaRating ?? data.metaRating ?? root.bestMetaRating ?? root.metaRating ?? 0
+    );
+    if (Number.isFinite(scalar) && scalar > 0 && scalar <= 99.9) {
+      const score = Math.round(scalar * 10) / 10;
+      const roleId = Number(data.bestPlayerRoleId ?? root.bestPlayerRoleId ?? 0);
+      const { tier, displayTier } = mapEasySBCScoreToTier(score);
+      return {
+        definitionId,
+        score,
+        tier,
+        displayTier,
+        bestRole: roleId > 0 ? ES_ROLE_NAMES[roleId] : void 0,
+        source: "easysbc",
+        updatedAt: Date.now()
+      };
+    }
+    return null;
+  }
+  var MetaRatingService = class {
+    constructor(options = {}) {
+      __publicField(this, "memoryCache", /* @__PURE__ */ new Map());
+      __publicField(this, "queuedIds", /* @__PURE__ */ new Set());
+      __publicField(this, "queue", []);
+      __publicField(this, "draining", false);
+      __publicField(this, "initialized", false);
+      __publicField(this, "updateListeners", /* @__PURE__ */ new Set());
+      __publicField(this, "fetcher");
+      __publicField(this, "minIntervalMs");
+      this.fetcher = options.fetcher ?? httpGetJson;
+      this.minIntervalMs = options.minIntervalMs ?? 180;
+    }
+    onUpdate(cb) {
+      this.updateListeners.add(cb);
+      return () => this.updateListeners.delete(cb);
+    }
+    emitUpdate(definitionId, entry) {
+      for (const cb of Array.from(this.updateListeners)) {
+        try {
+          cb(definitionId, entry);
+        } catch {
+        }
+      }
+    }
+    async init() {
+      if (this.initialized) return;
+      this.initialized = true;
+      this.loadFromLocalStorage();
+      const db = await openEnhancerDb();
+      if (!db || !db.objectStoreNames.contains(META_RATING_STORE_NAME)) return;
+      await new Promise((resolve) => {
+        try {
+          const tx = db.transaction(META_RATING_STORE_NAME, "readonly");
+          const req = tx.objectStore(META_RATING_STORE_NAME).getAll();
+          req.onsuccess = () => {
+            const rows = Array.isArray(req.result) ? req.result : [];
+            const now = Date.now();
+            for (const row of rows) {
+              if (!row || typeof row.definitionId !== "number") continue;
+              const ttl = row.notFound ? META_NEGATIVE_TTL_MS : META_CACHE_TTL_MS;
+              if (now - (row.updatedAt || 0) <= ttl) {
+                this.memoryCache.set(row.definitionId, row);
+              }
+            }
+            resolve();
+          };
+          req.onerror = () => resolve();
+        } catch {
+          resolve();
+        }
+      });
+    }
+    loadFromLocalStorage() {
+      const raw = safeLocalStorageGet(META_LS_KEY);
+      if (!raw) return;
+      try {
+        const parsed = JSON.parse(raw);
+        const now = Date.now();
+        for (const [defId, entry] of Object.entries(parsed)) {
+          if (!entry || typeof entry.updatedAt !== "number") continue;
+          const ttl = entry.notFound ? META_NEGATIVE_TTL_MS : META_CACHE_TTL_MS;
+          if (now - entry.updatedAt <= ttl) {
+            this.memoryCache.set(Number(defId), entry);
+          }
+        }
+      } catch {
+      }
+    }
+    persistEntry(entry) {
+      this.memoryCache.set(entry.definitionId, entry);
+      try {
+        const serialized = {};
+        let count = 0;
+        for (const [k, v] of this.memoryCache.entries()) {
+          if (v.notFound) continue;
+          if (count++ >= 1200) break;
+          serialized[String(k)] = v;
+        }
+        safeLocalStorageSet(META_LS_KEY, JSON.stringify(serialized));
+      } catch {
+      }
+      openEnhancerDb().then((db) => {
+        if (!db || !db.objectStoreNames.contains(META_RATING_STORE_NAME)) return;
+        try {
+          const tx = db.transaction(META_RATING_STORE_NAME, "readwrite");
+          tx.objectStore(META_RATING_STORE_NAME).put(entry);
+        } catch {
+        }
+      });
+    }
+    getCachedRating(definitionId) {
+      const entry = this.memoryCache.get(definitionId);
+      if (!entry) return null;
+      const ttl = entry.notFound ? META_NEGATIVE_TTL_MS : META_CACHE_TTL_MS;
+      if (Date.now() - entry.updatedAt > ttl) {
+        this.memoryCache.delete(definitionId);
+        return null;
+      }
+      return entry;
+    }
+    getDisplayMeta(item) {
+      const cached = this.getCachedRating(item.definitionId);
+      if (cached && !cached.notFound && cached.score > 0) {
+        return {
+          tier: cached.tier,
+          displayTier: cached.displayTier,
+          score: cached.score,
+          subScore: cached.subScore,
+          bestRole: cached.bestRole,
+          bestChemStyle: cached.bestChemStyle,
+          source: "easysbc",
+          isEstimated: false
+        };
+      }
+      const local = computeMetaBadge(item);
+      return {
+        tier: local.tier,
+        displayTier: local.tier,
+        score: local.score,
+        source: "local",
+        isEstimated: true
+      };
+    }
+    shouldAutoFetch(item) {
+      if (!item || item.definitionId <= 0 || item.concept) return false;
+      if (item.rating < 78 && !item.isSpecial && !item.isIcon && !item.isHero && item.rarityId === 0) {
+        return false;
+      }
+      return true;
+    }
+    enqueueFetch(item, allowNetwork = true) {
+      if (!allowNetwork || !this.shouldAutoFetch(item)) return;
+      const defId = item.definitionId;
+      if (this.getCachedRating(defId) !== null) return;
+      if (this.queuedIds.has(defId)) return;
+      this.queuedIds.add(defId);
+      this.queue.push({
+        definitionId: defId,
+        preferredPosition: (item.preferredPosition || "CM").toUpperCase()
+      });
+      if (!this.draining) {
+        void this.drainQueue();
+      }
+    }
+    async fetchOne(definitionId, preferredPosition = "CM") {
+      const existing = this.getCachedRating(definitionId);
+      if (existing) return existing.notFound ? null : existing;
+      const pos = preferredPosition.toUpperCase();
+      const roleId = DEFAULT_ES_ROLE_BY_POS[pos] ?? 18;
+      const urls = [
+        `${EASYSBC_API_PRIMARY}/players/${encodeURIComponent(String(definitionId))}?expanded=false`,
+        `${EASYSBC_API_PRIMARY}/players/${encodeURIComponent(
+          String(definitionId)
+        )}?player-role-id=${roleId}&expanded=false`,
+        `${EASYSBC_API_FALLBACK}/players/${encodeURIComponent(
+          String(definitionId)
+        )}?player-role-id=${roleId}&expanded=false`
+      ];
+      for (const url of urls) {
+        const payload = await this.fetcher(url, 7e3, EASYSBC_HEADERS);
+        const parsed = parseEasySBCPlayerResponse(definitionId, payload);
+        if (parsed) {
+          this.persistEntry(parsed);
+          this.emitUpdate(definitionId, parsed);
+          return parsed;
+        }
+      }
+      const miss = {
+        definitionId,
+        score: 0,
+        tier: "E",
+        displayTier: "E",
+        source: "easysbc",
+        updatedAt: Date.now(),
+        notFound: true
+      };
+      this.persistEntry(miss);
+      return null;
+    }
+    /**
+     * Stores a pre-parsed EasySBC rating in the 7-day local cache and notifies card observers.
+     */
+    setCachedRating(entry) {
+      this.persistEntry(entry);
+      this.emitUpdate(entry.definitionId, entry);
+    }
+    async drainQueue() {
+      if (this.draining) return;
+      this.draining = true;
+      try {
+        while (this.queue.length > 0) {
+          const next = this.queue.shift();
+          try {
+            await this.fetchOne(next.definitionId, next.preferredPosition);
+          } catch {
+          } finally {
+            this.queuedIds.delete(next.definitionId);
+          }
+          if (this.queue.length > 0 && this.minIntervalMs > 0) {
+            await new Promise((r) => setTimeout(r, this.minIntervalMs));
+          }
+        }
+      } finally {
+        this.draining = false;
+      }
+    }
+    async clearCache() {
+      this.memoryCache.clear();
+      this.queue.length = 0;
+      this.queuedIds.clear();
+      safeLocalStorageSet(META_LS_KEY, "{}");
+      const db = await openEnhancerDb();
+      if (!db || !db.objectStoreNames.contains(META_RATING_STORE_NAME)) return;
+      await new Promise((resolve) => {
+        try {
+          const tx = db.transaction(META_RATING_STORE_NAME, "readwrite");
+          const req = tx.objectStore(META_RATING_STORE_NAME).clear();
+          req.onsuccess = () => resolve();
+          req.onerror = () => resolve();
+        } catch {
+          resolve();
+        }
+      });
+    }
+    getStats() {
+      let cachedCount = 0;
+      let negativeCount = 0;
+      const now = Date.now();
+      for (const entry of this.memoryCache.values()) {
+        const ttl = entry.notFound ? META_NEGATIVE_TTL_MS : META_CACHE_TTL_MS;
+        if (now - entry.updatedAt > ttl) continue;
+        if (entry.notFound) negativeCount += 1;
+        else cachedCount += 1;
+      }
+      return {
+        cachedCount,
+        negativeCount,
+        pendingCount: this.queue.length,
+        draining: this.draining
+      };
     }
   };
   function computeMetaBadge(item) {
@@ -3951,11 +4707,14 @@
       };
     }
     if (item.rarityId === 1 && !item.isSpecial) {
-      return {
-        label: "\u2605RARE",
-        title: item.rarityName || "\u7A00\u6709\u5361 (Rare)",
-        variant: "rare"
-      };
+      if (item.holographic !== "none") {
+        return {
+          label: item.holographic === "pristine" ? "HOLO\u2605" : "HOLO",
+          title: `\u5168\u606F\u7A00\u6709\u5361 (${item.holographic})`,
+          variant: "special"
+        };
+      }
+      return { label: "\u2605RARE", title: item.rarityName || "\u7A00\u6709\u5361 (Rare)", variant: "rare" };
     }
     if (item.sourceTag === "EVO") {
       return { label: "EVO", title: item.rarityName || "Evolution \u9032\u5316\u5361", variant: "special" };
@@ -3974,6 +4733,22 @@
       variant: "special"
     };
   }
+  function buildMetaBadgeTooltip(item, meta) {
+    if (meta.source === "easysbc" && !meta.isEstimated) {
+      const lines = [`EasySBC \u6B0A\u5A01 Meta \u8A55\u5206\uFF1A${meta.score.toFixed(1)} (${meta.displayTier})`];
+      if (meta.bestRole) lines.push(`\u6700\u4F73\u4F4D\u7F6E\u89D2\u8272\uFF1A${meta.bestRole}`);
+      if (meta.bestChemStyle) lines.push(`\u5EFA\u8B70\u5316\u5B78\u98A8\u683C\uFF1A${meta.bestChemStyle}`);
+      if (typeof meta.subScore === "number") lines.push(`\u5F8C\u5099\uFF080 Chem\uFF09\uFF1A${meta.subScore.toFixed(1)}`);
+      lines.push("\u4F86\u6E90\uFF1AEasySBC\uFF08\u5DF2\u672C\u5730\u5FEB\u53D6 7 \u65E5\uFF09");
+      return lines.join("\n");
+    }
+    const pos = (item.preferredPosition || "CM").toUpperCase();
+    return [
+      `\u672C\u5730\u4F30\u7B97 Meta\uFF1A${meta.score} \u5206 (${meta.tier})`,
+      `\u4F4D\u7F6E\uFF1A${pos} \xB7 SM ${item.stats.skillMoves}\u2605 / WF ${item.stats.weakFoot}\u2605 \xB7 PS+ ${item.stats.playStylesPlusCount}`,
+      "\u4F86\u6E90\uFF1A\u672C\u5730\u52A0\u6B0A\u4F30\u7B97\uFF08\u672A\u547D\u4E2D EasySBC \u5FEB\u53D6\uFF09"
+    ].join("\n");
+  }
   function decorateCardElement(rootEl, item, ctx) {
     if (!rootEl) return;
     const existingLayer = rootEl.querySelector(":scope > .fc27e-card-overlay");
@@ -3987,12 +4762,25 @@
       rootEl.style.position = "relative";
     }
     const locked = ctx.lockManager.isLocked(item);
-    const { tier } = computeMetaBadge(item);
+    const meta = ctx.metaRatingService ? ctx.metaRatingService.getDisplayMeta(item) : (() => {
+      const local = computeMetaBadge(item);
+      return {
+        tier: local.tier,
+        displayTier: local.tier,
+        score: local.score,
+        source: "local",
+        isEstimated: true
+      };
+    })();
+    if (ctx.metaRatingService && ctx.allowExternalMetaFetch && meta.isEstimated) {
+      ctx.metaRatingService.enqueueFetch(item, true);
+    }
     const rarityBadge = getNonCommonRarityBadge(item);
     const priceInfo = ctx.priceService.getDisplayPrice(item);
     const isPrecious = priceInfo.price >= ctx.preciousThreshold && ctx.preciousThreshold > 0;
     const priceText = formatCompactPrice(priceInfo.price, priceInfo.isExtinct);
-    const tagText = SOURCE_TAG_LABELS[item.sourceTag] ?? item.sourceTag;
+    const effectiveSourceTag = item.sourceTag === "UT" && priceInfo.isSbc ? "SBC" : item.sourceTag === "UT" && priceInfo.isObjective ? "OBJ" : item.sourceTag;
+    const tagText = SOURCE_TAG_LABELS[effectiveSourceTag] ?? effectiveSourceTag;
     let overlay = existingLayer;
     if (!overlay) {
       overlay = document.createElement("div");
@@ -4017,8 +4805,10 @@
     rootEl.dataset.tradeable = item.isTradeable ? "true" : "false";
     rootEl.dataset.nonCommon = rarityBadge ? "true" : "false";
     const metaEl = overlay.querySelector(".fc27e-meta-badge");
-    metaEl.textContent = tier;
-    metaEl.className = `fc27e-meta-badge fc27e-meta-${tier.toLowerCase()}`;
+    metaEl.textContent = meta.source === "easysbc" && !meta.isEstimated ? `${meta.displayTier} ${Math.round(meta.score)}` : `~${meta.tier}`;
+    metaEl.title = buildMetaBadgeTooltip(item, meta);
+    metaEl.dataset.metaSource = meta.source;
+    metaEl.className = `fc27e-meta-badge fc27e-meta-${meta.tier.toLowerCase()}${meta.source === "easysbc" && !meta.isEstimated ? " is-verified" : ""}`;
     let rarityEl = overlay.querySelector(".fc27e-rarity-badge");
     if (!rarityEl) {
       rarityEl = document.createElement("span");
@@ -4058,17 +4848,18 @@
       utEl.className = "fc27e-ut-badge is-ut";
     }
     const tagEl = overlay.querySelector(".fc27e-source-tag");
-    const showOriginTag = item.sourceTag !== "UT" && item.sourceTag !== "TRD";
+    const showOriginTag = effectiveSourceTag !== "UT" && effectiveSourceTag !== "TRD";
     if (showOriginTag) {
       tagEl.style.display = "";
       tagEl.textContent = tagText;
-      tagEl.className = `fc27e-source-tag fc27e-tag-${item.sourceTag.toLowerCase()}`;
+      tagEl.className = `fc27e-source-tag fc27e-tag-${effectiveSourceTag.toLowerCase()}`;
     } else {
       tagEl.style.display = "none";
       tagEl.textContent = "";
     }
     const priceEl = overlay.querySelector(".fc27e-price-val");
     priceEl.textContent = priceInfo.isEstimated ? `~${priceText}` : priceText;
+    priceEl.title = priceInfo.source === "futgg_r2" ? `FUT.GG \u5BE6\u6642\u5E02\u50F9 (${ctx.priceService.getPlatform() === "pc" ? "PC" : "PS5/Console"})\uFF1A${priceInfo.isExtinct ? "\u7D55\u7248 (EXT)" : `${priceInfo.price.toLocaleString()} \u91D1\u5E63`}` : priceInfo.isEstimated ? "\u672C\u5730\u80A5\u6599\u5E95\u50F9\u4F30\u7B97\uFF08\u53EF\u55BA\u300C\u958B\u5305 & \u8A2D\u5B9A\u300D\u8F09\u5165 FUT.GG \u5168\u5EAB\u5BE6\u6642\u5E02\u50F9\uFF09" : `\u53C3\u8003\u5E02\u50F9\uFF1A${priceInfo.price.toLocaleString()} \u91D1\u5E63`;
   }
 
   // src/core/protection.ts
@@ -5760,7 +6551,7 @@
   }
 
   // src/types.ts
-  var PLUGIN_VERSION = "1.3.5";
+  var PLUGIN_VERSION = "1.4.0";
   var REPO_HOMEPAGE_URL = "https://github.com/xsonwong/fc27-companion-enhancer";
   var USERSCRIPT_DOWNLOAD_URL = "https://raw.githubusercontent.com/xsonwong/fc27-companion-enhancer/main/dist/fc27-companion-enhancer.user.js";
   var DEFAULT_SETTINGS = {
@@ -5776,6 +6567,8 @@
     showCardBadges: true,
     enableKeyboardShortcuts: true,
     autoFetchPrices: true,
+    autoFetchMetaRatings: true,
+    pricePlatform: "console",
     autoRefreshPool: true,
     preferStorageAndDuplicates: true,
     solverMaxIterations: 5e3,
@@ -7162,6 +7955,8 @@
       __publicField(this, "lastPackBarEventType", "");
       __publicField(this, "lastPackBarActAt", 0);
       __publicField(this, "unsubscribeLock", null);
+      __publicField(this, "unsubscribePrices", null);
+      __publicField(this, "unsubscribeMeta", null);
       __publicField(this, "decoratedCards", /* @__PURE__ */ new WeakMap());
       __publicField(this, "decoratedSbcTiles", /* @__PURE__ */ new WeakMap());
       __publicField(this, "fodderRarityFilter", "standard_gsb");
@@ -7238,6 +8033,29 @@
           void this.renderDrawer();
         }
       });
+      this.unsubscribePrices = this.deps.priceService.onUpdate(() => {
+        if (this.lastSolvePool.length > 0) {
+          this.deps.priceService.applyPricesToItems(this.lastSolvePool);
+        }
+        this.redecorateVisibleCards();
+        if (this.isOpen && this.activeTab === "pack") {
+          const activeEl = document.activeElement;
+          const editingInput = activeEl && (activeEl.tagName === "INPUT" || activeEl.tagName === "TEXTAREA");
+          if (!editingInput) {
+            void this.renderDrawer();
+          }
+        }
+      });
+      this.unsubscribeMeta = this.deps.metaRatingService?.onUpdate((definitionId) => {
+        this.redecorateCardsByDefId(definitionId);
+        if (this.isOpen && this.activeTab === "pack") {
+          const activeEl = document.activeElement;
+          const editingInput = activeEl && (activeEl.tagName === "INPUT" || activeEl.tagName === "TEXTAREA");
+          if (!editingInput) {
+            void this.renderDrawer();
+          }
+        }
+      }) ?? null;
       this.keyHandler = (e) => {
         if (!this.deps.settings.enableKeyboardShortcuts) return;
         if (!e.altKey) return;
@@ -7307,6 +8125,10 @@
       }
       this.unsubscribeLock?.();
       this.unsubscribeLock = null;
+      this.unsubscribePrices?.();
+      this.unsubscribePrices = null;
+      this.unsubscribeMeta?.();
+      this.unsubscribeMeta = null;
       this.fab = null;
       this.drawer = null;
     }
@@ -7655,7 +8477,7 @@
           }
           return unassigned;
         }
-        const inventory = await this.deps.bridge.getAllInventory((p) => {
+        const inventory = await this.fetchEnrichedInventory((p) => {
           if (!this.busy && this.mounted) {
             this.handleInventoryProgress(p);
           }
@@ -7722,21 +8544,37 @@
         autoRefreshInFlight: this.autoRefreshInFlight
       };
     }
+    async fetchEnrichedInventory(onProgress, forceRefresh) {
+      const items = await this.deps.bridge.getAllInventory(onProgress, forceRefresh);
+      this.deps.priceService.applyPricesToItems(items);
+      return items;
+    }
     decorateCard(rootEl, item) {
       if (!rootEl) return;
       this.decoratedCards.set(rootEl, item);
       rootEl.dataset.fc27eCard = "1";
       decorateCardElement(rootEl, item, {
         priceService: this.deps.priceService,
+        metaRatingService: this.deps.metaRatingService,
         lockManager: this.deps.lockManager,
         preciousThreshold: this.deps.settings.protection.maxCardPrice,
         showBadges: this.deps.settings.showCardBadges,
+        allowExternalMetaFetch: !this.deps.bridge.isMock && this.deps.settings.autoFetchMetaRatings,
         onLockToggle: (it, locked) => {
           this.showToast(
             locked ? `\u5DF2\u9396\u5B9A ${it.name} (${it.rating})` : `\u5DF2\u89E3\u9396 ${it.name}`,
             locked ? "warning" : "info"
           );
           this.deps.onStateChange?.();
+        }
+      });
+    }
+    redecorateCardsByDefId(definitionId) {
+      if (typeof document === "undefined") return;
+      document.querySelectorAll('[data-fc27e-card="1"]').forEach((el) => {
+        const item = this.decoratedCards.get(el);
+        if (item && item.definitionId === definitionId) {
+          this.decorateCard(el, item);
         }
       });
     }
@@ -7938,7 +8776,7 @@
       });
       try {
         const activeIds = await this.deps.bridge.getActiveSquadPlayerIds();
-        const inventory = await this.deps.bridge.getAllInventory(
+        const inventory = await this.fetchEnrichedInventory(
           this.handleInventoryProgress,
           mustForceFull
         );
@@ -8160,7 +8998,7 @@
       if (!oldPlayer) return false;
       if (this.lastSolvePool.length === 0) {
         const [inv, activeIds] = await Promise.all([
-          this.deps.bridge.getAllInventory(this.handleInventoryProgress),
+          this.fetchEnrichedInventory(this.handleInventoryProgress),
           this.deps.bridge.getActiveSquadPlayerIds()
         ]);
         this.lastSolvePool = inv.slice();
@@ -8254,7 +9092,7 @@
       if (!oldPlayer) return false;
       if (this.lastSolvePool.length === 0) {
         const [inv, activeIds] = await Promise.all([
-          this.deps.bridge.getAllInventory(this.handleInventoryProgress),
+          this.fetchEnrichedInventory(this.handleInventoryProgress),
           this.deps.bridge.getActiveSquadPlayerIds()
         ]);
         this.lastSolvePool = inv.slice();
@@ -8329,7 +9167,7 @@
       if (!oldItem) return false;
       if (this.lastSolvePool.length === 0) {
         const [inv, activeIds] = await Promise.all([
-          this.deps.bridge.getAllInventory(this.handleInventoryProgress),
+          this.fetchEnrichedInventory(this.handleInventoryProgress),
           this.deps.bridge.getActiveSquadPlayerIds()
         ]);
         this.lastSolvePool = inv.slice();
@@ -8464,7 +9302,7 @@
       });
       try {
         const activeIds = await this.deps.bridge.getActiveSquadPlayerIds();
-        const inventory = await this.deps.bridge.getAllInventory(this.handleInventoryProgress);
+        const inventory = await this.fetchEnrichedInventory(this.handleInventoryProgress);
         this.lastPoolCount = inventory.length;
         this.lastPoolRefreshAt = Date.now();
         this.poolStale = false;
@@ -8656,7 +9494,7 @@
             });
           }
           if (this.deps.settings.autoRefreshPool && this.deps.bridge.hasWarmInventoryCache?.()) {
-            const refreshed = await this.deps.bridge.getAllInventory(void 0, false);
+            const refreshed = await this.fetchEnrichedInventory(void 0, false);
             this.lastPoolCount = refreshed.length;
             this.lastPoolRefreshAt = Date.now();
             this.lastSolvePool = refreshed.slice();
@@ -9141,7 +9979,7 @@
           }
           if (this.lastSolvePool.length === 0) {
             const [inv, activeIds] = await Promise.all([
-              this.deps.bridge.getAllInventory(this.handleInventoryProgress),
+              this.fetchEnrichedInventory(this.handleInventoryProgress),
               this.deps.bridge.getActiveSquadPlayerIds()
             ]);
             this.lastSolvePool = inv.slice();
@@ -9178,7 +10016,7 @@
           }
           if (this.lastSolvePool.length === 0) {
             const [inv, activeIds] = await Promise.all([
-              this.deps.bridge.getAllInventory(this.handleInventoryProgress),
+              this.fetchEnrichedInventory(this.handleInventoryProgress),
               this.deps.bridge.getActiveSquadPlayerIds()
             ]);
             this.lastSolvePool = inv.slice();
@@ -9325,7 +10163,7 @@
         body.innerHTML = `<div class="fc27e-card"><div class="fc27e-live-status-main"><span class="fc27e-spinner"></span><span>\u6B63\u5728\u8B80\u53D6\u7403\u6703\u8207\u5009\u5EAB\u5361\u6C60...</span></div></div>`;
       }
       const [inventory, activeIds] = await Promise.all([
-        this.deps.bridge.getAllInventory(this.handleInventoryProgress),
+        this.fetchEnrichedInventory(this.handleInventoryProgress),
         this.deps.bridge.getActiveSquadPlayerIds()
       ]);
       const p = this.deps.settings.protection;
@@ -9361,19 +10199,30 @@
         listEl.innerHTML = filtered.map((item) => {
           const locked = this.deps.lockManager.isLocked(item);
           const reason = getProtectionReason(item, p, this.deps.lockManager, activeIds);
-          const meta = computeMetaBadge(item);
+          const meta = this.deps.metaRatingService ? this.deps.metaRatingService.getDisplayMeta(item) : (() => {
+            const local = computeMetaBadge(item);
+            return {
+              tier: local.tier,
+              displayTier: local.tier,
+              score: local.score,
+              source: "local",
+              isEstimated: true
+            };
+          })();
+          const metaLabel = meta.source === "easysbc" && !meta.isEstimated ? `${meta.displayTier} ${Math.round(meta.score)}` : `~${meta.tier}`;
           const rb = getNonCommonRarityBadge(item);
           const rarityHtml = rb ? `<span class="fc27e-rarity-badge is-inline is-${rb.variant}" title="${rb.title.replace(/"/g, "&quot;")}">${rb.label}</span>` : "";
           const price = this.deps.priceService.getDisplayPrice(item);
+          const priceLabel = `${price.isEstimated ? "~" : ""}${formatCompactPrice(price.price, price.isExtinct)}`;
           return `<div class="fc27e-player-row">
             <div style="min-width:0;">
               <div style="font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
-                [${meta.tier}] ${item.name} (${item.rating}) ${item.preferredPosition}
+                [${metaLabel}] ${item.name} (${item.rating}) ${item.preferredPosition}
               </div>
               <div style="font-size:10px;color:${reason ? "#fca5a5" : "#34d399"};display:flex;align-items:center;gap:4px;flex-wrap:wrap;">
                 ${rarityHtml}
                 <span class="fc27e-ut-badge ${item.isTradeable ? "is-trd" : "is-ut"}">${item.isTradeable ? "TRD" : "\u2298UT"}</span>
-                <span>${item.sourceTag} \xB7 ${formatCompactPrice(price.price)} \xB7 ${reason ?? "\u53EF\u7528\u4F5C SBC"}</span>
+                <span>${item.sourceTag} \xB7 ${priceLabel} \xB7 ${reason ?? "\u53EF\u7528\u4F5C SBC"}</span>
               </div>
             </div>
             <button type="button" class="fc27e-btn fc27e-btn-sm ${locked ? "fc27e-btn-danger" : ""}" data-lock-id="${item.id}">
@@ -9421,7 +10270,7 @@
         body.innerHTML = `<div class="fc27e-card"><div class="fc27e-live-status-main"><span class="fc27e-spinner"></span><span>\u6B63\u5728\u8B80\u53D6\u5361\u6C60\u4E26\u7D71\u8A08\u5404 OVR \u80A5\u6599\u5EAB\u5B58...</span></div></div>`;
       }
       const [inventory, activeIds] = await Promise.all([
-        this.deps.bridge.getAllInventory(this.handleInventoryProgress),
+        this.fetchEnrichedInventory(this.handleInventoryProgress),
         this.deps.bridge.getActiveSquadPlayerIds()
       ]);
       const renderReport = () => {
@@ -9515,6 +10364,16 @@
         this.deps.bridge.getStorageCapacity()
       ]);
       const s = this.deps.settings;
+      const r2Stats = this.deps.priceService.getR2Stats();
+      const metaStats = this.deps.metaRatingService?.getStats() ?? {
+        cachedCount: 0,
+        negativeCount: 0,
+        pendingCount: 0,
+        draining: false
+      };
+      const r2AgeMin = r2Stats.updatedAt > 0 ? Math.max(0, Math.round((Date.now() - r2Stats.updatedAt) / 6e4)) : null;
+      const r2StatusText = r2Stats.syncing ? "\u540C\u6B65\u4E2D..." : r2Stats.loadedCount > 0 ? `\u5DF2\u8F09\u5165 ${r2Stats.loadedCount.toLocaleString()} \u5F35\uFF08${r2Stats.platform === "pc" ? "PC" : "PS5/Console"}${r2AgeMin !== null ? ` \xB7 ${r2AgeMin === 0 ? "\u525B\u525B" : `${r2AgeMin} \u5206\u9418\u524D`}` : ""}\uFF09` : "\u5C1A\u672A\u540C\u6B65\uFF08\u4F7F\u7528\u672C\u5730\u80A5\u6599\u4F30\u503C\uFF09";
+      const metaStatusText = `\u5DF2\u5FEB\u53D6 ${metaStats.cachedCount.toLocaleString()} \u5F35\uFF087 \u65E5\u6709\u6548${metaStats.pendingCount > 0 ? ` \xB7 \u6293\u53D6\u4E2D ${metaStats.pendingCount}` : ""}\uFF09`;
       body.innerHTML = `
       <div class="fc27e-card">
         <div class="fc27e-card-title">
@@ -9530,6 +10389,27 @@
           ${this.deps.actionQueue.isRunning() ? `<button type="button" class="fc27e-btn fc27e-btn-danger fc27e-btn-sm" data-el="btn-abort">\u505C\u6B62</button>` : ""}
         </div>
         <div class="fc27e-queue-status" style="font-size:11px;color:#38bdf8;">${this.statusText}</div>
+      </div>
+      <div class="fc27e-card">
+        <div class="fc27e-card-title">
+          <span>\u{1F4CA} \u6B0A\u5A01\u8A55\u5206 & \u5BE6\u6642\u5E02\u50F9</span>
+          <span class="fc27e-chip">EasySBC + FUT.GG</span>
+        </div>
+        <label class="fc27e-toggle-row"><span>\u81EA\u52D5\u6293\u53D6 EasySBC \u6B0A\u5A01 Meta \u8A55\u5206\uFF087 \u65E5\u672C\u5730\u5FEB\u53D6\uFF09</span><input type="checkbox" data-s="autoFetchMetaRatings" ${s.autoFetchMetaRatings ? "checked" : ""} /></label>
+        <label class="fc27e-toggle-row"><span>\u81EA\u52D5\u540C\u6B65 FUT.GG \u5168\u5EAB\u5BE6\u6642\u5E02\u50F9\uFF08R2 \u516C\u958B\u6E90\uFF09</span><input type="checkbox" data-s="autoFetchPrices" ${s.autoFetchPrices ? "checked" : ""} /></label>
+        <div style="font-size:10px;color:#94a3b8;margin:6px 0 4px;">\u5E02\u50F9\u5E73\u53F0\uFF08\u5957\u7528\u65BC\u5361\u9762\u3001SBC \u6C42\u89E3\u3001\u80A5\u6599\u4F30\u503C\u8207\u9AD8\u50F9\u9396\uFF09</div>
+        <div class="fc27e-seg-toggle" role="tablist" aria-label="\u5E02\u50F9\u5E73\u53F0\u9078\u64C7" style="margin-bottom:8px;">
+          <button type="button" class="fc27e-seg-btn ${s.pricePlatform === "console" ? "is-active" : ""}" data-price-platform="console">\u{1F3AE} Console (PS5/Xbox)</button>
+          <button type="button" class="fc27e-seg-btn ${s.pricePlatform === "pc" ? "is-active" : ""}" data-price-platform="pc">\u{1F4BB} PC</button>
+        </div>
+        <div style="font-size:11px;color:#cbd5e1;line-height:1.5;margin-bottom:8px;" data-el="ext-data-stats">
+          <div>\u{1F4B0} FUT.GG \u5E02\u50F9\uFF1A<strong>${r2StatusText}</strong></div>
+          <div>\u{1F3C5} EasySBC \u8A55\u5206\uFF1A<strong>${metaStatusText}</strong></div>
+        </div>
+        <div class="fc27e-row">
+          <button type="button" class="fc27e-btn fc27e-btn-primary fc27e-btn-sm" data-el="btn-sync-r2">\u{1F4B0} \u7ACB\u5373\u5237\u65B0 FUT.GG \u5E02\u50F9</button>
+          <button type="button" class="fc27e-btn fc27e-btn-sm" data-el="btn-clear-meta">\u{1F5D1}\uFE0F \u6E05\u9664 EasySBC \u5FEB\u53D6</button>
+        </div>
       </div>
       <div class="fc27e-card">
         <div class="fc27e-card-title"><span>\u986F\u793A\u8207\u5B89\u5168\u8A2D\u5B9A\uFF08\u9632 Softban\uFF09</span></div>
@@ -9580,15 +10460,77 @@
       body.querySelector('[data-el="btn-abort"]')?.addEventListener("click", () => {
         this.deps.actionQueue.abort();
       });
+      body.querySelectorAll("[data-price-platform]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const next = btn.dataset.pricePlatform;
+          if (!next || next === this.deps.settings.pricePlatform) return;
+          this.deps.settings.pricePlatform = next;
+          this.persistSettings();
+          this.deps.priceService.setPlatform(next);
+          if (!this.deps.bridge.isMock) {
+            this.showToast(
+              `\u6B63\u5728\u5207\u63DB\u4E26\u540C\u6B65 FUT.GG ${next === "pc" ? "PC" : "PS5/Console"} \u5E02\u50F9...`,
+              "info"
+            );
+            const res = await this.deps.priceService.syncFromFutggR2(true);
+            if (res.error) {
+              this.showToast(`FUT.GG \u5E02\u50F9\u540C\u6B65\u5931\u6557\uFF1A${res.error}`, "warning");
+            } else {
+              this.deps.priceService.applyPricesToItems(this.lastSolvePool);
+              this.showToast(
+                `\u2705 \u5DF2\u8F09\u5165 FUT.GG ${next === "pc" ? "PC" : "PS5"} \u5E02\u50F9\uFF08${res.loaded.toLocaleString()} \u5F35\uFF09`,
+                "success"
+              );
+            }
+          } else {
+            this.showToast(
+              `\u5DF2\u5207\u63DB\u5E02\u50F9\u5E73\u53F0\u70BA ${next === "pc" ? "PC" : "Console (PS5/Xbox)"}`,
+              "info"
+            );
+          }
+          this.redecorateVisibleCards();
+          void this.renderDrawer();
+        });
+      });
+      body.querySelector('[data-el="btn-sync-r2"]')?.addEventListener("click", async () => {
+        if (this.deps.bridge.isMock) {
+          this.showToast("\u6A21\u64EC\u6A21\u5F0F\u4E0B\u4E0D\u6703\u9023\u7DDA\u5916\u90E8 FUT.GG \u4F3A\u670D\u5668", "info");
+          return;
+        }
+        this.showToast("\u6B63\u5728\u540C\u6B65 FUT.GG R2 \u5168\u5EAB\u5BE6\u6642\u5E02\u50F9...", "info");
+        const res = await this.deps.priceService.syncFromFutggR2(true);
+        if (res.error) {
+          this.showToast(`FUT.GG \u5E02\u50F9\u540C\u6B65\u5931\u6557\uFF1A${res.error}`, "warning");
+        } else {
+          this.deps.priceService.applyPricesToItems(this.lastSolvePool);
+          this.redecorateVisibleCards();
+          this.showToast(
+            `\u2705 \u5DF2\u66F4\u65B0 FUT.GG ${res.platform === "pc" ? "PC" : "PS5"} \u5BE6\u6642\u5E02\u50F9\uFF08${res.loaded.toLocaleString()} \u5F35\uFF09`,
+            "success"
+          );
+        }
+        void this.renderDrawer();
+      });
+      body.querySelector('[data-el="btn-clear-meta"]')?.addEventListener("click", async () => {
+        if (!this.deps.metaRatingService) return;
+        await this.deps.metaRatingService.clearCache();
+        this.redecorateVisibleCards();
+        this.showToast("\u{1F5D1}\uFE0F \u5DF2\u6E05\u9664 EasySBC \u672C\u5730\u8A55\u5206\u5FEB\u53D6", "info");
+        void this.renderDrawer();
+      });
       body.querySelectorAll("[data-s]").forEach((input) => {
         input.addEventListener("change", () => {
           const key = input.dataset.s;
           if (key === "rateLimitMaxPerMinute" || key === "rateLimitMinDelayMs" || key === "rateLimitMaxDelayMs") {
             this.deps.settings[key] = Math.max(0, Number(input.value) || 0);
           } else {
-            this.deps.settings[key] = input.checked;
-            if (key === "showCardBadges") {
+            const checked = input.checked;
+            this.deps.settings[key] = checked;
+            if (key === "showCardBadges" || key === "autoFetchMetaRatings") {
               this.redecorateVisibleCards();
+            }
+            if (key === "autoFetchPrices" && checked && !this.deps.bridge.isMock) {
+              void this.deps.priceService.syncFromFutggR2(false);
             }
           }
           this.persistSettings();
@@ -9621,13 +10563,20 @@
   height: 18px;
   padding: 0 5px;
   border-radius: 5px;
-  font-size: 11px;
+  font-size: 10px;
   font-weight: 800;
   line-height: 18px;
   text-align: center;
   letter-spacing: 0.02em;
+  white-space: nowrap;
+  pointer-events: auto;
+  cursor: help;
   box-shadow: 0 2px 6px rgba(0, 0, 0, 0.45);
   color: #fff;
+}
+.fc27e-meta-badge.is-verified {
+  border: 1px solid rgba(255, 255, 255, 0.55);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.55);
 }
 .fc27e-meta-s { background: linear-gradient(135deg, #f59e0b, #d97706); color: #111; }
 .fc27e-meta-a { background: linear-gradient(135deg, #ec4899, #9333ea); }
@@ -9676,6 +10625,8 @@
   font-weight: 700;
   line-height: 14px;
   white-space: nowrap;
+  pointer-events: auto;
+  cursor: help;
   color: #fde047;
   box-shadow: 0 2px 6px rgba(0, 0, 0, 0.45);
 }
@@ -10594,6 +11545,15 @@
       if (typeof parsed.enableKeyboardShortcuts === "boolean") {
         merged.enableKeyboardShortcuts = parsed.enableKeyboardShortcuts;
       }
+      if (typeof parsed.autoFetchPrices === "boolean") {
+        merged.autoFetchPrices = parsed.autoFetchPrices;
+      }
+      if (typeof parsed.autoFetchMetaRatings === "boolean") {
+        merged.autoFetchMetaRatings = parsed.autoFetchMetaRatings;
+      }
+      if (parsed.pricePlatform === "pc" || parsed.pricePlatform === "console") {
+        merged.pricePlatform = parsed.pricePlatform;
+      }
       if (typeof parsed.autoRefreshPool === "boolean") {
         merged.autoRefreshPool = parsed.autoRefreshPool;
       }
@@ -10624,8 +11584,8 @@
     injectStyles(STYLE_ID, PLUGIN_CSS);
     const settings = loadSettings();
     const lockManager = new LockManager(true);
-    const priceService = new PriceService();
-    void priceService.init();
+    const priceService = new PriceService({ platform: settings.pricePlatform });
+    const metaRatingService = new MetaRatingService();
     const templateStore = new TemplateStore(true);
     const actionQueue = new ActionQueue({
       minDelayMs: settings.rateLimitMinDelayMs,
@@ -10634,10 +11594,17 @@
     });
     const useMock = Boolean(options.forceMock || pw.__FC27_FORCE_MOCK__ || !pw.services?.Club);
     const bridge = options.customBridge ?? (useMock ? new MockEABridge() : new RealEABridge());
+    void priceService.init().then(() => {
+      if (!bridge.isMock && settings.autoFetchPrices) {
+        void priceService.syncFromFutggR2(false);
+      }
+    });
+    void metaRatingService.init();
     const ui = new AppUI({
       bridge,
       lockManager,
       priceService,
+      metaRatingService,
       templateStore,
       actionQueue,
       settings,
@@ -10720,6 +11687,7 @@
       bridge,
       lockManager,
       priceService,
+      metaRatingService,
       templateStore,
       actionQueue,
       settings,

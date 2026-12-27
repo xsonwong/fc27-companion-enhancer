@@ -1,4 +1,4 @@
-export const PLUGIN_VERSION = '1.3.5';
+export const PLUGIN_VERSION = '1.4.0';
 export const REPO_HOMEPAGE_URL = 'https://github.com/xsonwong/fc27-companion-enhancer';
 export const USERSCRIPT_DOWNLOAD_URL =
   'https://raw.githubusercontent.com/xsonwong/fc27-companion-enhancer/main/dist/fc27-companion-enhancer.user.js';
@@ -253,6 +253,8 @@ export interface PluginSettings {
   showCardBadges: boolean;
   enableKeyboardShortcuts: boolean;
   autoFetchPrices: boolean;
+  autoFetchMetaRatings: boolean;
+  pricePlatform: 'console' | 'pc';
   autoRefreshPool: boolean;
   preferStorageAndDuplicates: boolean;
   solverMaxIterations: number;
@@ -275,6 +277,8 @@ export const DEFAULT_SETTINGS: PluginSettings = {
   showCardBadges: true,
   enableKeyboardShortcuts: true,
   autoFetchPrices: true,
+  autoFetchMetaRatings: true,
+  pricePlatform: 'console',
   autoRefreshPool: true,
   preferStorageAndDuplicates: true,
   solverMaxIterations: 5000,

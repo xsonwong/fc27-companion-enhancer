@@ -21,13 +21,20 @@ export const PLUGIN_CSS = `
   height: 18px;
   padding: 0 5px;
   border-radius: 5px;
-  font-size: 11px;
+  font-size: 10px;
   font-weight: 800;
   line-height: 18px;
   text-align: center;
   letter-spacing: 0.02em;
+  white-space: nowrap;
+  pointer-events: auto;
+  cursor: help;
   box-shadow: 0 2px 6px rgba(0, 0, 0, 0.45);
   color: #fff;
+}
+.fc27e-meta-badge.is-verified {
+  border: 1px solid rgba(255, 255, 255, 0.55);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.55);
 }
 .fc27e-meta-s { background: linear-gradient(135deg, #f59e0b, #d97706); color: #111; }
 .fc27e-meta-a { background: linear-gradient(135deg, #ec4899, #9333ea); }
@@ -76,6 +83,8 @@ export const PLUGIN_CSS = `
   font-weight: 700;
   line-height: 14px;
   white-space: nowrap;
+  pointer-events: auto;
+  cursor: help;
   color: #fde047;
   box-shadow: 0 2px 6px rgba(0, 0, 0, 0.45);
 }

@@ -4,7 +4,7 @@ import {
   scanVisiblePackOverlay,
 } from './bridge/eaBridge';
 import { MockEABridge } from './bridge/mockBridge';
-import { PriceService } from './core/cardEnhancer';
+import { MetaRatingService, PriceService } from './core/cardEnhancer';
 import { LockManager } from './core/protection';
 import { TemplateStore } from './core/templateEngine';
 import {
@@ -41,6 +41,15 @@ function loadSettings(): PluginSettings {
     if (typeof parsed.enableKeyboardShortcuts === 'boolean') {
       merged.enableKeyboardShortcuts = parsed.enableKeyboardShortcuts;
     }
+    if (typeof parsed.autoFetchPrices === 'boolean') {
+      merged.autoFetchPrices = parsed.autoFetchPrices;
+    }
+    if (typeof parsed.autoFetchMetaRatings === 'boolean') {
+      merged.autoFetchMetaRatings = parsed.autoFetchMetaRatings;
+    }
+    if (parsed.pricePlatform === 'pc' || parsed.pricePlatform === 'console') {
+      merged.pricePlatform = parsed.pricePlatform;
+    }
     if (typeof parsed.autoRefreshPool === 'boolean') {
       merged.autoRefreshPool = parsed.autoRefreshPool;
     }
@@ -67,6 +76,7 @@ export interface EnhancerInstance {
   bridge: CompanionBridge;
   lockManager: LockManager;
   priceService: PriceService;
+  metaRatingService: MetaRatingService;
   templateStore: TemplateStore;
   actionQueue: ActionQueue;
   settings: PluginSettings;
@@ -91,8 +101,8 @@ export function bootstrapEnhancer(options: { forceMock?: boolean; customBridge?:
 
   const settings = loadSettings();
   const lockManager = new LockManager(true);
-  const priceService = new PriceService();
-  void priceService.init();
+  const priceService = new PriceService({ platform: settings.pricePlatform });
+  const metaRatingService = new MetaRatingService();
   const templateStore = new TemplateStore(true);
   const actionQueue = new ActionQueue({
     minDelayMs: settings.rateLimitMinDelayMs,
@@ -104,10 +114,18 @@ export function bootstrapEnhancer(options: { forceMock?: boolean; customBridge?:
   const bridge: CompanionBridge =
     options.customBridge ?? (useMock ? new MockEABridge() : new RealEABridge());
 
+  void priceService.init().then(() => {
+    if (!bridge.isMock && settings.autoFetchPrices) {
+      void priceService.syncFromFutggR2(false);
+    }
+  });
+  void metaRatingService.init();
+
   const ui = new AppUI({
     bridge,
     lockManager,
     priceService,
+    metaRatingService,
     templateStore,
     actionQueue,
     settings,
@@ -217,6 +235,7 @@ export function bootstrapEnhancer(options: { forceMock?: boolean; customBridge?:
     bridge,
     lockManager,
     priceService,
+    metaRatingService,
     templateStore,
     actionQueue,
     settings,

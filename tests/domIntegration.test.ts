@@ -331,8 +331,42 @@ test('Built min bundle mounts idempotently in jsdom and runs SBC solve, Streamli
   assert.ok(tileBadge.textContent?.includes('必做'));
   assert.ok(tileBadge.title.includes('Daily Gold Upgrade'));
 
-  // Verify autoRefreshPool, showCardBadges, version badge & 1-click GitHub auto-update link in Pack & Settings tab
+  // Verify autoRefreshPool, showCardBadges, EasySBC Meta + FUT.GG R2 settings, version badge & GitHub auto-update metadata
   assert.equal(api.settings.autoRefreshPool, true);
+  assert.equal(api.settings.autoFetchMetaRatings, true);
+  assert.equal(api.settings.pricePlatform, 'console');
+  assert.ok(api.metaRatingService, 'Enhancer instance must expose metaRatingService');
+
+  // Verify live EasySBC Meta badge + rich hover tooltip + live FUT.GG R2 price update on visible cardHost
+  const metaBadgeBefore = cardHost.querySelector('.fc27e-meta-badge') as HTMLElement;
+  assert.equal(metaBadgeBefore.dataset.metaSource, 'local');
+  assert.ok(metaBadgeBefore.textContent?.startsWith('~'), 'Local fallback meta badge must use ~ prefix');
+
+  api.metaRatingService.setCachedRating({
+    definitionId: sampleCard.definitionId,
+    score: 87.4,
+    subScore: 81.2,
+    tier: 'A',
+    displayTier: 'A+',
+    bestRole: 'RW Inside Forward',
+    bestChemStyle: 'Hunter',
+    source: 'easysbc',
+    updatedAt: Date.now(),
+  });
+  const metaBadgeVerified = cardHost.querySelector('.fc27e-meta-badge') as HTMLElement;
+  assert.equal(metaBadgeVerified.dataset.metaSource, 'easysbc');
+  assert.equal(metaBadgeVerified.textContent, 'A+ 87');
+  assert.ok(metaBadgeVerified.classList.contains('is-verified'));
+  assert.ok(metaBadgeVerified.title.includes('EasySBC 權威 Meta 評分'));
+  assert.ok(metaBadgeVerified.title.includes('RW Inside Forward'));
+  assert.ok(metaBadgeVerified.title.includes('Hunter'));
+  assert.ok(metaBadgeVerified.title.includes('81.2'));
+
+  api.priceService.loadR2Data(sampleCard.definitionId, [], [38500], [0], 'console');
+  const priceValVerified = cardHost.querySelector('.fc27e-price-val') as HTMLElement;
+  assert.equal(priceValVerified.textContent, '38.5K', 'Live FUT.GG R2 price must render without ~ estimate prefix');
+  assert.ok(priceValVerified.title.includes('FUT.GG 實時市價'));
+
   api.ui.openDrawer('pack');
   await new Promise((r) => setTimeout(r, 30));
   const versionPill = win.document.querySelector('[data-el="plugin-version"]') as HTMLElement;
@@ -343,9 +377,38 @@ test('Built min bundle mounts idempotently in jsdom and runs SBC solve, Streamli
   const metaCode = await readFile(path.resolve('dist/fc27-companion-enhancer.meta.js'), 'utf8');
   const userCode = await readFile(path.resolve('dist/fc27-companion-enhancer.user.js'), 'utf8');
   assert.ok(metaCode.includes(`@version      ${api.version}`));
+  assert.ok(metaCode.includes('@connect      r2.fut.gg'));
+  assert.ok(metaCode.includes('@connect      api-fc27.easysbc.io'));
+  assert.ok(metaCode.includes('@connect      api.easysbc.io'));
   assert.ok(metaCode.includes('@updateURL    https://raw.githubusercontent.com/xsonwong/fc27-companion-enhancer/main/dist/fc27-companion-enhancer.meta.js'));
   assert.ok(metaCode.includes('@downloadURL  https://raw.githubusercontent.com/xsonwong/fc27-companion-enhancer/main/dist/fc27-companion-enhancer.user.js'));
   assert.ok(userCode.startsWith(metaCode));
+
+  // Verify EasySBC + FUT.GG controls in Pack & Settings tab
+  const autoMetaCheckbox = win.document.querySelector('[data-s="autoFetchMetaRatings"]') as HTMLInputElement;
+  assert.ok(autoMetaCheckbox && autoMetaCheckbox.checked === true);
+  const autoPriceCheckbox = win.document.querySelector('[data-s="autoFetchPrices"]') as HTMLInputElement;
+  assert.ok(autoPriceCheckbox && autoPriceCheckbox.checked === true);
+  const extStatsEl = win.document.querySelector('[data-el="ext-data-stats"]') as HTMLElement;
+  assert.ok(extStatsEl?.textContent?.includes('已載入 1 張'));
+  assert.ok(extStatsEl?.textContent?.includes('已快取 1 張'));
+
+  // Switch platform Console -> PC and back to Console
+  const pcPlatformBtn = win.document.querySelector('[data-price-platform="pc"]') as HTMLButtonElement;
+  assert.ok(pcPlatformBtn);
+  pcPlatformBtn.click();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(api.settings.pricePlatform, 'pc');
+  assert.equal(api.priceService.getPlatform(), 'pc');
+
+  // Clear EasySBC cache button reverts visible card overlay back to local fallback
+  const clearMetaBtn = win.document.querySelector('[data-el="btn-clear-meta"]') as HTMLButtonElement;
+  assert.ok(clearMetaBtn);
+  clearMetaBtn.click();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(api.metaRatingService.getStats().cachedCount, 0);
+  assert.equal((cardHost.querySelector('.fc27e-meta-badge') as HTMLElement).dataset.metaSource, 'local');
+
   const autoRefreshCheckbox = win.document.querySelector('[data-s="autoRefreshPool"]') as HTMLInputElement;
   assert.ok(autoRefreshCheckbox && autoRefreshCheckbox.checked === true);
   const showBadgesCheckbox = win.document.querySelector('[data-s="showCardBadges"]') as HTMLInputElement;

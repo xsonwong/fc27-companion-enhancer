@@ -40,7 +40,8 @@ export function injectStyles(id: string, css: string): HTMLStyleElement {
 
 export async function httpGetJson<T = unknown>(
   url: string,
-  timeoutMs = 6000
+  timeoutMs = 6000,
+  extraHeaders?: Record<string, string>
 ): Promise<T | null> {
   try {
     if (typeof GM_xmlhttpRequest === 'function') {
@@ -50,7 +51,7 @@ export async function httpGetJson<T = unknown>(
             method: 'GET',
             url,
             timeout: timeoutMs,
-            headers: { Accept: 'application/json' },
+            headers: { Accept: 'application/json', ...(extraHeaders ?? {}) },
             onload: (res) => {
               if (res.status >= 200 && res.status < 300) {
                 try {
@@ -78,9 +79,18 @@ export async function httpGetJson<T = unknown>(
       ? setTimeout(() => controller.abort(), timeoutMs)
       : undefined;
     try {
+      const safeHeaders: Record<string, string> = { Accept: 'application/json' };
+      if (extraHeaders) {
+        for (const [k, v] of Object.entries(extraHeaders)) {
+          const low = k.toLowerCase();
+          // Skip forbidden browser fetch headers (Origin/Referer/User-Agent)
+          if (low === 'origin' || low === 'referer' || low === 'user-agent') continue;
+          safeHeaders[k] = v;
+        }
+      }
       const res = await fetch(url, {
         method: 'GET',
-        headers: { Accept: 'application/json' },
+        headers: safeHeaders,
         signal: controller?.signal,
       });
       if (!res.ok) return null;
