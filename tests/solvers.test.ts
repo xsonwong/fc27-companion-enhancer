@@ -2079,6 +2079,203 @@ test('v1.3.3 real EA Pack Reveal Modal (setupFooter/addItems), viewmodel methods
   }
 });
 
+test('v1.3.4 pre-submit SBC capture reads live mounted squad before XHR/service submit, dedups bidirectionally, and keeps next SBC solve 100% 0-rescan', async () => {
+  const origWindow = (globalThis as Record<string, unknown>).window;
+  let clubCalls = 0;
+  let storageCalls = 0;
+  let unassignedCalls = 0;
+  const events: any[] = [];
+
+  const mkRaw = (id: number, defId: number, rating: number, name: string) => ({
+    id,
+    definitionId: defId,
+    rating,
+    preferredPosition: 'CM',
+    possiblePositions: ['CM'],
+    teamId: 10,
+    leagueId: 13,
+    nationId: 14,
+    rareflag: 1,
+    untradeable: true,
+    isPlayer: () => true,
+    isDuplicate: () => false,
+    getStaticData: () => ({ name, firstName: name, lastName: '' }),
+  });
+
+  const clubRaw = [
+    mkRaw(5001, 50001, 84, 'Card A'),
+    mkRaw(5002, 50002, 84, 'Card B'),
+    mkRaw(5003, 50003, 84, 'Card C'),
+    mkRaw(5004, 50004, 84, 'Card X'),
+  ];
+  const storageRaw = [mkRaw(6001, 60001, 85, 'Storage S1')];
+  const unassignedRaw = [mkRaw(7001, 70001, 82, 'Unassigned U1')];
+
+  const makeSlot = (item: any, brick = false) => ({
+    isBrick: () => brick,
+    getItem: () => item,
+  });
+
+  // Mounted EA Traditional SBC controller (user built squad manually; never used plugin Save!)
+  let mountedSlots = [
+    makeSlot(clubRaw[0]), // 5001
+    makeSlot(storageRaw[0]), // 6001
+    makeSlot({ id: 99999, concept: true, isPlayer: () => true }), // concept card ignored
+    makeSlot(null, true), // brick ignored
+  ];
+  const mountedSbcCtrl: any = {
+    _challenge: {
+      id: 777,
+      squad: {
+        getNonBrickSlots: () => mountedSlots,
+      },
+    },
+    getView: () => ({ getRootElement: () => ({ isConnected: true }) }),
+  };
+
+  class FakeXHR {
+    public status = 200;
+    public responseText = '{"awards":[]}';
+    private listeners: Record<string, Array<() => void>> = {};
+    addEventListener(ev: string, fn: () => void) {
+      (this.listeners[ev] ??= []).push(fn);
+    }
+    open(_m: string, _u: string) {}
+    send(_body?: any) {
+      // Simulate EA clearing squad immediately when submit is sent; pre-send hook MUST have captured IDs already!
+      mountedSlots = [];
+      for (const fn of this.listeners.load ?? []) fn();
+    }
+  }
+
+  let submitObserverCb: any = null;
+  const fakeWin: Record<string, any> = {
+    XMLHttpRequest: FakeXHR,
+    UTSearchCriteriaDTO: class {
+      count = 91;
+      offset = 0;
+    },
+    ItemPile: { TRANSFER: 5, PURCHASED: 6, CLUB: 7, STORAGE: 11 },
+    repositories: { Item: { setDirty: () => {} } },
+    getAppMain: () => ({
+      getRootViewController: () => ({
+        currentController: mountedSbcCtrl,
+      }),
+    }),
+    services: {
+      Club: {
+        search: () => {
+          clubCalls += 1;
+          return {
+            observe: (_ctx: any, cb: any) =>
+              cb(null, { success: true, response: { items: clubRaw, retrievedAll: true } }),
+          };
+        },
+      },
+      Item: {
+        searchStorageItems: () => {
+          storageCalls += 1;
+          return {
+            observe: (_ctx: any, cb: any) =>
+              cb(null, { success: true, response: { items: storageRaw, retrievedAll: true } }),
+          };
+        },
+        requestUnassignedItems: () => {
+          unassignedCalls += 1;
+          return {
+            observe: (_ctx: any, cb: any) =>
+              cb(null, { success: true, response: { items: unassignedRaw } }),
+          };
+        },
+      },
+      SBC: {
+        saveChallenge: (_ch: any) => ({
+          observe: (_ctx: any, cb: any) => cb(null, { success: true }),
+        }),
+        submitChallenge: (_ch: any) => {
+          // Simulate EA sending XHR INSIDE submitChallenge where XHR onload fires BEFORE observable callback!
+          const xhr = new (fakeWin.XMLHttpRequest as any)();
+          xhr.open('PUT', 'https://utas.mob.v5.prd.futc-ext.gcp.ea.com/ut/game/fc27/sbs/challenge/777');
+          xhr.send('');
+          return {
+            observe: (_ctx: any, cb: any) => {
+              submitObserverCb = () => cb(null, { success: true });
+            },
+          };
+        },
+      },
+    },
+  };
+
+  (globalThis as Record<string, unknown>).window = fakeWin;
+  try {
+    const bridge = new RealEABridge();
+    installEAPrototypeHooks({
+      current: {
+        onRenderCard: () => {},
+        onSBCPanelReady: () => {},
+        onPoolMutated: (ev) => {
+          events.push(ev);
+          if (ev.removedIds && ev.removedIds.length > 0) {
+            bridge.removeItemsFromCache(ev.removedIds, ev.permanent !== false);
+          }
+        },
+      },
+    });
+
+    // 1. Warm all 3 caches once
+    const initial = await bridge.getAllInventory();
+    assert.equal(initial.length, 6);
+    assert.equal(clubCalls, 1);
+    assert.equal(storageCalls, 1);
+    assert.equal(unassignedCalls, 1);
+
+    // 2. Submit SBC #1: XHR fires BEFORE observable callback AND clears mountedSlots on send!
+    // Pre-submit snapshot MUST read [5001, 6001] BEFORE send, fire ONCE, and ignore concept/brick slots.
+    fakeWin.services.SBC.submitChallenge({ id: 777 }); // no squad on arg -> forces live mounted controller read!
+    submitObserverCb?.(); // observable callback finishes 5ms later -> must dedup cleanly!
+    assert.equal(events.length, 1, 'XHR + submitChallenge must dedup bidirectionally into ONE event');
+    assert.deepEqual((events[0].removedIds ?? []).slice().sort(), [5001, 6001]);
+
+    // 3. Immediately solve next SBC -> 0ms warm cache hit across ALL 3 scopes (0 Club, 0 Storage, 0 Unassigned!)
+    const afterSubmit1 = await bridge.getAllInventory();
+    assert.equal(clubCalls, 1, 'Club must NOT be re-scanned after SBC submit');
+    assert.equal(storageCalls, 1, 'Storage must NOT be re-scanned after SBC submit');
+    assert.equal(unassignedCalls, 1, 'Unassigned must NOT be re-scanned after SBC submit');
+    assert.equal(afterSubmit1.some((p) => p.id === 5001 || p.id === 6001), false);
+    assert.equal(afterSubmit1.length, 4);
+
+    // 4. Draft save with card 5002, then user swaps 5002 -> 5004 before submitting:
+    // ONLY 5004 (+ 5003) must be removed; swapped-out 5002 MUST stay in cache!
+    fakeWin.services.SBC.saveChallenge({
+      id: 888,
+      squad: { getNonBrickSlots: () => [makeSlot(clubRaw[1]), makeSlot(clubRaw[2])] }, // [5002, 5003]
+    });
+    // Now user swaps 5002 out for 5004 on screen and submits via pure XHR (no submitChallenge hook)
+    mountedSbcCtrl._challenge = {
+      id: 888,
+      squad: { getNonBrickSlots: () => [makeSlot(clubRaw[3]), makeSlot(clubRaw[2])] }, // [5004, 5003]
+    };
+    const xhr2 = new (fakeWin.XMLHttpRequest as any)();
+    xhr2.open('PUT', 'https://utas.mob.v5.prd.futc-ext.gcp.ea.com/ut/game/fc27/sbs/challenge/888');
+    xhr2.send('');
+    assert.equal(events.length, 2);
+    assert.deepEqual((events[1].removedIds ?? []).slice().sort(), [5003, 5004]);
+
+    const afterSubmit2 = await bridge.getAllInventory();
+    assert.equal(clubCalls, 1);
+    assert.equal(storageCalls, 1);
+    assert.equal(unassignedCalls, 1);
+    assert.equal(afterSubmit2.some((p) => p.id === 5002), true, 'Swapped-out card 5002 must stay in cache!');
+    assert.equal(afterSubmit2.some((p) => p.id === 5003 || p.id === 5004), false);
+    assert.equal(afterSubmit2.length, 2);
+  } finally {
+    if (origWindow === undefined) delete (globalThis as Record<string, unknown>).window;
+    else (globalThis as Record<string, unknown>).window = origWindow;
+  }
+});
+
+
 
 
 

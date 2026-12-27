@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FC 27 Companion Enhancer (SBC 一鍵填陣 / fut.to 卡面增強)
 // @namespace    https://github.com/xsonwong/fc27-companion-enhancer
-// @version      1.3.3
+// @version      1.3.4
 // @description  EA SPORTS FC 27 Web App / Companion 插件：支援傳統 11 人及 FC 27 Streamlined 分數制一鍵 SBC、SBC 性價比「值唔值得做」評級與 FUT.GG/FUTBIN 快速查評、條件模板、卡面價格/Meta 徽章、Holographic/主力防呆鎖定、Fodder 庫存分析及重複卡整理。
 // @author       FC 27 Community
 // @license      MIT
@@ -389,7 +389,7 @@
   var BATCH_SIZE = 91;
   var CLUB_CACHE_TTL_MS = 30 * 6e4;
   var STORAGE_CACHE_TTL_MS = 15 * 6e4;
-  var UNASSIGNED_CACHE_TTL_MS = 45e3;
+  var UNASSIGNED_CACHE_TTL_MS = 3 * 6e4;
   var STOP_STATUS_CODES = /* @__PURE__ */ new Set([401, 426, 429, 458, 512, 521]);
   var sleep2 = (ms) => ms <= 0 ? Promise.resolve() : new Promise((r) => setTimeout(r, ms));
   var randomPagePause = () => 250 + Math.floor(Math.random() * 200);
@@ -1467,7 +1467,6 @@
           );
           if (res?.success) {
             this.removeItemsFromCache(itemIds, true);
-            this.invalidateCache(["unassigned"]);
             safeCall(workAreaCtrl, "refresh");
             safeCall(workAreaCtrl, "updateView");
             await this.syncMainView({ movedDestinations: ["storage", "club"], movedIds: itemIds });
@@ -1918,6 +1917,94 @@
     if (key) store.delete(key);
     store.delete("__last__");
   }
+  function recordPendingSBCSubmit(pw, challengeId, ids) {
+    const cleanIds = Array.from(new Set(ids.filter((n) => Number.isFinite(n) && n > 0)));
+    if (cleanIds.length === 0) return;
+    const key = challengeId !== void 0 && challengeId !== null ? String(challengeId) : "";
+    pw.__FC27E_PENDING_SBC_SUBMIT__ = {
+      challengeId: key,
+      ids: cleanIds,
+      at: Date.now()
+    };
+  }
+  function getPendingSBCSubmitIds(pw, challengeId) {
+    const pending = pw?.__FC27E_PENDING_SBC_SUBMIT__;
+    if (!pending || !Array.isArray(pending.ids)) return [];
+    if (Date.now() - Number(pending.at || 0) > 15e3) return [];
+    const key = challengeId !== void 0 && challengeId !== null ? String(challengeId) : "";
+    if (key && pending.challengeId && pending.challengeId !== key) return [];
+    return pending.ids.slice();
+  }
+  function clearPendingSBCSubmit(pw) {
+    if (pw) pw.__FC27E_PENDING_SBC_SUBMIT__ = null;
+  }
+  function extractSquadSlotIds(squad) {
+    if (!squad || typeof squad !== "object") return [];
+    const ids = /* @__PURE__ */ new Set();
+    const slotSources = [
+      safeCall(squad, "getNonBrickSlots"),
+      safeCall(squad, "getFieldPlayers"),
+      safeCall(squad, "getPlayers"),
+      squad._players,
+      squad.players
+    ];
+    for (const slots of slotSources) {
+      if (!Array.isArray(slots)) continue;
+      for (const slot of slots) {
+        if (!slot || typeof slot !== "object") continue;
+        if (slot.isBrick === true || safeCall(slot, "isBrick") === true) continue;
+        const slotItem = safeCall(slot, "getItem") ?? slot._item ?? slot.item ?? slot;
+        if (!slotItem || typeof slotItem !== "object") continue;
+        if (slotItem.concept === true || slotItem.isConceptPlayer === true) continue;
+        if (typeof slotItem.isPlayer === "function" && safeCall(slotItem, "isPlayer") === false) {
+          continue;
+        }
+        const n = Number(slotItem.id ?? slotItem._metaData?.id ?? 0);
+        if (Number.isFinite(n) && n > 0) ids.add(n);
+      }
+    }
+    return Array.from(ids);
+  }
+  function readMountedSBCSquadIds(pw, targetChallengeId) {
+    if (!pw) return [];
+    const targetKey = targetChallengeId !== void 0 && targetChallengeId !== null && String(targetChallengeId) !== "" ? String(targetChallengeId) : "";
+    const exactIds = /* @__PURE__ */ new Set();
+    const fallbackIds = /* @__PURE__ */ new Set();
+    try {
+      for (const ctrl of collectMountedControllers(pw)) {
+        const vm = safeCall(ctrl, "getViewModel") ?? ctrl._viewModel ?? ctrl.viewModel;
+        const ch = ctrl._challenge ?? ctrl.challenge ?? ctrl._sbcChallenge ?? vm?.challenge ?? vm?._challenge;
+        const chId = ch && (ch.id !== void 0 || ch.challengeId !== void 0) ? String(ch.id ?? ch.challengeId) : "";
+        const bucket = targetKey && chId === targetKey ? exactIds : fallbackIds;
+        const squadCandidates = [
+          ch?.squad,
+          ch?._squad,
+          safeCall(ch, "getSquad"),
+          ctrl._squad,
+          ctrl.squad,
+          safeCall(ctrl, "getSquad")
+        ];
+        for (const sq of squadCandidates) {
+          for (const id of extractSquadSlotIds(sq)) bucket.add(id);
+        }
+        if (vm) {
+          const selectedSources = [
+            safeCall(vm, "getSelectedItems"),
+            vm.selectedItems,
+            vm._selectedItems,
+            safeCall(vm, "getSelectedItemIds"),
+            vm.selectedItemIds,
+            vm._selectedItemIds
+          ];
+          for (const src of selectedSources) {
+            for (const id of extractItemIdsFromArg(src)) bucket.add(id);
+          }
+        }
+      }
+    } catch {
+    }
+    return exactIds.size > 0 ? Array.from(exactIds) : Array.from(fallbackIds);
+  }
   function extractItemIdsFromPayload(payload) {
     const ids = /* @__PURE__ */ new Set();
     const addId = (val) => {
@@ -1995,20 +2082,8 @@
         if (challengeId === void 0 && (arg.id !== void 0 || arg.challengeId !== void 0)) {
           challengeId = String(arg.id ?? arg.challengeId);
         }
-        if (arg.squad) {
-          const slotSources = [
-            safeCall(arg.squad, "getNonBrickSlots"),
-            safeCall(arg.squad, "getPlayers"),
-            safeCall(arg.squad, "getFieldPlayers"),
-            arg.squad._players
-          ];
-          for (const slots of slotSources) {
-            if (!Array.isArray(slots)) continue;
-            for (const slot of slots) {
-              const slotItem = safeCall(slot, "getItem") ?? slot?._item ?? slot?.item;
-              addId(slotItem?.id);
-            }
-          }
+        for (const sq of [arg.squad, arg._squad, safeCall(arg, "getSquad")]) {
+          for (const id of extractSquadSlotIds(sq)) ids.add(id);
         }
         if (Array.isArray(arg.selectedItems)) {
           for (const id of extractItemIdsFromArg(arg.selectedItems)) ids.add(id);
@@ -2021,10 +2096,69 @@
         }
       }
     }
-    if (ids.size === 0 && pw) {
-      for (const id of getSavedSBCSquadIds(pw, challengeId)) ids.add(id);
+    if (pw) {
+      if (ids.size === 0) {
+        for (const id of readMountedSBCSquadIds(pw, challengeId)) ids.add(id);
+      }
+      if (ids.size === 0) {
+        for (const id of getSavedSBCSquadIds(pw, challengeId)) ids.add(id);
+      }
     }
     return Array.from(ids);
+  }
+  function matchSBCSubmitUrl(methodRaw, urlRaw) {
+    const method = String(methodRaw || "GET").toUpperCase();
+    const url = String(urlRaw || "");
+    if (!url || method !== "PUT" && method !== "POST") return { matched: false };
+    const isSquadPath = /\/squad(?:\/|$|\?)/i.test(url);
+    if (isSquadPath) return { matched: false };
+    const sbcChallengeMatch = url.match(/(?:^|\/)(?:sbs|sbc)\/challenge\/(\d+)(?:\/submit)?(?:$|\?)/i);
+    if (sbcChallengeMatch) return { matched: true, challengeId: sbcChallengeMatch[1] };
+    const isOtherSbcSubmit = /(?:^|\/)(?:sbs|sbc)\/(?:[^?#]*\/)?(?:submit|complete|oneclick|streamlined|exchange)(?:\/|$|\?)/i.test(
+      url
+    );
+    return isOtherSbcSubmit ? { matched: true } : { matched: false };
+  }
+  function emitSBCSubmitOnce(pw, challengeId, candidateIds) {
+    const cleanCandidates = Array.from(
+      new Set(candidateIds.filter((n) => Number.isFinite(n) && n > 0))
+    );
+    const resolved = cleanCandidates.length > 0 ? cleanCandidates : getPendingSBCSubmitIds(pw, challengeId).length > 0 ? getPendingSBCSubmitIds(pw, challengeId) : getSavedSBCSquadIds(pw, challengeId);
+    const removedIds = Array.from(new Set(resolved.filter((n) => Number.isFinite(n) && n > 0)));
+    const lastProto = pw.__FC27E_LAST_PROTO_MUTATION__;
+    if (lastProto?.reason === "sbc_submit" && Date.now() - Number(lastProto.at || 0) < 2e3) {
+      const extraIds = removedIds.filter((id) => !lastProto.ids?.has?.(id));
+      if (extraIds.length === 0) return;
+      for (const id of extraIds) lastProto.ids?.add?.(id);
+      lastProto.at = Date.now();
+      clearSavedSBCSquad(pw, challengeId);
+      clearPendingSBCSubmit(pw);
+      pw.__FC27E_HOOK_HANDLERS__?.current?.onPoolMutated?.({
+        reason: "sbc_submit",
+        removedIds: extraIds,
+        permanent: true,
+        label: `SBC \u5DF2\u63D0\u4EA4\uFF08\u88DC\u540C\u6B65 ${extraIds.length} \u5F35\u6D88\u8017\u5361\uFF09...`
+      });
+      return;
+    }
+    markEAItemPilesDirty(pw, ["CLUB", "STORAGE", "PURCHASED", "INBOX"], true);
+    try {
+      pw.services?.Club?.clubDao?.resetStatsCache?.();
+    } catch {
+    }
+    clearSavedSBCSquad(pw, challengeId);
+    clearPendingSBCSubmit(pw);
+    pw.__FC27E_LAST_PROTO_MUTATION__ = {
+      reason: "sbc_submit",
+      at: Date.now(),
+      ids: new Set(removedIds)
+    };
+    pw.__FC27E_HOOK_HANDLERS__?.current?.onPoolMutated?.({
+      reason: "sbc_submit",
+      removedIds,
+      permanent: true,
+      label: removedIds.length > 0 ? `SBC \u5DF2\u63D0\u4EA4\uFF08\u5DF2\u8B80\u53D6 ${removedIds.length} \u5F35\u63D0\u4EA4\u5361\uFF09\uFF0C\u6B63\u5728\u66F4\u65B0\u672C\u5730\u5FEB\u53D6...` : "SBC \u5DF2\u63D0\u4EA4\uFF0C\u6B63\u5728\u81EA\u52D5\u5237\u65B0\u5361\u6C60..."
+    });
   }
   function containsAnyPlayerOrUnknown(arg) {
     if (arg == null) return true;
@@ -2336,6 +2470,20 @@
     }
     const sbcTargets = [pw.UTSBCService?.prototype, pw.services?.SBC].filter(Boolean);
     for (const target of sbcTargets) {
+      hookOnce(target, "saveChallenge", (orig) => function(...args) {
+        try {
+          const first = args[0];
+          if (first && typeof first === "object") {
+            const chId = first.id !== void 0 || first.challengeId !== void 0 ? String(first.id ?? first.challengeId) : void 0;
+            const sq = first.squad ?? first._squad ?? safeCall(first, "getSquad");
+            if (sq) {
+              recordSavedSBCSquad(pw, chId, extractSquadSlotIds(sq));
+            }
+          }
+        } catch {
+        }
+        return orig.apply(this, args);
+      });
       const methods = /* @__PURE__ */ new Set([
         "submitChallenge",
         "submitStreamlinedChallenge",
@@ -2346,33 +2494,30 @@
       ]);
       for (const method of methods) {
         hookOnce(target, method, (orig) => function(...args) {
-          let removedIds = [];
+          let preSubmitIds = [];
           let challengeId;
           try {
-            removedIds = extractSubmittedPlayerIds(args, pw);
             const first = args[0];
             if (first && typeof first === "object") {
-              challengeId = String(first.id ?? first.challengeId ?? "");
+              if (first.id !== void 0 || first.challengeId !== void 0) {
+                challengeId = String(first.id ?? first.challengeId);
+              }
+            }
+            clearPendingSBCSubmit(pw);
+            const directIds = extractSubmittedPlayerIds(args);
+            const liveIds = directIds.length > 0 ? directIds : readMountedSBCSquadIds(pw, challengeId);
+            preSubmitIds = liveIds.length > 0 ? liveIds : getSavedSBCSquadIds(pw, challengeId);
+            if (preSubmitIds.length > 0) {
+              recordPendingSBCSubmit(pw, challengeId, preSubmitIds);
+              recordSavedSBCSquad(pw, challengeId, preSubmitIds);
             }
           } catch {
-            removedIds = [];
+            preSubmitIds = [];
           }
           const res = orig.apply(this, args);
           attachSuccessObserver(res, () => {
             try {
-              markEAItemPilesDirty(pw, ["CLUB", "STORAGE", "PURCHASED", "INBOX"], true);
-              pw.services?.Club?.clubDao?.resetStatsCache?.();
-              clearSavedSBCSquad(pw, challengeId);
-              pw.__FC27E_LAST_PROTO_MUTATION__ = {
-                reason: "sbc_submit",
-                at: Date.now(),
-                ids: new Set(removedIds)
-              };
-              pw.__FC27E_HOOK_HANDLERS__?.current?.onPoolMutated?.({
-                reason: "sbc_submit",
-                removedIds,
-                label: removedIds.length > 0 ? `SBC \u5DF2\u63D0\u4EA4\uFF08\u6D88\u8017 ${removedIds.length} \u5F35\u5361\uFF09\uFF0C\u6B63\u5728\u81EA\u52D5\u5237\u65B0\u5361\u6C60...` : "SBC \u5DF2\u63D0\u4EA4\uFF0C\u6B63\u5728\u81EA\u52D5\u5237\u65B0\u5361\u6C60..."
-              });
+              emitSBCSubmitOnce(pw, challengeId, preSubmitIds);
             } catch {
             }
           });
@@ -2582,7 +2727,23 @@
         }
       );
     }
-    const handleObservedHttpSuccess = (methodRaw, urlRaw, reqBody, resText) => {
+    const capturePreSubmitIdsForHttp = (methodRaw, urlRaw, reqBody) => {
+      try {
+        const sbcMatch = matchSBCSubmitUrl(methodRaw, urlRaw);
+        if (!sbcMatch.matched) return [];
+        const fromBody = extractItemIdsFromPayload(reqBody);
+        const fromMounted = readMountedSBCSquadIds(pw, sbcMatch.challengeId);
+        const fromPending = getPendingSBCSubmitIds(pw, sbcMatch.challengeId);
+        const captured = fromBody.length > 0 ? fromBody : fromMounted.length > 0 ? fromMounted : fromPending.length > 0 ? fromPending : getSavedSBCSquadIds(pw, sbcMatch.challengeId);
+        if (captured.length > 0) {
+          recordPendingSBCSubmit(pw, sbcMatch.challengeId, captured);
+        }
+        return captured;
+      } catch {
+        return [];
+      }
+    };
+    const handleObservedHttpSuccess = (methodRaw, urlRaw, reqBody, resText, preSubmitIds = []) => {
       const method = String(methodRaw || "GET").toUpperCase();
       const url = String(urlRaw || "");
       if (!url || method === "GET" || method === "HEAD" || method === "OPTIONS") return;
@@ -2592,47 +2753,14 @@
         recordSavedSBCSquad(pw, squadSaveMatch[1], savedIds);
         return;
       }
-      const isSquadPath = /\/squad(?:\/|$|\?)/i.test(url);
-      const sbcChallengeMatch = !isSquadPath ? url.match(/(?:^|\/)(?:sbs|sbc)\/challenge\/(\d+)(?:\/submit)?(?:$|\?)/i) : null;
-      const isOtherSbcSubmit = !isSquadPath && /(?:^|\/)(?:sbs|sbc)\/(?:[^?#]*\/)?(?:submit|complete|oneclick|streamlined|exchange)(?:\/|$|\?)/i.test(
-        url
-      );
-      if ((sbcChallengeMatch || isOtherSbcSubmit) && (method === "PUT" || method === "POST")) {
-        const challengeId = sbcChallengeMatch?.[1];
-        const idSet = /* @__PURE__ */ new Set([
+      const sbcMatch = matchSBCSubmitUrl(method, url);
+      if (sbcMatch.matched) {
+        const candidateIds = [
+          ...preSubmitIds,
           ...extractItemIdsFromPayload(reqBody),
-          ...extractItemIdsFromPayload(resText),
-          ...getSavedSBCSquadIds(pw, challengeId)
-        ]);
-        const removedIds = Array.from(idSet);
-        const lastProto = pw.__FC27E_LAST_PROTO_MUTATION__;
-        if (lastProto?.reason === "sbc_submit" && Date.now() - Number(lastProto.at || 0) < 2e3) {
-          const extraIds = removedIds.filter((id) => !lastProto.ids?.has?.(id));
-          if (extraIds.length === 0) return;
-          for (const id of extraIds) lastProto.ids?.add?.(id);
-          pw.__FC27E_HOOK_HANDLERS__?.current?.onPoolMutated?.({
-            reason: "sbc_submit",
-            removedIds: extraIds,
-            label: `SBC \u5DF2\u63D0\u4EA4\uFF08\u88DC\u540C\u6B65 ${extraIds.length} \u5F35\u6D88\u8017\u5361\uFF09\uFF0C\u6B63\u5728\u81EA\u52D5\u5237\u65B0\u5361\u6C60...`
-          });
-          return;
-        }
-        markEAItemPilesDirty(pw, ["CLUB", "STORAGE", "PURCHASED", "INBOX"], true);
-        try {
-          pw.services?.Club?.clubDao?.resetStatsCache?.();
-        } catch {
-        }
-        clearSavedSBCSquad(pw, challengeId);
-        pw.__FC27E_LAST_PROTO_MUTATION__ = {
-          reason: "sbc_submit",
-          at: Date.now(),
-          ids: new Set(removedIds)
-        };
-        pw.__FC27E_HOOK_HANDLERS__?.current?.onPoolMutated?.({
-          reason: "sbc_submit",
-          removedIds,
-          label: removedIds.length > 0 ? `SBC \u5DF2\u63D0\u4EA4\uFF08\u6D88\u8017 ${removedIds.length} \u5F35\u5361\uFF09\uFF0C\u6B63\u5728\u81EA\u52D5\u5237\u65B0\u5361\u6C60...` : "SBC \u5DF2\u63D0\u4EA4\uFF0C\u6B63\u5728\u81EA\u52D5\u5237\u65B0\u5361\u6C60..."
-        });
+          ...extractItemIdsFromPayload(resText)
+        ];
+        emitSBCSubmitOnce(pw, sbcMatch.challengeId, candidateIds);
         return;
       }
       if (method === "POST" && /(?:^|\/)(?:purchased\/items|store\/[^?#]*pack|packs?\/)/i.test(url)) {
@@ -2684,6 +2812,7 @@
         const method = this.__fc27eMethod;
         const url = this.__fc27eUrl;
         const reqBody = body;
+        const preSubmitIds = capturePreSubmitIdsForHttp(method, url, reqBody);
         if (typeof this.addEventListener === "function" && url) {
           this.addEventListener(
             "load",
@@ -2691,7 +2820,7 @@
               try {
                 if (this.status >= 200 && this.status < 300) {
                   const resText = typeof this.responseText === "string" ? this.responseText : void 0;
-                  handleObservedHttpSuccess(method, url, reqBody, resText);
+                  handleObservedHttpSuccess(method, url, reqBody, resText, preSubmitIds);
                 }
               } catch {
               }
@@ -2713,6 +2842,7 @@
         const url = typeof input === "string" ? input : typeof input?.url === "string" ? input.url : String(input ?? "");
         const method = String(init?.method ?? input?.method ?? "GET").toUpperCase();
         const reqBody = init?.body;
+        const preSubmitIds = capturePreSubmitIdsForHttp(method, url, reqBody);
         const promise = origFetch(input, init);
         if (promise && typeof promise.then === "function" && method !== "GET") {
           promise.then(
@@ -2722,11 +2852,11 @@
                   const cloned = typeof resp.clone === "function" ? resp.clone() : null;
                   if (cloned && typeof cloned.text === "function") {
                     cloned.text().then(
-                      (txt) => handleObservedHttpSuccess(method, url, reqBody, txt),
-                      () => handleObservedHttpSuccess(method, url, reqBody)
+                      (txt) => handleObservedHttpSuccess(method, url, reqBody, txt, preSubmitIds),
+                      () => handleObservedHttpSuccess(method, url, reqBody, void 0, preSubmitIds)
                     );
                   } else {
-                    handleObservedHttpSuccess(method, url, reqBody);
+                    handleObservedHttpSuccess(method, url, reqBody, void 0, preSubmitIds);
                   }
                 }
               } catch {
@@ -5403,7 +5533,7 @@
   }
 
   // src/types.ts
-  var PLUGIN_VERSION = "1.3.3";
+  var PLUGIN_VERSION = "1.3.4";
   var REPO_HOMEPAGE_URL = "https://github.com/xsonwong/fc27-companion-enhancer";
   var USERSCRIPT_DOWNLOAD_URL = "https://raw.githubusercontent.com/xsonwong/fc27-companion-enhancer/main/dist/fc27-companion-enhancer.user.js";
   var DEFAULT_SETTINGS = {
@@ -7060,9 +7190,6 @@
         const permanent = event.permanent !== false;
         const idSet = new Set(event.removedIds.filter((n) => Number.isFinite(n) && n > 0));
         this.deps.bridge.removeItemsFromCache?.(Array.from(idSet), permanent);
-        if (event.reason === "sbc_submit") {
-          this.deps.bridge.invalidateCache?.(["unassigned"]);
-        }
         if (this.lastSolvePool.length > 0) {
           this.lastSolvePool = this.lastSolvePool.filter((p) => !idSet.has(p.id));
           this.lastPoolCount = this.lastSolvePool.length;
@@ -7072,7 +7199,8 @@
         this.lastPoolRefreshAt = Date.now();
         this.poolStale = false;
         if (!this.busy) {
-          const msg = event.reason === "sbc_submit" ? `\u2705 SBC \u5DF2\u63D0\u4EA4\uFF0C\u5DF2\u5373\u6642\u79FB\u9664 ${idSet.size} \u5F35\u5361\uFF08\u514D\u91CD\u8B80\u7403\u6703\uFF09` : `\u2705 \u5DF2\u5373\u6642\u79FB\u9664 ${idSet.size} \u5F35\u5361\uFF08\u514D\u91CD\u8B80\u7403\u6703\uFF09`;
+          const countSuffix = this.lastPoolCount !== null ? ` \xB7 \u5269\u9918 ${this.lastPoolCount} \u5F35` : "";
+          const msg = event.reason === "sbc_submit" ? `\u2705 SBC \u5DF2\u63D0\u4EA4\uFF1A\u5DF2\u5F9E\u5FEB\u53D6\u6263\u9664 ${idSet.size} \u5F35\u5361${countSuffix}\uFF08\u514D\u91CD\u8B80\u7403\u6703\uFF09` : `\u2705 \u5DF2\u5F9E\u5FEB\u53D6\u6263\u9664 ${idSet.size} \u5F35\u5361${countSuffix}\uFF08\u514D\u91CD\u8B80\u7403\u6703\uFF09`;
           this.setLiveStatus({
             active: false,
             stage: "done",
@@ -7080,6 +7208,9 @@
             percent: 100,
             resetTimer: true
           });
+          if (event.reason === "sbc_submit") {
+            this.showToast(msg, "success");
+          }
           this.deps.onStateChange?.();
         }
         if (this.isOpen && this.activeTab !== "templates") {
@@ -7164,6 +7295,20 @@
       }
       if (event.reason === "sbc_submit" && this.isOpen && this.activeTab === "sbc") {
         void this.renderDrawer();
+      }
+      if (!isWarm && event.reason !== "pack_open") {
+        if (!this.busy && event.reason === "sbc_submit") {
+          const removedCount = event.removedIds?.length ?? 0;
+          const msg = removedCount > 0 ? `\u2705 SBC \u5DF2\u63D0\u4EA4\uFF08\u5DF2\u8A18\u9304\u6D88\u8017 ${removedCount} \u5F35\u5361\uFF0C\u5F85\u4E0B\u6B21\u6C42\u89E3\u6642\u540C\u6B65\uFF09` : "\u2705 SBC \u5DF2\u63D0\u4EA4\uFF08\u5F85\u4E0B\u6B21\u6C42\u89E3\u6642\u8B80\u53D6\u6700\u65B0\u5361\u6C60\uFF09";
+          this.setLiveStatus({
+            active: false,
+            stage: "done",
+            message: msg,
+            percent: 100,
+            resetTimer: true
+          });
+        }
+        return;
       }
       if (!this.deps.settings.autoRefreshPool) {
         const shortLabel = event.label.replace(/，正在自動刷新卡池\.\.\.$/, "");
@@ -7504,12 +7649,13 @@
       const externalPitchCleared = challenge.kind === "traditional" && this.solvedChallengeId === challenge.id && Boolean(this.lastTradResult?.squad.some(Boolean)) && challenge.existingPlayers.every((p) => p === null);
       const mustForceFull = externalPitchCleared;
       const isWarm = Boolean(this.deps.bridge.hasWarmInventoryCache?.());
+      const usedWarmCache = isWarm && !mustForceFull && !this.poolStale;
       this.cancelPendingAutoRefresh();
       this.busy = true;
       this.setLiveStatus({
         active: true,
         stage: "pool",
-        message: mustForceFull ? "\u5075\u6E2C\u5230\u9663\u5BB9\u5DF2\u88AB\u6E05\u7A7A\uFF0C\u6B63\u5728\u5F37\u5236\u91CD\u65B0\u8B80\u53D6\u6700\u65B0\u7403\u6703\u8207\u5009\u5EAB..." : isWarm && !this.poolStale ? "\u4F7F\u7528\u672C\u5730\u5FEB\u53D6\u6E96\u5099\u8A08\u7B97 SBC \u65B9\u6848..." : "\u6B63\u5728\u8B80\u53D6\u7403\u6703\u3001SBC \u5009\u5EAB\u53CA\u672A\u5206\u914D\u5361\u6C60...",
+        message: mustForceFull ? "\u5075\u6E2C\u5230\u9663\u5BB9\u5DF2\u88AB\u6E05\u7A7A\uFF0C\u6B63\u5728\u5F37\u5236\u91CD\u65B0\u8B80\u53D6\u6700\u65B0\u7403\u6703\u8207\u5009\u5EAB..." : usedWarmCache ? "\u26A1 \u4F7F\u7528\u672C\u5730\u5FEB\u53D6\uFF08\u514D\u91CD\u8B80\u5361\u6C60\uFF09\uFF0C\u6E96\u5099\u8A08\u7B97 SBC \u65B9\u6848..." : "\u6B63\u5728\u8B80\u53D6\u7403\u6703\u3001SBC \u5009\u5EAB\u53CA\u672A\u5206\u914D\u5361\u6C60...",
         percent: 5,
         resetTimer: true
       });
@@ -7532,7 +7678,7 @@
           this.setLiveStatus({
             active: true,
             stage: "solve",
-            message: `\u5DF2\u53D6\u5F97 ${inventory.length} \u5F35\u5361\uFF0C\u958B\u59CB\u8A08\u7B97 6 \u500B SBC \u65B9\u6848...`,
+            message: usedWarmCache ? `\u26A1 \u672C\u5730\u5FEB\u53D6 ${inventory.length} \u5F35\uFF08\u514D\u91CD\u8B80\uFF09\uFF0C\u6B63\u5728\u8A08\u7B97 6 \u500B SBC \u65B9\u6848...` : `\u5DF2\u53D6\u5F97 ${inventory.length} \u5F35\u5361\uFF0C\u958B\u59CB\u8A08\u7B97 6 \u500B SBC \u65B9\u6848...`,
             percent: 10
           });
           const plans2 = await solveTraditionalSBCPlansAsync(

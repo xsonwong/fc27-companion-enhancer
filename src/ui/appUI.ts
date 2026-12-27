@@ -458,7 +458,7 @@ export class AppUI {
     );
 
     // Fast-path A: Known removed IDs (SBC submit / discard / list) when cache is already warm ->
-    // patch locally in 0ms without re-scanning 20-45 pages of Club!
+    // patch locally in 0ms without re-scanning Club, Storage, or Unassigned!
     if (
       (event.reason === 'sbc_submit' || event.reason === 'item_discard') &&
       event.removedIds &&
@@ -468,10 +468,6 @@ export class AppUI {
       const permanent = event.permanent !== false;
       const idSet = new Set(event.removedIds.filter((n) => Number.isFinite(n) && n > 0));
       this.deps.bridge.removeItemsFromCache?.(Array.from(idSet), permanent);
-      if (event.reason === 'sbc_submit') {
-        // Player SBC rewards land in Unassigned; Club & Storage stay 100% valid
-        this.deps.bridge.invalidateCache?.(['unassigned']);
-      }
       if (this.lastSolvePool.length > 0) {
         this.lastSolvePool = this.lastSolvePool.filter((p) => !idSet.has(p.id));
         this.lastPoolCount = this.lastSolvePool.length;
@@ -482,10 +478,12 @@ export class AppUI {
       this.poolStale = false;
 
       if (!this.busy) {
+        const countSuffix =
+          this.lastPoolCount !== null ? ` · 剩餘 ${this.lastPoolCount} 張` : '';
         const msg =
           event.reason === 'sbc_submit'
-            ? `✅ SBC 已提交，已即時移除 ${idSet.size} 張卡（免重讀球會）`
-            : `✅ 已即時移除 ${idSet.size} 張卡（免重讀球會）`;
+            ? `✅ SBC 已提交：已從快取扣除 ${idSet.size} 張卡${countSuffix}（免重讀球會）`
+            : `✅ 已從快取扣除 ${idSet.size} 張卡${countSuffix}（免重讀球會）`;
         this.setLiveStatus({
           active: false,
           stage: 'done',
@@ -493,6 +491,9 @@ export class AppUI {
           percent: 100,
           resetTimer: true,
         });
+        if (event.reason === 'sbc_submit') {
+          this.showToast(msg, 'success');
+        }
         this.deps.onStateChange?.();
       }
       if (this.isOpen && this.activeTab !== 'templates') {
@@ -594,6 +595,25 @@ export class AppUI {
 
     if (event.reason === 'sbc_submit' && this.isOpen && this.activeTab === 'sbc') {
       void this.renderDrawer();
+    }
+
+    // If user hasn't warmed the Club cache yet, don't start an unrequested 40-page Club scan in the background
+    if (!isWarm && event.reason !== 'pack_open') {
+      if (!this.busy && event.reason === 'sbc_submit') {
+        const removedCount = event.removedIds?.length ?? 0;
+        const msg =
+          removedCount > 0
+            ? `✅ SBC 已提交（已記錄消耗 ${removedCount} 張卡，待下次求解時同步）`
+            : '✅ SBC 已提交（待下次求解時讀取最新卡池）';
+        this.setLiveStatus({
+          active: false,
+          stage: 'done',
+          message: msg,
+          percent: 100,
+          resetTimer: true,
+        });
+      }
+      return;
     }
 
     if (!this.deps.settings.autoRefreshPool) {
@@ -1029,6 +1049,7 @@ export class AppUI {
       challenge.existingPlayers.every((p) => p === null);
     const mustForceFull = externalPitchCleared;
     const isWarm = Boolean(this.deps.bridge.hasWarmInventoryCache?.());
+    const usedWarmCache = isWarm && !mustForceFull && !this.poolStale;
 
     this.cancelPendingAutoRefresh();
     this.busy = true;
@@ -1037,8 +1058,8 @@ export class AppUI {
       stage: 'pool',
       message: mustForceFull
         ? '偵測到陣容已被清空，正在強制重新讀取最新球會與倉庫...'
-        : isWarm && !this.poolStale
-        ? '使用本地快取準備計算 SBC 方案...'
+        : usedWarmCache
+        ? '⚡ 使用本地快取（免重讀卡池），準備計算 SBC 方案...'
         : '正在讀取球會、SBC 倉庫及未分配卡池...',
       percent: 5,
       resetTimer: true,
@@ -1064,7 +1085,9 @@ export class AppUI {
         this.setLiveStatus({
           active: true,
           stage: 'solve',
-          message: `已取得 ${inventory.length} 張卡，開始計算 6 個 SBC 方案...`,
+          message: usedWarmCache
+            ? `⚡ 本地快取 ${inventory.length} 張（免重讀），正在計算 6 個 SBC 方案...`
+            : `已取得 ${inventory.length} 張卡，開始計算 6 個 SBC 方案...`,
           percent: 10,
         });
 

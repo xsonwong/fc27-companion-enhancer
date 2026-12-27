@@ -376,22 +376,31 @@ test('Built min bundle mounts idempotently in jsdom and runs SBC solve, Streamli
     return origGetAll(onProgress, forceRefresh);
   };
 
+  let invalidateScopesLog: Array<string[] | undefined> = [];
+  const origInvalidate = api.bridge.invalidateCache.bind(api.bridge);
+  api.bridge.invalidateCache = (scopes?: any) => {
+    invalidateScopesLog.push(scopes ? [...scopes] : undefined);
+    return origInvalidate(scopes);
+  };
+
   const countBeforeSubmit = (await origGetAll()).length;
   api.ui.handlePoolMutated({
     reason: 'sbc_submit',
     removedIds: [1101, 1102],
     label: 'SBC 已提交（消耗 2 張卡），正在自動刷新卡池...',
   });
-  // Old plans cleared immediately upon SBC submit & warm cache patched locally in 0ms (NO full Club re-scan!)
+  // Old plans cleared immediately upon SBC submit & warm cache patched locally in 0ms (NO scope invalidation!)
   await new Promise((r) => setTimeout(r, 40));
   assert.equal(win.document.querySelectorAll('.fc27e-plan-card').length, 0);
   assert.equal(inventoryFetchCount, 0, 'SBC submit with known removedIds must patch locally without re-scanning Club');
+  assert.equal(invalidateScopesLog.length, 0, 'Known-ID SBC submit must keep Club, Storage & Unassigned warm');
   const syncAfterSbc = api.ui.getPoolSyncState();
   assert.equal(syncAfterSbc.poolStale, false);
   assert.equal(syncAfterSbc.lastPoolCount, countBeforeSubmit - 2);
   assert.ok(win.document.getElementById('fc27e-live-status')!.textContent!.includes('免重讀球會'));
+  api.bridge.invalidateCache = origInvalidate;
 
-  // Fallback: SBC submit with unknown IDs triggers scoped background refresh
+  // Fallback: SBC submit with unknown IDs triggers scoped background refresh when cache is warm
   inventoryFetchCount = 0;
   api.ui.handlePoolMutated({
     reason: 'sbc_submit',

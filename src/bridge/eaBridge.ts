@@ -23,7 +23,7 @@ import { getPageWindow } from '../utils/env';
 const BATCH_SIZE = 91;
 const CLUB_CACHE_TTL_MS = 30 * 60_000; // 30-minute Club cache (incrementally patched on mutations)
 const STORAGE_CACHE_TTL_MS = 15 * 60_000; // 15-minute SBC Storage cache
-const UNASSIGNED_CACHE_TTL_MS = 45_000; // 45-second Unassigned cache (invalidated on pack open/move)
+const UNASSIGNED_CACHE_TTL_MS = 3 * 60_000; // 3-minute Unassigned cache (invalidated immediately on pack open/move)
 const STOP_STATUS_CODES = new Set([401, 426, 429, 458, 512, 521]);
 
 const sleep = (ms: number) =>
@@ -1513,7 +1513,6 @@ export class RealEABridge implements CompanionBridge {
         );
         if (res?.success) {
           this.removeItemsFromCache(itemIds, true);
-          this.invalidateCache(['unassigned']);
           safeCall(workAreaCtrl, 'refresh');
           safeCall(workAreaCtrl, 'updateView');
           await this.syncMainView({ movedDestinations: ['storage', 'club'], movedIds: itemIds });
@@ -2113,6 +2112,115 @@ function clearSavedSBCSquad(pw: any, challengeId?: unknown): void {
   store.delete('__last__');
 }
 
+function recordPendingSBCSubmit(pw: any, challengeId: unknown, ids: number[]): void {
+  const cleanIds = Array.from(new Set(ids.filter((n) => Number.isFinite(n) && n > 0)));
+  if (cleanIds.length === 0) return;
+  const key = challengeId !== undefined && challengeId !== null ? String(challengeId) : '';
+  pw.__FC27E_PENDING_SBC_SUBMIT__ = {
+    challengeId: key,
+    ids: cleanIds,
+    at: Date.now(),
+  };
+}
+
+function getPendingSBCSubmitIds(pw: any, challengeId?: unknown): number[] {
+  const pending = pw?.__FC27E_PENDING_SBC_SUBMIT__;
+  if (!pending || !Array.isArray(pending.ids)) return [];
+  if (Date.now() - Number(pending.at || 0) > 15_000) return [];
+  const key = challengeId !== undefined && challengeId !== null ? String(challengeId) : '';
+  if (key && pending.challengeId && pending.challengeId !== key) return [];
+  return pending.ids.slice();
+}
+
+function clearPendingSBCSubmit(pw: any): void {
+  if (pw) pw.__FC27E_PENDING_SBC_SUBMIT__ = null;
+}
+
+function extractSquadSlotIds(squad: any): number[] {
+  if (!squad || typeof squad !== 'object') return [];
+  const ids = new Set<number>();
+  const slotSources = [
+    safeCall(squad, 'getNonBrickSlots'),
+    safeCall(squad, 'getFieldPlayers'),
+    safeCall(squad, 'getPlayers'),
+    squad._players,
+    squad.players,
+  ];
+  for (const slots of slotSources) {
+    if (!Array.isArray(slots)) continue;
+    for (const slot of slots) {
+      if (!slot || typeof slot !== 'object') continue;
+      if (slot.isBrick === true || safeCall(slot, 'isBrick') === true) continue;
+      const slotItem = safeCall(slot, 'getItem') ?? slot._item ?? slot.item ?? slot;
+      if (!slotItem || typeof slotItem !== 'object') continue;
+      if (slotItem.concept === true || slotItem.isConceptPlayer === true) continue;
+      if (typeof slotItem.isPlayer === 'function' && safeCall(slotItem, 'isPlayer') === false) {
+        continue;
+      }
+      const n = Number(slotItem.id ?? slotItem._metaData?.id ?? 0);
+      if (Number.isFinite(n) && n > 0) ids.add(n);
+    }
+  }
+  return Array.from(ids);
+}
+
+/**
+ * Reads the player IDs currently placed in any mounted EA Traditional or One-Click/Streamlined
+ * SBC screen RIGHT BEFORE submit leaves the browser (works even if the user filled or edited
+ * the SBC manually without using our plugin's Solve button).
+ */
+function readMountedSBCSquadIds(pw: any, targetChallengeId?: unknown): number[] {
+  if (!pw) return [];
+  const targetKey =
+    targetChallengeId !== undefined && targetChallengeId !== null && String(targetChallengeId) !== ''
+      ? String(targetChallengeId)
+      : '';
+  const exactIds = new Set<number>();
+  const fallbackIds = new Set<number>();
+
+  try {
+    for (const ctrl of collectMountedControllers(pw)) {
+      const vm = safeCall(ctrl, 'getViewModel') ?? ctrl._viewModel ?? ctrl.viewModel;
+      const ch = ctrl._challenge ?? ctrl.challenge ?? ctrl._sbcChallenge ?? vm?.challenge ?? vm?._challenge;
+      const chId =
+        ch && (ch.id !== undefined || ch.challengeId !== undefined)
+          ? String(ch.id ?? ch.challengeId)
+          : '';
+      const bucket = targetKey && chId === targetKey ? exactIds : fallbackIds;
+
+      const squadCandidates = [
+        ch?.squad,
+        ch?._squad,
+        safeCall(ch, 'getSquad'),
+        ctrl._squad,
+        ctrl.squad,
+        safeCall(ctrl, 'getSquad'),
+      ];
+      for (const sq of squadCandidates) {
+        for (const id of extractSquadSlotIds(sq)) bucket.add(id);
+      }
+
+      if (vm) {
+        const selectedSources = [
+          safeCall(vm, 'getSelectedItems'),
+          vm.selectedItems,
+          vm._selectedItems,
+          safeCall(vm, 'getSelectedItemIds'),
+          vm.selectedItemIds,
+          vm._selectedItemIds,
+        ];
+        for (const src of selectedSources) {
+          for (const id of extractItemIdsFromArg(src)) bucket.add(id);
+        }
+      }
+    }
+  } catch {
+    // Never disrupt EA submit lifecycle
+  }
+
+  return exactIds.size > 0 ? Array.from(exactIds) : Array.from(fallbackIds);
+}
+
 function extractItemIdsFromPayload(payload: unknown): number[] {
   const ids = new Set<number>();
   const addId = (val: unknown) => {
@@ -2192,20 +2300,8 @@ function extractSubmittedPlayerIds(args: any[], pw?: any): number[] {
       if (challengeId === undefined && (arg.id !== undefined || arg.challengeId !== undefined)) {
         challengeId = String(arg.id ?? arg.challengeId);
       }
-      if (arg.squad) {
-        const slotSources = [
-          safeCall(arg.squad, 'getNonBrickSlots'),
-          safeCall(arg.squad, 'getPlayers'),
-          safeCall(arg.squad, 'getFieldPlayers'),
-          arg.squad._players,
-        ];
-        for (const slots of slotSources) {
-          if (!Array.isArray(slots)) continue;
-          for (const slot of slots) {
-            const slotItem = safeCall(slot, 'getItem') ?? slot?._item ?? slot?.item;
-            addId(slotItem?.id);
-          }
-        }
+      for (const sq of [arg.squad, arg._squad, safeCall(arg, 'getSquad')]) {
+        for (const id of extractSquadSlotIds(sq)) ids.add(id);
       }
       if (Array.isArray(arg.selectedItems)) {
         for (const id of extractItemIdsFromArg(arg.selectedItems)) ids.add(id);
@@ -2218,10 +2314,90 @@ function extractSubmittedPlayerIds(args: any[], pw?: any): number[] {
       }
     }
   }
-  if (ids.size === 0 && pw) {
-    for (const id of getSavedSBCSquadIds(pw, challengeId)) ids.add(id);
+  if (pw) {
+    if (ids.size === 0) {
+      for (const id of readMountedSBCSquadIds(pw, challengeId)) ids.add(id);
+    }
+    if (ids.size === 0) {
+      for (const id of getSavedSBCSquadIds(pw, challengeId)) ids.add(id);
+    }
   }
   return Array.from(ids);
+}
+
+function matchSBCSubmitUrl(
+  methodRaw: unknown,
+  urlRaw: unknown
+): { matched: boolean; challengeId?: string } {
+  const method = String(methodRaw || 'GET').toUpperCase();
+  const url = String(urlRaw || '');
+  if (!url || (method !== 'PUT' && method !== 'POST')) return { matched: false };
+  const isSquadPath = /\/squad(?:\/|$|\?)/i.test(url);
+  if (isSquadPath) return { matched: false };
+  const sbcChallengeMatch = url.match(/(?:^|\/)(?:sbs|sbc)\/challenge\/(\d+)(?:\/submit)?(?:$|\?)/i);
+  if (sbcChallengeMatch) return { matched: true, challengeId: sbcChallengeMatch[1] };
+  const isOtherSbcSubmit =
+    /(?:^|\/)(?:sbs|sbc)\/(?:[^?#]*\/)?(?:submit|complete|oneclick|streamlined|exchange)(?:\/|$|\?)/i.test(
+      url
+    );
+  return isOtherSbcSubmit ? { matched: true } : { matched: false };
+}
+
+function emitSBCSubmitOnce(
+  pw: any,
+  challengeId: string | undefined,
+  candidateIds: number[]
+): void {
+  const cleanCandidates = Array.from(
+    new Set(candidateIds.filter((n) => Number.isFinite(n) && n > 0))
+  );
+  const resolved =
+    cleanCandidates.length > 0
+      ? cleanCandidates
+      : getPendingSBCSubmitIds(pw, challengeId).length > 0
+      ? getPendingSBCSubmitIds(pw, challengeId)
+      : getSavedSBCSquadIds(pw, challengeId);
+  const removedIds = Array.from(new Set(resolved.filter((n) => Number.isFinite(n) && n > 0)));
+
+  const lastProto = pw.__FC27E_LAST_PROTO_MUTATION__;
+  if (lastProto?.reason === 'sbc_submit' && Date.now() - Number(lastProto.at || 0) < 2000) {
+    const extraIds = removedIds.filter((id) => !lastProto.ids?.has?.(id));
+    if (extraIds.length === 0) return;
+    for (const id of extraIds) lastProto.ids?.add?.(id);
+    lastProto.at = Date.now();
+    clearSavedSBCSquad(pw, challengeId);
+    clearPendingSBCSubmit(pw);
+    pw.__FC27E_HOOK_HANDLERS__?.current?.onPoolMutated?.({
+      reason: 'sbc_submit',
+      removedIds: extraIds,
+      permanent: true,
+      label: `SBC 已提交（補同步 ${extraIds.length} 張消耗卡）...`,
+    });
+    return;
+  }
+
+  markEAItemPilesDirty(pw, ['CLUB', 'STORAGE', 'PURCHASED', 'INBOX'], true);
+  try {
+    pw.services?.Club?.clubDao?.resetStatsCache?.();
+  } catch {
+    // ignore
+  }
+  clearSavedSBCSquad(pw, challengeId);
+  clearPendingSBCSubmit(pw);
+  pw.__FC27E_LAST_PROTO_MUTATION__ = {
+    reason: 'sbc_submit',
+    at: Date.now(),
+    ids: new Set(removedIds),
+  };
+  pw.__FC27E_HOOK_HANDLERS__?.current?.onPoolMutated?.({
+    reason: 'sbc_submit',
+    removedIds,
+    permanent: true,
+    label:
+      removedIds.length > 0
+        ? `SBC 已提交（已讀取 ${removedIds.length} 張提交卡），正在更新本地快取...`
+        : 'SBC 已提交，正在自動刷新卡池...',
+  });
 }
 
 function containsAnyPlayerOrUnknown(arg: any): boolean {
@@ -2642,9 +2818,30 @@ export function installEAPrototypeHooks(handlersRef: { current: CardHookHandlers
     // ignore
   }
 
-  // 2. SBC Submission hooks (Traditional & FC 27 Streamlined / One-Click SBC)
+  // 2. SBC Submission & Save hooks (Traditional & FC 27 Streamlined / One-Click SBC)
   const sbcTargets = [pw.UTSBCService?.prototype, pw.services?.SBC].filter(Boolean);
   for (const target of sbcTargets) {
+    // 2a. Track EA native saveChallenge so manual card edits in EA UI stay recorded pre-submit
+    hookOnce(target, 'saveChallenge', (orig) => function (this: any, ...args: any[]) {
+      try {
+        const first = args[0];
+        if (first && typeof first === 'object') {
+          const chId =
+            first.id !== undefined || first.challengeId !== undefined
+              ? String(first.id ?? first.challengeId)
+              : undefined;
+          const sq = first.squad ?? first._squad ?? safeCall(first, 'getSquad');
+          if (sq) {
+            recordSavedSBCSquad(pw, chId, extractSquadSlotIds(sq));
+          }
+        }
+      } catch {
+        // ignore
+      }
+      return orig.apply(this, args);
+    });
+
+    // 2b. Snapshot ALL submitted player IDs BEFORE orig.apply sends the submit request
     const methods = new Set<string>([
       'submitChallenge',
       'submitStreamlinedChallenge',
@@ -2655,36 +2852,31 @@ export function installEAPrototypeHooks(handlersRef: { current: CardHookHandlers
     ]);
     for (const method of methods) {
       hookOnce(target, method, (orig) => function (this: any, ...args: any[]) {
-        let removedIds: number[] = [];
+        let preSubmitIds: number[] = [];
         let challengeId: string | undefined;
         try {
-          removedIds = extractSubmittedPlayerIds(args, pw);
           const first = args[0];
           if (first && typeof first === 'object') {
-            challengeId = String(first.id ?? first.challengeId ?? '');
+            if (first.id !== undefined || first.challengeId !== undefined) {
+              challengeId = String(first.id ?? first.challengeId);
+            }
+          }
+          clearPendingSBCSubmit(pw);
+          const directIds = extractSubmittedPlayerIds(args);
+          const liveIds =
+            directIds.length > 0 ? directIds : readMountedSBCSquadIds(pw, challengeId);
+          preSubmitIds = liveIds.length > 0 ? liveIds : getSavedSBCSquadIds(pw, challengeId);
+          if (preSubmitIds.length > 0) {
+            recordPendingSBCSubmit(pw, challengeId, preSubmitIds);
+            recordSavedSBCSquad(pw, challengeId, preSubmitIds);
           }
         } catch {
-          removedIds = [];
+          preSubmitIds = [];
         }
         const res = orig.apply(this, args);
         attachSuccessObserver(res, () => {
           try {
-            markEAItemPilesDirty(pw, ['CLUB', 'STORAGE', 'PURCHASED', 'INBOX'], true);
-            pw.services?.Club?.clubDao?.resetStatsCache?.();
-            clearSavedSBCSquad(pw, challengeId);
-            pw.__FC27E_LAST_PROTO_MUTATION__ = {
-              reason: 'sbc_submit',
-              at: Date.now(),
-              ids: new Set(removedIds),
-            };
-            pw.__FC27E_HOOK_HANDLERS__?.current?.onPoolMutated?.({
-              reason: 'sbc_submit',
-              removedIds,
-              label:
-                removedIds.length > 0
-                  ? `SBC 已提交（消耗 ${removedIds.length} 張卡），正在自動刷新卡池...`
-                  : 'SBC 已提交，正在自動刷新卡池...',
-            });
+            emitSBCSubmitOnce(pw, challengeId, preSubmitIds);
           } catch {
             // ignore
           }
@@ -2924,11 +3116,40 @@ export function installEAPrototypeHooks(handlersRef: { current: CardHookHandlers
   }
 
   // 6. Passive read-only XHR/fetch observer (fallback when EA lazy-loads or renames SBC/Pack service methods)
+  const capturePreSubmitIdsForHttp = (
+    methodRaw: unknown,
+    urlRaw: unknown,
+    reqBody: unknown
+  ): number[] => {
+    try {
+      const sbcMatch = matchSBCSubmitUrl(methodRaw, urlRaw);
+      if (!sbcMatch.matched) return [];
+      const fromBody = extractItemIdsFromPayload(reqBody);
+      const fromMounted = readMountedSBCSquadIds(pw, sbcMatch.challengeId);
+      const fromPending = getPendingSBCSubmitIds(pw, sbcMatch.challengeId);
+      const captured =
+        fromBody.length > 0
+          ? fromBody
+          : fromMounted.length > 0
+          ? fromMounted
+          : fromPending.length > 0
+          ? fromPending
+          : getSavedSBCSquadIds(pw, sbcMatch.challengeId);
+      if (captured.length > 0) {
+        recordPendingSBCSubmit(pw, sbcMatch.challengeId, captured);
+      }
+      return captured;
+    } catch {
+      return [];
+    }
+  };
+
   const handleObservedHttpSuccess = (
     methodRaw: string,
     urlRaw: string,
     reqBody: unknown,
-    resText?: string
+    resText?: string,
+    preSubmitIds: number[] = []
   ) => {
     const method = String(methodRaw || 'GET').toUpperCase();
     const url = String(urlRaw || '');
@@ -2943,57 +3164,14 @@ export function installEAPrototypeHooks(handlersRef: { current: CardHookHandlers
     }
 
     // 6b. Detect SBC Submit (Traditional PUT /sbs/challenge/{id}, or Streamlined/One-Click submit)
-    const isSquadPath = /\/squad(?:\/|$|\?)/i.test(url);
-    const sbcChallengeMatch = !isSquadPath
-      ? url.match(/(?:^|\/)(?:sbs|sbc)\/challenge\/(\d+)(?:\/submit)?(?:$|\?)/i)
-      : null;
-    const isOtherSbcSubmit =
-      !isSquadPath &&
-      /(?:^|\/)(?:sbs|sbc)\/(?:[^?#]*\/)?(?:submit|complete|oneclick|streamlined|exchange)(?:\/|$|\?)/i.test(
-        url
-      );
-
-    if ((sbcChallengeMatch || isOtherSbcSubmit) && (method === 'PUT' || method === 'POST')) {
-      const challengeId = sbcChallengeMatch?.[1];
-      const idSet = new Set<number>([
+    const sbcMatch = matchSBCSubmitUrl(method, url);
+    if (sbcMatch.matched) {
+      const candidateIds = [
+        ...preSubmitIds,
         ...extractItemIdsFromPayload(reqBody),
         ...extractItemIdsFromPayload(resText),
-        ...getSavedSBCSquadIds(pw, challengeId),
-      ]);
-      const removedIds = Array.from(idSet);
-      const lastProto = pw.__FC27E_LAST_PROTO_MUTATION__;
-      if (lastProto?.reason === 'sbc_submit' && Date.now() - Number(lastProto.at || 0) < 2000) {
-        const extraIds = removedIds.filter((id) => !lastProto.ids?.has?.(id));
-        if (extraIds.length === 0) return;
-        for (const id of extraIds) lastProto.ids?.add?.(id);
-        pw.__FC27E_HOOK_HANDLERS__?.current?.onPoolMutated?.({
-          reason: 'sbc_submit',
-          removedIds: extraIds,
-          label: `SBC 已提交（補同步 ${extraIds.length} 張消耗卡），正在自動刷新卡池...`,
-        });
-        return;
-      }
-
-      markEAItemPilesDirty(pw, ['CLUB', 'STORAGE', 'PURCHASED', 'INBOX'], true);
-      try {
-        pw.services?.Club?.clubDao?.resetStatsCache?.();
-      } catch {
-        // ignore
-      }
-      clearSavedSBCSquad(pw, challengeId);
-      pw.__FC27E_LAST_PROTO_MUTATION__ = {
-        reason: 'sbc_submit',
-        at: Date.now(),
-        ids: new Set(removedIds),
-      };
-      pw.__FC27E_HOOK_HANDLERS__?.current?.onPoolMutated?.({
-        reason: 'sbc_submit',
-        removedIds,
-        label:
-          removedIds.length > 0
-            ? `SBC 已提交（消耗 ${removedIds.length} 張卡），正在自動刷新卡池...`
-            : 'SBC 已提交，正在自動刷新卡池...',
-      });
+      ];
+      emitSBCSubmitOnce(pw, sbcMatch.challengeId, candidateIds);
       return;
     }
 
@@ -3061,6 +3239,8 @@ export function installEAPrototypeHooks(handlersRef: { current: CardHookHandlers
       const method = this.__fc27eMethod;
       const url = this.__fc27eUrl;
       const reqBody = body;
+      // Read the exact cards on screen BEFORE the SBC submit request leaves the browser
+      const preSubmitIds = capturePreSubmitIdsForHttp(method, url, reqBody);
       if (typeof this.addEventListener === 'function' && url) {
         this.addEventListener(
           'load',
@@ -3069,7 +3249,7 @@ export function installEAPrototypeHooks(handlersRef: { current: CardHookHandlers
               if (this.status >= 200 && this.status < 300) {
                 const resText =
                   typeof this.responseText === 'string' ? this.responseText : undefined;
-                handleObservedHttpSuccess(method, url, reqBody, resText);
+                handleObservedHttpSuccess(method, url, reqBody, resText, preSubmitIds);
               }
             } catch {
               // Never interfere with EA XHR callbacks
@@ -3101,6 +3281,8 @@ export function installEAPrototypeHooks(handlersRef: { current: CardHookHandlers
           : String(input ?? '');
       const method = String(init?.method ?? input?.method ?? 'GET').toUpperCase();
       const reqBody = init?.body;
+      // Read the exact cards on screen BEFORE fetch sends the SBC submit request
+      const preSubmitIds = capturePreSubmitIdsForHttp(method, url, reqBody);
       const promise = origFetch(input, init);
       if (promise && typeof promise.then === 'function' && method !== 'GET') {
         promise.then(
@@ -3110,11 +3292,12 @@ export function installEAPrototypeHooks(handlersRef: { current: CardHookHandlers
                 const cloned = typeof resp.clone === 'function' ? resp.clone() : null;
                 if (cloned && typeof cloned.text === 'function') {
                   cloned.text().then(
-                    (txt: string) => handleObservedHttpSuccess(method, url, reqBody, txt),
-                    () => handleObservedHttpSuccess(method, url, reqBody)
+                    (txt: string) =>
+                      handleObservedHttpSuccess(method, url, reqBody, txt, preSubmitIds),
+                    () => handleObservedHttpSuccess(method, url, reqBody, undefined, preSubmitIds)
                   );
                 } else {
-                  handleObservedHttpSuccess(method, url, reqBody);
+                  handleObservedHttpSuccess(method, url, reqBody, undefined, preSubmitIds);
                 }
               }
             } catch {
