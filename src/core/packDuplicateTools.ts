@@ -98,6 +98,7 @@ export async function executeUnassignedPlan(
   movedIds: number[];
   failed: number;
   aborted: boolean;
+  lastError?: string;
 }> {
   const actionable = plan.items.filter((entry) => entry.action !== 'skip');
   let movedToStorage = 0;
@@ -105,6 +106,7 @@ export async function executeUnassignedPlan(
   let movedToTransfer = 0;
   const movedIds: number[] = [];
   let failed = 0;
+  let lastError: string | undefined;
 
   const destLabel = (dest: 'club' | 'storage' | 'transfer') =>
     dest === 'storage' ? 'SBC 倉庫' : dest === 'club' ? '球會' : '轉會名單';
@@ -138,7 +140,10 @@ export async function executeUnassignedPlan(
               await onBatchMoved?.({ destination: dest, movedIds: okIds });
             }
             const missed = Math.max(0, chunk.length - okIds.length);
-            if (missed > 0) failed += missed;
+            if (missed > 0) {
+              failed += missed;
+              if (res.message) lastError = res.message;
+            }
             return okIds.length > 0;
           },
         });
@@ -153,6 +158,7 @@ export async function executeUnassignedPlan(
           const res = await bridge.moveItem(entry.item, dest);
           if (!res.success) {
             failed += 1;
+            if (res.message) lastError = res.message;
             return false;
           }
           recordMoved(dest, [entry.item.id]);
@@ -164,5 +170,5 @@ export async function executeUnassignedPlan(
   }
 
   const { aborted } = await queue.runBatch(tasks, onProgress);
-  return { movedToStorage, movedToClub, movedToTransfer, movedIds, failed, aborted };
+  return { movedToStorage, movedToClub, movedToTransfer, movedIds, failed, aborted, lastError };
 }

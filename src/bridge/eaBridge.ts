@@ -672,11 +672,50 @@ export function normalizeEASBCSet(rawSet: any, pw: any = getPageWindow()): SBCSe
   };
 }
 
-function observeAsPromise<T = any>(observable: any): Promise<T> {
+function observeAsPromise<T = any>(observable: any, timeoutMs = 12_000): Promise<T> {
+  if (!observable) return Promise.resolve({ success: false } as unknown as T);
+  if (typeof observable.observe !== 'function' && typeof observable.then === 'function') {
+    return new Promise((resolve) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        resolve({ success: false, status: 408 } as unknown as T);
+      }, timeoutMs);
+      observable.then(
+        (res: any) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve((res ?? { success: true }) as T);
+        },
+        () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve({ success: false } as unknown as T);
+        }
+      );
+    });
+  }
   return new Promise((resolve) => {
+    let settled = false;
+    const token = {};
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try {
+        observable.unobserve?.(token);
+      } catch {
+        // ignore
+      }
+      resolve({ success: false, status: 408 } as unknown as T);
+    }, timeoutMs);
     try {
-      const token = {};
       observable.observe(token, (_sender: any, response: any) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
         try {
           observable.unobserve?.(token);
         } catch {
@@ -685,7 +724,11 @@ function observeAsPromise<T = any>(observable: any): Promise<T> {
         resolve(response as T);
       });
     } catch {
-      resolve({ success: false } as unknown as T);
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        resolve({ success: false } as unknown as T);
+      }
     }
   });
 }
@@ -695,6 +738,7 @@ export class RealEABridge implements CompanionBridge {
   private clubCache: { items: NormalizedPlayerItem[]; fetchedAt: number } | null = null;
   private storageCache: { items: NormalizedPlayerItem[]; fetchedAt: number } | null = null;
   private unassignedCache: { items: NormalizedPlayerItem[]; fetchedAt: number } | null = null;
+  private lastUnassignedNonPlayerRaws: any[] = [];
   private consumedItemIds = new Set<number>();
   private cacheGeneration = 0;
   private clubGen = 0;
@@ -1034,18 +1078,42 @@ export class RealEABridge implements CompanionBridge {
     }
 
     const pw = getPageWindow();
-    if (!pw.services?.Item?.requestUnassignedItems) return [];
     const startGen = this.unassignedGen;
-    markEAItemPilesDirty(pw, ['PURCHASED', 'INBOX'], true);
-    onProgress?.({
-      phase: 'unassigned',
-      fetchedCount: 0,
-      message: '正在讀取未分配區...',
-    });
-    const res = await observeAsPromise(pw.services.Item.requestUnassignedItems());
-    const items = res?.response?.items ?? [];
-    const normalized = items
-      .filter((r: any) => (typeof r?.isPlayer === 'function' ? r.isPlayer() : true))
+    let items: any[] = [];
+    if (pw.services?.Item?.requestUnassignedItems) {
+      markEAItemPilesDirty(pw, ['PURCHASED', 'INBOX'], true);
+      onProgress?.({
+        phase: 'unassigned',
+        fetchedCount: 0,
+        message: '正在讀取未分配區...',
+      });
+      const res = await observeAsPromise(pw.services.Item.requestUnassignedItems());
+      const fetched = res?.response?.items ?? res?.data?.items;
+      if (Array.isArray(fetched) && fetched.length > 0) {
+        items = fetched;
+      }
+    }
+
+    // Live fallback: if requestUnassignedItems returned empty/timed out while Pack Reveal or Unassigned
+    // screen is mounted, read the live UTItemEntity instances directly from EA's viewmodel / listRows!
+    if (items.length === 0) {
+      items = collectLiveUnassignedRawItems(pw);
+    }
+
+    const nonPlayerRaws: any[] = [];
+    const playerRaws: any[] = [];
+    for (const r of items) {
+      if (!r || typeof r !== 'object') continue;
+      const isPlayer = typeof r.isPlayer === 'function' ? Boolean(safeCall(r, 'isPlayer')) : true;
+      if (isPlayer) {
+        playerRaws.push(r);
+      } else {
+        nonPlayerRaws.push(r);
+      }
+    }
+    this.lastUnassignedNonPlayerRaws = nonPlayerRaws;
+
+    const normalized = playerRaws
       .map((r: any) => normalizeEAItem(r, { isUnassigned: true }))
       .filter((item: NormalizedPlayerItem) => !this.consumedItemIds.has(item.id));
     if (this.unassignedGen === startGen) {
@@ -1571,9 +1639,15 @@ export class RealEABridge implements CompanionBridge {
             : 'CLUB';
         markEAItemPilesDirty(pw, ['PURCHASED', 'INBOX', destPile], true);
       }
+      const errDetail =
+        res?.status !== undefined
+          ? `EA 狀態碼 ${res.status}`
+          : res?.error?.message
+          ? String(res.error.message)
+          : 'EA 拒絕移動';
       return {
         success: Boolean(res?.success),
-        message: res?.success ? '已移動' : '移動失敗',
+        message: res?.success ? '已移動' : `移動失敗（${errDetail}）`,
       };
     } catch (err) {
       return { success: false, message: String(err) };
@@ -1614,6 +1688,7 @@ export class RealEABridge implements CompanionBridge {
         ? ItemPile.TRANSFER ?? 5
         : ItemPile.CLUB ?? 7;
 
+    let batchError = '';
     try {
       pw.__FC27E_INTERNAL_MOVE_DEPTH__ = (Number(pw.__FC27E_INTERNAL_MOVE_DEPTH__) || 0) + 1;
       let moveObservable: any;
@@ -1644,15 +1719,18 @@ export class RealEABridge implements CompanionBridge {
           message: `已批次移動 ${valid.length} 張卡`,
         };
       }
-    } catch {
-      // Fall back to item-by-item move below
+      if (res?.status !== undefined) batchError = `EA 狀態碼 ${res.status}`;
+    } catch (err) {
+      batchError = String(err);
     }
 
     // Graceful per-item fallback if EA rejects a mixed batch
     const movedIds: number[] = [];
+    let lastSingleErr = batchError;
     for (const it of valid) {
       const r = await this.moveItem(it, destination);
       if (r.success) movedIds.push(it.id);
+      else if (r.message) lastSingleErr = r.message;
     }
     return {
       success: movedIds.length > 0,
@@ -1660,7 +1738,115 @@ export class RealEABridge implements CompanionBridge {
       message:
         movedIds.length > 0
           ? `已移動 ${movedIds.length}/${valid.length} 張卡`
-          : '批次與單張移動均失敗',
+          : lastSingleErr || '批次與單張移動均失敗',
+    };
+  }
+
+  /**
+   * Moves non-duplicate non-player pack items (consumables, managers, badges, kits, chem styles)
+   * safely to Club during Smart Organize (never quick-sells, never touches player picks or coins).
+   */
+  public async moveUnassignedNonPlayersToClub(): Promise<{
+    success: boolean;
+    movedCount: number;
+    movedIds: number[];
+    message: string;
+  }> {
+    const pw = getPageWindow();
+    if (!pw.services?.Item?.move) {
+      return { success: false, movedCount: 0, movedIds: [], message: '找不到 EA Item.move 服務' };
+    }
+
+    const candidates =
+      this.lastUnassignedNonPlayerRaws.length > 0
+        ? this.lastUnassignedNonPlayerRaws.slice()
+        : collectLiveUnassignedRawItems(pw).filter(
+            (r) => typeof r?.isPlayer === 'function' && safeCall(r, 'isPlayer') === false
+          );
+
+    const movable = candidates.filter((r) => {
+      if (!r || typeof r !== 'object') return false;
+      const isDup =
+        typeof r.isDuplicate === 'function'
+          ? Boolean(safeCall(r, 'isDuplicate'))
+          : Boolean((Number(r.duplicateId) || 0) > 0 || r.isDuplicate === true);
+      if (isDup) return false;
+      if (safeCall(r, 'isPlayerPickItem') === true) return false;
+      if (safeCall(r, 'isRedeemable') === true) return false;
+      const typeStr = String(r.type ?? '').toLowerCase();
+      if (typeStr.includes('pack') || typeStr.includes('coin') || typeStr.includes('pick')) {
+        return false;
+      }
+      return true;
+    });
+
+    if (movable.length === 0) {
+      return { success: true, movedCount: 0, movedIds: [], message: '' };
+    }
+
+    const ItemPile = pw.ItemPile ?? { CLUB: 7, TRANSFER: 5, STORAGE: 11 };
+    const clubPile = ItemPile.CLUB ?? 7;
+
+    try {
+      pw.__FC27E_INTERNAL_MOVE_DEPTH__ = (Number(pw.__FC27E_INTERNAL_MOVE_DEPTH__) || 0) + 1;
+      let obs: any;
+      try {
+        obs = pw.services.Item.move(movable, clubPile);
+      } finally {
+        pw.__FC27E_INTERNAL_MOVE_DEPTH__ = Math.max(
+          0,
+          (Number(pw.__FC27E_INTERNAL_MOVE_DEPTH__) || 1) - 1
+        );
+      }
+      const res = await observeAsPromise(obs);
+      if (res?.success) {
+        const movedIds = movable
+          .map((r) => Number(r?.id ?? r?._metaData?.id ?? 0))
+          .filter((n) => Number.isFinite(n) && n > 0);
+        this.lastUnassignedNonPlayerRaws = [];
+        markEAItemPilesDirty(pw, ['PURCHASED', 'INBOX', 'CLUB'], true);
+        return {
+          success: true,
+          movedCount: movable.length,
+          movedIds,
+          message: `已收入 ${movable.length} 件非球員物品至球會`,
+        };
+      }
+    } catch {
+      // ignore and fall back to per-item
+    }
+
+    const movedIds: number[] = [];
+    for (const raw of movable) {
+      try {
+        pw.__FC27E_INTERNAL_MOVE_DEPTH__ = (Number(pw.__FC27E_INTERNAL_MOVE_DEPTH__) || 0) + 1;
+        let obs: any;
+        try {
+          obs = pw.services.Item.move(raw, clubPile);
+        } finally {
+          pw.__FC27E_INTERNAL_MOVE_DEPTH__ = Math.max(
+            0,
+            (Number(pw.__FC27E_INTERNAL_MOVE_DEPTH__) || 1) - 1
+          );
+        }
+        const res = await observeAsPromise(obs);
+        if (res?.success) {
+          const rid = Number(raw?.id ?? raw?._metaData?.id ?? 0);
+          if (rid > 0) movedIds.push(rid);
+        }
+      } catch {
+        // ignore single item error
+      }
+    }
+    this.lastUnassignedNonPlayerRaws = [];
+    if (movedIds.length > 0) {
+      markEAItemPilesDirty(pw, ['PURCHASED', 'INBOX', 'CLUB'], true);
+    }
+    return {
+      success: movedIds.length > 0,
+      movedCount: movedIds.length,
+      movedIds,
+      message: movedIds.length > 0 ? `已收入 ${movedIds.length} 件非球員物品至球會` : '',
     };
   }
 
@@ -2003,6 +2189,107 @@ function collectMountedControllers(pw: any): any[] {
     // ignore
   }
   return mounted;
+}
+
+/**
+ * Harvests live UTItemEntity instances directly from any currently mounted EA Pack Reveal Modal
+ * (`UTStoreRevealModalListView.listRows`) or Unassigned controller (`UTUnassignedItemsViewController.viewmodel`),
+ * guaranteeing 1-click Pack Organize still works even if `services.Item.requestUnassignedItems()` returns empty.
+ */
+function collectLiveUnassignedRawItems(pw: any): any[] {
+  const results: any[] = [];
+  const seenObjs = new Set<any>();
+  const seenIds = new Set<number>();
+
+  const pushRaw = (entry: any) => {
+    const it = entry?.data ?? entry?._data ?? entry?._item ?? entry?.item ?? entry;
+    if (!it || typeof it !== 'object') return;
+    if (Array.isArray(it.listRows)) {
+      for (const r of it.listRows) pushRaw(r);
+      return;
+    }
+    if (seenObjs.has(it)) return;
+    const id = Number(it.id ?? it._metaData?.id ?? 0);
+    if (id > 0) {
+      if (seenIds.has(id)) return;
+      seenIds.add(id);
+    }
+    // Must look like an item entity (has id or definitionId or isPlayer)
+    if (
+      id <= 0 &&
+      Number(it.definitionId ?? it.resourceId ?? 0) <= 0 &&
+      typeof it.isPlayer !== 'function'
+    ) {
+      return;
+    }
+    seenObjs.add(it);
+    results.push(it);
+  };
+
+  const pushArray = (arr: any) => {
+    if (!Array.isArray(arr)) return;
+    for (const el of arr) pushRaw(el);
+  };
+
+  // 1. Active Pack Reveal Modal (UTStoreRevealModalListView)
+  try {
+    const revealView = pw?.__FC27E_LAST_REVEAL_VIEW__;
+    if (revealView) {
+      const root =
+        safeCall(revealView, 'getRealElement') ||
+        safeCall(revealView, 'getRootElement') ||
+        revealView.__root ||
+        revealView.__actionContainer?.parentElement ||
+        revealView.__actionContainer;
+      if (!root || root.isConnected !== false) {
+        pushArray(revealView.listRows);
+        const vm = revealView.viewmodel ?? revealView._viewmodel ?? safeCall(revealView, 'getViewModel');
+        if (vm) {
+          pushArray(safeCall(vm, 'getItems') ?? vm.items ?? vm._items ?? vm._collection);
+        }
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  // 2. Mounted Unassigned / Pack Reveal controllers
+  try {
+    for (const ctrl of collectMountedControllers(pw)) {
+      const clsName = String(ctrl?.className ?? ctrl?.constructor?.name ?? '');
+      const isUnassigned =
+        (pw?.UTUnassignedItemsViewController && ctrl instanceof pw.UTUnassignedItemsViewController) ||
+        (/UnassignedItemsViewController|StoreReveal|PackReveal/i.test(clsName) && !/Split/i.test(clsName));
+      if (!isUnassigned) continue;
+
+      const vm = ctrl.viewmodel ?? ctrl._viewmodel ?? safeCall(ctrl, 'getViewModel');
+      if (vm) {
+        pushArray(safeCall(vm, 'getItems') ?? vm.items ?? vm._items ?? vm._collection);
+        pushArray(safeCall(vm, 'getRegularItemsSection'));
+        pushArray(safeCall(vm, 'getMovableItems'));
+        pushArray(safeCall(vm, 'getUntradeableDuplicates'));
+        pushArray(safeCall(vm, 'getTradeableDuplicates'));
+        const disc = safeCall(vm, 'getDiscardableInfo');
+        pushArray(disc?.untradeableDuplicates?.entities);
+        pushArray(disc?.tradeableDuplicates?.entities);
+      }
+
+      const view = safeCall(ctrl, 'getView') ?? ctrl._view;
+      if (view) {
+        pushArray(view.listRows);
+        const sections = view.sections ?? view._sections;
+        if (Array.isArray(sections)) {
+          for (const sec of sections) {
+            pushArray(sec?.listRows ?? sec?._listRows ?? sec?.items ?? sec?._items ?? sec?.data ?? safeCall(sec, 'getItems'));
+          }
+        }
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  return results;
 }
 
 export interface CardHookHandlers {

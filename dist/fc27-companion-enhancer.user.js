@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FC 27 Companion Enhancer (SBC 一鍵填陣 / fut.to 卡面增強)
 // @namespace    https://github.com/xsonwong/fc27-companion-enhancer
-// @version      1.3.4
+// @version      1.3.5
 // @description  EA SPORTS FC 27 Web App / Companion 插件：支援傳統 11 人及 FC 27 Streamlined 分數制一鍵 SBC、SBC 性價比「值唔值得做」評級與 FUT.GG/FUTBIN 快速查評、條件模板、卡面價格/Meta 徽章、Holographic/主力防呆鎖定、Fodder 庫存分析及重複卡整理。
 // @author       FC 27 Community
 // @license      MIT
@@ -818,11 +818,49 @@
       estimatedTotalCost: Number.isFinite(estCostNum) && estCostNum > 0 ? estCostNum : void 0
     };
   }
-  function observeAsPromise(observable) {
+  function observeAsPromise(observable, timeoutMs = 12e3) {
+    if (!observable) return Promise.resolve({ success: false });
+    if (typeof observable.observe !== "function" && typeof observable.then === "function") {
+      return new Promise((resolve) => {
+        let settled = false;
+        const timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          resolve({ success: false, status: 408 });
+        }, timeoutMs);
+        observable.then(
+          (res) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            resolve(res ?? { success: true });
+          },
+          () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            resolve({ success: false });
+          }
+        );
+      });
+    }
     return new Promise((resolve) => {
+      let settled = false;
+      const token = {};
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        try {
+          observable.unobserve?.(token);
+        } catch {
+        }
+        resolve({ success: false, status: 408 });
+      }, timeoutMs);
       try {
-        const token = {};
         observable.observe(token, (_sender, response) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
           try {
             observable.unobserve?.(token);
           } catch {
@@ -830,7 +868,11 @@
           resolve(response);
         });
       } catch {
-        resolve({ success: false });
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve({ success: false });
+        }
       }
     });
   }
@@ -840,6 +882,7 @@
       __publicField(this, "clubCache", null);
       __publicField(this, "storageCache", null);
       __publicField(this, "unassignedCache", null);
+      __publicField(this, "lastUnassignedNonPlayerRaws", []);
       __publicField(this, "consumedItemIds", /* @__PURE__ */ new Set());
       __publicField(this, "cacheGeneration", 0);
       __publicField(this, "clubGen", 0);
@@ -1109,17 +1152,37 @@
         return liveCached;
       }
       const pw = getPageWindow();
-      if (!pw.services?.Item?.requestUnassignedItems) return [];
       const startGen = this.unassignedGen;
-      markEAItemPilesDirty(pw, ["PURCHASED", "INBOX"], true);
-      onProgress?.({
-        phase: "unassigned",
-        fetchedCount: 0,
-        message: "\u6B63\u5728\u8B80\u53D6\u672A\u5206\u914D\u5340..."
-      });
-      const res = await observeAsPromise(pw.services.Item.requestUnassignedItems());
-      const items = res?.response?.items ?? [];
-      const normalized = items.filter((r) => typeof r?.isPlayer === "function" ? r.isPlayer() : true).map((r) => normalizeEAItem(r, { isUnassigned: true })).filter((item) => !this.consumedItemIds.has(item.id));
+      let items = [];
+      if (pw.services?.Item?.requestUnassignedItems) {
+        markEAItemPilesDirty(pw, ["PURCHASED", "INBOX"], true);
+        onProgress?.({
+          phase: "unassigned",
+          fetchedCount: 0,
+          message: "\u6B63\u5728\u8B80\u53D6\u672A\u5206\u914D\u5340..."
+        });
+        const res = await observeAsPromise(pw.services.Item.requestUnassignedItems());
+        const fetched = res?.response?.items ?? res?.data?.items;
+        if (Array.isArray(fetched) && fetched.length > 0) {
+          items = fetched;
+        }
+      }
+      if (items.length === 0) {
+        items = collectLiveUnassignedRawItems(pw);
+      }
+      const nonPlayerRaws = [];
+      const playerRaws = [];
+      for (const r of items) {
+        if (!r || typeof r !== "object") continue;
+        const isPlayer = typeof r.isPlayer === "function" ? Boolean(safeCall(r, "isPlayer")) : true;
+        if (isPlayer) {
+          playerRaws.push(r);
+        } else {
+          nonPlayerRaws.push(r);
+        }
+      }
+      this.lastUnassignedNonPlayerRaws = nonPlayerRaws;
+      const normalized = playerRaws.map((r) => normalizeEAItem(r, { isUnassigned: true })).filter((item) => !this.consumedItemIds.has(item.id));
       if (this.unassignedGen === startGen) {
         this.unassignedCache = { items: normalized, fetchedAt: Date.now() };
       }
@@ -1511,9 +1574,10 @@
           const destPile = destination === "storage" ? "STORAGE" : destination === "transfer" ? "TRANSFER" : "CLUB";
           markEAItemPilesDirty(pw, ["PURCHASED", "INBOX", destPile], true);
         }
+        const errDetail = res?.status !== void 0 ? `EA \u72C0\u614B\u78BC ${res.status}` : res?.error?.message ? String(res.error.message) : "EA \u62D2\u7D55\u79FB\u52D5";
         return {
           success: Boolean(res?.success),
-          message: res?.success ? "\u5DF2\u79FB\u52D5" : "\u79FB\u52D5\u5931\u6557"
+          message: res?.success ? "\u5DF2\u79FB\u52D5" : `\u79FB\u52D5\u5931\u6557\uFF08${errDetail}\uFF09`
         };
       } catch (err) {
         return { success: false, message: String(err) };
@@ -1543,6 +1607,7 @@
       }
       const ItemPile = pw.ItemPile ?? { CLUB: 7, TRANSFER: 5, STORAGE: 11 };
       const pile = destination === "storage" ? ItemPile.STORAGE ?? 11 : destination === "transfer" ? ItemPile.TRANSFER ?? 5 : ItemPile.CLUB ?? 7;
+      let batchError = "";
       try {
         pw.__FC27E_INTERNAL_MOVE_DEPTH__ = (Number(pw.__FC27E_INTERNAL_MOVE_DEPTH__) || 0) + 1;
         let moveObservable;
@@ -1568,17 +1633,107 @@
             message: `\u5DF2\u6279\u6B21\u79FB\u52D5 ${valid.length} \u5F35\u5361`
           };
         }
-      } catch {
+        if (res?.status !== void 0) batchError = `EA \u72C0\u614B\u78BC ${res.status}`;
+      } catch (err) {
+        batchError = String(err);
       }
       const movedIds = [];
+      let lastSingleErr = batchError;
       for (const it of valid) {
         const r = await this.moveItem(it, destination);
         if (r.success) movedIds.push(it.id);
+        else if (r.message) lastSingleErr = r.message;
       }
       return {
         success: movedIds.length > 0,
         movedIds,
-        message: movedIds.length > 0 ? `\u5DF2\u79FB\u52D5 ${movedIds.length}/${valid.length} \u5F35\u5361` : "\u6279\u6B21\u8207\u55AE\u5F35\u79FB\u52D5\u5747\u5931\u6557"
+        message: movedIds.length > 0 ? `\u5DF2\u79FB\u52D5 ${movedIds.length}/${valid.length} \u5F35\u5361` : lastSingleErr || "\u6279\u6B21\u8207\u55AE\u5F35\u79FB\u52D5\u5747\u5931\u6557"
+      };
+    }
+    /**
+     * Moves non-duplicate non-player pack items (consumables, managers, badges, kits, chem styles)
+     * safely to Club during Smart Organize (never quick-sells, never touches player picks or coins).
+     */
+    async moveUnassignedNonPlayersToClub() {
+      const pw = getPageWindow();
+      if (!pw.services?.Item?.move) {
+        return { success: false, movedCount: 0, movedIds: [], message: "\u627E\u4E0D\u5230 EA Item.move \u670D\u52D9" };
+      }
+      const candidates = this.lastUnassignedNonPlayerRaws.length > 0 ? this.lastUnassignedNonPlayerRaws.slice() : collectLiveUnassignedRawItems(pw).filter(
+        (r) => typeof r?.isPlayer === "function" && safeCall(r, "isPlayer") === false
+      );
+      const movable = candidates.filter((r) => {
+        if (!r || typeof r !== "object") return false;
+        const isDup = typeof r.isDuplicate === "function" ? Boolean(safeCall(r, "isDuplicate")) : Boolean((Number(r.duplicateId) || 0) > 0 || r.isDuplicate === true);
+        if (isDup) return false;
+        if (safeCall(r, "isPlayerPickItem") === true) return false;
+        if (safeCall(r, "isRedeemable") === true) return false;
+        const typeStr = String(r.type ?? "").toLowerCase();
+        if (typeStr.includes("pack") || typeStr.includes("coin") || typeStr.includes("pick")) {
+          return false;
+        }
+        return true;
+      });
+      if (movable.length === 0) {
+        return { success: true, movedCount: 0, movedIds: [], message: "" };
+      }
+      const ItemPile = pw.ItemPile ?? { CLUB: 7, TRANSFER: 5, STORAGE: 11 };
+      const clubPile = ItemPile.CLUB ?? 7;
+      try {
+        pw.__FC27E_INTERNAL_MOVE_DEPTH__ = (Number(pw.__FC27E_INTERNAL_MOVE_DEPTH__) || 0) + 1;
+        let obs;
+        try {
+          obs = pw.services.Item.move(movable, clubPile);
+        } finally {
+          pw.__FC27E_INTERNAL_MOVE_DEPTH__ = Math.max(
+            0,
+            (Number(pw.__FC27E_INTERNAL_MOVE_DEPTH__) || 1) - 1
+          );
+        }
+        const res = await observeAsPromise(obs);
+        if (res?.success) {
+          const movedIds2 = movable.map((r) => Number(r?.id ?? r?._metaData?.id ?? 0)).filter((n) => Number.isFinite(n) && n > 0);
+          this.lastUnassignedNonPlayerRaws = [];
+          markEAItemPilesDirty(pw, ["PURCHASED", "INBOX", "CLUB"], true);
+          return {
+            success: true,
+            movedCount: movable.length,
+            movedIds: movedIds2,
+            message: `\u5DF2\u6536\u5165 ${movable.length} \u4EF6\u975E\u7403\u54E1\u7269\u54C1\u81F3\u7403\u6703`
+          };
+        }
+      } catch {
+      }
+      const movedIds = [];
+      for (const raw of movable) {
+        try {
+          pw.__FC27E_INTERNAL_MOVE_DEPTH__ = (Number(pw.__FC27E_INTERNAL_MOVE_DEPTH__) || 0) + 1;
+          let obs;
+          try {
+            obs = pw.services.Item.move(raw, clubPile);
+          } finally {
+            pw.__FC27E_INTERNAL_MOVE_DEPTH__ = Math.max(
+              0,
+              (Number(pw.__FC27E_INTERNAL_MOVE_DEPTH__) || 1) - 1
+            );
+          }
+          const res = await observeAsPromise(obs);
+          if (res?.success) {
+            const rid = Number(raw?.id ?? raw?._metaData?.id ?? 0);
+            if (rid > 0) movedIds.push(rid);
+          }
+        } catch {
+        }
+      }
+      this.lastUnassignedNonPlayerRaws = [];
+      if (movedIds.length > 0) {
+        markEAItemPilesDirty(pw, ["PURCHASED", "INBOX", "CLUB"], true);
+      }
+      return {
+        success: movedIds.length > 0,
+        movedCount: movedIds.length,
+        movedIds,
+        message: movedIds.length > 0 ? `\u5DF2\u6536\u5165 ${movedIds.length} \u4EF6\u975E\u7403\u54E1\u7269\u54C1\u81F3\u7403\u6703` : ""
       };
     }
     /**
@@ -1827,6 +1982,78 @@
     } catch {
     }
     return mounted;
+  }
+  function collectLiveUnassignedRawItems(pw) {
+    const results = [];
+    const seenObjs = /* @__PURE__ */ new Set();
+    const seenIds = /* @__PURE__ */ new Set();
+    const pushRaw = (entry) => {
+      const it = entry?.data ?? entry?._data ?? entry?._item ?? entry?.item ?? entry;
+      if (!it || typeof it !== "object") return;
+      if (Array.isArray(it.listRows)) {
+        for (const r of it.listRows) pushRaw(r);
+        return;
+      }
+      if (seenObjs.has(it)) return;
+      const id = Number(it.id ?? it._metaData?.id ?? 0);
+      if (id > 0) {
+        if (seenIds.has(id)) return;
+        seenIds.add(id);
+      }
+      if (id <= 0 && Number(it.definitionId ?? it.resourceId ?? 0) <= 0 && typeof it.isPlayer !== "function") {
+        return;
+      }
+      seenObjs.add(it);
+      results.push(it);
+    };
+    const pushArray = (arr) => {
+      if (!Array.isArray(arr)) return;
+      for (const el of arr) pushRaw(el);
+    };
+    try {
+      const revealView = pw?.__FC27E_LAST_REVEAL_VIEW__;
+      if (revealView) {
+        const root = safeCall(revealView, "getRealElement") || safeCall(revealView, "getRootElement") || revealView.__root || revealView.__actionContainer?.parentElement || revealView.__actionContainer;
+        if (!root || root.isConnected !== false) {
+          pushArray(revealView.listRows);
+          const vm = revealView.viewmodel ?? revealView._viewmodel ?? safeCall(revealView, "getViewModel");
+          if (vm) {
+            pushArray(safeCall(vm, "getItems") ?? vm.items ?? vm._items ?? vm._collection);
+          }
+        }
+      }
+    } catch {
+    }
+    try {
+      for (const ctrl of collectMountedControllers(pw)) {
+        const clsName = String(ctrl?.className ?? ctrl?.constructor?.name ?? "");
+        const isUnassigned = pw?.UTUnassignedItemsViewController && ctrl instanceof pw.UTUnassignedItemsViewController || /UnassignedItemsViewController|StoreReveal|PackReveal/i.test(clsName) && !/Split/i.test(clsName);
+        if (!isUnassigned) continue;
+        const vm = ctrl.viewmodel ?? ctrl._viewmodel ?? safeCall(ctrl, "getViewModel");
+        if (vm) {
+          pushArray(safeCall(vm, "getItems") ?? vm.items ?? vm._items ?? vm._collection);
+          pushArray(safeCall(vm, "getRegularItemsSection"));
+          pushArray(safeCall(vm, "getMovableItems"));
+          pushArray(safeCall(vm, "getUntradeableDuplicates"));
+          pushArray(safeCall(vm, "getTradeableDuplicates"));
+          const disc = safeCall(vm, "getDiscardableInfo");
+          pushArray(disc?.untradeableDuplicates?.entities);
+          pushArray(disc?.tradeableDuplicates?.entities);
+        }
+        const view = safeCall(ctrl, "getView") ?? ctrl._view;
+        if (view) {
+          pushArray(view.listRows);
+          const sections = view.sections ?? view._sections;
+          if (Array.isArray(sections)) {
+            for (const sec of sections) {
+              pushArray(sec?.listRows ?? sec?._listRows ?? sec?.items ?? sec?._items ?? sec?.data ?? safeCall(sec, "getItems"));
+            }
+          }
+        }
+      }
+    } catch {
+    }
+    return results;
   }
   function findMethodOwner(rootObj, method) {
     let cur = rootObj;
@@ -5533,7 +5760,7 @@
   }
 
   // src/types.ts
-  var PLUGIN_VERSION = "1.3.4";
+  var PLUGIN_VERSION = "1.3.5";
   var REPO_HOMEPAGE_URL = "https://github.com/xsonwong/fc27-companion-enhancer";
   var USERSCRIPT_DOWNLOAD_URL = "https://raw.githubusercontent.com/xsonwong/fc27-companion-enhancer/main/dist/fc27-companion-enhancer.user.js";
   var DEFAULT_SETTINGS = {
@@ -5779,6 +6006,7 @@
     let movedToTransfer = 0;
     const movedIds = [];
     let failed = 0;
+    let lastError;
     const destLabel = (dest) => dest === "storage" ? "SBC \u5009\u5EAB" : dest === "club" ? "\u7403\u6703" : "\u8F49\u6703\u540D\u55AE";
     const recordMoved = (dest, ids) => {
       for (const id of ids) movedIds.push(id);
@@ -5804,7 +6032,10 @@
                 await onBatchMoved?.({ destination: dest, movedIds: okIds });
               }
               const missed = Math.max(0, chunk.length - okIds.length);
-              if (missed > 0) failed += missed;
+              if (missed > 0) {
+                failed += missed;
+                if (res.message) lastError = res.message;
+              }
               return okIds.length > 0;
             }
           });
@@ -5819,6 +6050,7 @@
             const res = await bridge.moveItem(entry.item, dest);
             if (!res.success) {
               failed += 1;
+              if (res.message) lastError = res.message;
               return false;
             }
             recordMoved(dest, [entry.item.id]);
@@ -5829,7 +6061,7 @@
       }
     }
     const { aborted } = await queue.runBatch(tasks, onProgress);
-    return { movedToStorage, movedToClub, movedToTransfer, movedIds, failed, aborted };
+    return { movedToStorage, movedToClub, movedToTransfer, movedIds, failed, aborted, lastError };
   }
 
   // src/core/sbcSolverStreamlined.ts
@@ -6925,6 +7157,10 @@
       __publicField(this, "openSwapPickerSlot", null);
       __publicField(this, "statusText", "");
       __publicField(this, "keyHandler", null);
+      __publicField(this, "packBarCaptureHandler", null);
+      __publicField(this, "lastPackBarAct", "");
+      __publicField(this, "lastPackBarEventType", "");
+      __publicField(this, "lastPackBarActAt", 0);
       __publicField(this, "unsubscribeLock", null);
       __publicField(this, "decoratedCards", /* @__PURE__ */ new WeakMap());
       __publicField(this, "decoratedSbcTiles", /* @__PURE__ */ new WeakMap());
@@ -6961,6 +7197,24 @@
     }
     setAutoRefreshTimings(timings) {
       this.autoRefreshTimings = { ...this.autoRefreshTimings, ...timings };
+    }
+    dispatchPackBarAction(act, eventType) {
+      const now = Date.now();
+      if (act !== "abort" && this.lastPackBarAct === act && this.lastPackBarEventType !== eventType && now - this.lastPackBarActAt < 450) {
+        return;
+      }
+      this.lastPackBarAct = act;
+      this.lastPackBarEventType = eventType;
+      this.lastPackBarActAt = now;
+      if (act === "smart-org") {
+        void this.handleOrganizeUnassigned("smart_organize");
+      } else if (act === "dup-storage") {
+        void this.handleOrganizeUnassigned("duplicates_to_storage");
+      } else if (act === "abort") {
+        this.deps.actionQueue.abort();
+      } else if (act === "open-pack") {
+        this.openDrawer("pack");
+      }
     }
     mount() {
       this.unmount();
@@ -7008,6 +7262,22 @@
         }
       };
       window.addEventListener("keydown", this.keyHandler);
+      this.packBarCaptureHandler = (e) => {
+        const rawTarget = e.target;
+        const btn = rawTarget?.closest?.(".fc27e-inline-pack-bar [data-act]");
+        if (!btn) return;
+        if (e.type === "pointerup" && typeof e.button === "number" && e.button !== 0) {
+          return;
+        }
+        const act = btn.dataset.act;
+        if (!act) return;
+        e.preventDefault();
+        e.stopPropagation();
+        this.dispatchPackBarAction(act, e.type);
+      };
+      document.addEventListener("pointerup", this.packBarCaptureHandler, true);
+      document.addEventListener("touchend", this.packBarCaptureHandler, true);
+      document.addEventListener("click", this.packBarCaptureHandler, true);
     }
     unmount() {
       this.mounted = false;
@@ -7028,6 +7298,12 @@
       if (this.keyHandler) {
         window.removeEventListener("keydown", this.keyHandler);
         this.keyHandler = null;
+      }
+      if (this.packBarCaptureHandler) {
+        document.removeEventListener("pointerup", this.packBarCaptureHandler, true);
+        document.removeEventListener("touchend", this.packBarCaptureHandler, true);
+        document.removeEventListener("click", this.packBarCaptureHandler, true);
+        this.packBarCaptureHandler = null;
       }
       this.unsubscribeLock?.();
       this.unsubscribeLock = null;
@@ -7565,18 +7841,19 @@
         <button type="button" class="fc27e-btn fc27e-btn-sm" data-act="open-pack" title="\u6253\u958B\u958B\u5305\u8207\u8A2D\u5B9A\u5206\u9801">\u2699\uFE0F \u5DE5\u5177\u7BB1</button>
         <span class="fc27e-inline-status"></span>
       `;
-        bar.addEventListener("click", (e) => e.stopPropagation());
-        bar.querySelector('[data-act="smart-org"]')?.addEventListener("click", () => {
-          void this.handleOrganizeUnassigned("smart_organize");
-        });
-        bar.querySelector('[data-act="dup-storage"]')?.addEventListener("click", () => {
-          void this.handleOrganizeUnassigned("duplicates_to_storage");
-        });
-        bar.querySelector('[data-act="abort"]')?.addEventListener("click", () => {
-          this.deps.actionQueue.abort();
-        });
-        bar.querySelector('[data-act="open-pack"]')?.addEventListener("click", () => {
-          this.openDrawer("pack");
+        const blockParentGestures = (e) => {
+          e.stopPropagation();
+        };
+        for (const evName of ["pointerdown", "mousedown", "touchstart", "mouseup", "touchend", "click"]) {
+          bar.addEventListener(evName, blockParentGestures);
+        }
+        bar.querySelectorAll("[data-act]").forEach((btn) => {
+          btn.addEventListener("click", (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            const act = btn.dataset.act;
+            if (act) this.dispatchPackBarAction(act, "click");
+          });
         });
         containerEl.prepend(bar);
       }
@@ -8251,23 +8528,30 @@
       }
       this.cancelPendingAutoRefresh();
       this.busy = true;
+      const initMsg = mode === "smart_organize" ? "\u23F3 \u6B63\u5728\u8B80\u53D6\u958B\u5305\uFF0F\u672A\u5206\u914D\u5361\u7247\u4E26\u6E96\u5099\u4E00\u9375\u6574\u7406..." : "\u23F3 \u6B63\u5728\u8B80\u53D6\u672A\u5206\u914D\u91CD\u8907\u5361...";
       this.setLiveStatus({
         active: true,
         stage: "pool",
-        message: "\u6B63\u5728\u8B80\u53D6\u672A\u5206\u914D\u5340\u8207 SBC \u5009\u5EAB\u5BB9\u91CF...",
+        message: initMsg,
         percent: 15,
         resetTimer: true
       });
+      this.showToast(initMsg, "info");
       try {
-        const [unassigned, cap] = await Promise.all([
-          this.deps.bridge.getUnassignedPlayers(this.handleInventoryProgress, true),
-          this.deps.bridge.getStorageCapacity()
-        ]);
-        if (unassigned.length === 0) {
-          const msg = "\u76EE\u524D\u672A\u5206\u914D\u5340\u5187\u5F85\u8655\u7406\u5605\u7403\u54E1\u5361\uFF08\u5982\u6709\u975E\u7403\u54E1\u6D88\u8017\u54C1\u53EF\u7528 EA \u539F\u751F\u6536\u5165\u7403\u6703\uFF09";
-          this.setLiveStatus({ active: false, stage: "done", message: msg, percent: 100 });
-          this.showToast(msg, "info");
-          return;
+        const unassigned = await this.deps.bridge.getUnassignedPlayers(
+          this.handleInventoryProgress,
+          true
+        );
+        const needsStorageCap = unassigned.some(
+          (it) => it.isDuplicate && (!it.isTradeable || mode === "duplicates_to_storage")
+        );
+        let cap = { used: 0, max: 100 };
+        if (needsStorageCap) {
+          try {
+            cap = await this.deps.bridge.getStorageCapacity();
+          } catch {
+            cap = { used: 0, max: 100 };
+          }
         }
         const plan = planUnassignedActions(
           unassigned,
@@ -8277,53 +8561,88 @@
           mode
         );
         const totalMoves = plan.toStorageCount + plan.toClubCount + plan.toTransferCount;
-        if (totalMoves === 0) {
-          const msg = "\u5187\u9700\u8981\u79FB\u52D5\u5605\u5361\u724C\uFF08\u53EF\u80FD\u5168\u90E8\u5DF2\u9396\u5B9A\u6216\u5009\u5EAB\u5DF2\u6EFF\uFF09";
+        let summary = {
+          movedToStorage: 0,
+          movedToClub: 0,
+          movedToTransfer: 0,
+          movedIds: [],
+          failed: 0,
+          aborted: false
+        };
+        let liveSyncedBatches = 0;
+        if (totalMoves > 0) {
+          this.statusText = `\u6B63\u5728\u6574\u7406 ${totalMoves} \u5F35\u672A\u5206\u914D\u7403\u54E1\u5361...`;
+          this.setLiveStatus({
+            active: true,
+            stage: "pack",
+            message: this.statusText,
+            percent: 25
+          });
+          if (this.isOpen) await this.renderDrawer();
+          summary = await executeUnassignedPlan(
+            plan,
+            this.deps.bridge,
+            this.deps.actionQueue,
+            (p) => {
+              this.statusText = `\u8655\u7406\u4E2D ${p.done}/${p.total}\uFF1A${p.currentLabel}`;
+              const pct = p.total > 0 ? Math.round(p.done / p.total * 100) : 100;
+              this.setLiveStatus({
+                active: true,
+                stage: "pack",
+                message: this.statusText,
+                percent: pct
+              });
+              const statusEl = this.drawer?.querySelector(".fc27e-queue-status");
+              if (statusEl) statusEl.textContent = this.statusText;
+            },
+            async (batch) => {
+              this.deps.bridge.invalidateCache?.(["unassigned"]);
+              liveSyncedBatches += 1;
+              await this.deps.bridge.syncMainView?.({
+                movedDestinations: [batch.destination],
+                movedIds: batch.movedIds
+              });
+            }
+          );
+        }
+        let nonPlayerMoved = 0;
+        let nonPlayerIds = [];
+        if (mode === "smart_organize" && !summary.aborted && typeof this.deps.bridge.moveUnassignedNonPlayersToClub === "function") {
+          try {
+            const nonRes = await this.deps.bridge.moveUnassignedNonPlayersToClub();
+            nonPlayerMoved = nonRes.movedCount ?? 0;
+            nonPlayerIds = nonRes.movedIds ?? [];
+            if (nonPlayerMoved > 0) {
+              this.deps.bridge.invalidateCache?.(["unassigned"]);
+              liveSyncedBatches += 1;
+              await this.deps.bridge.syncMainView?.({
+                movedDestinations: ["club"],
+                movedIds: nonPlayerIds
+              });
+            }
+          } catch {
+          }
+        }
+        const movedTotal = summary.movedToStorage + summary.movedToClub + summary.movedToTransfer;
+        const grandMoved = movedTotal + nonPlayerMoved;
+        if (unassigned.length === 0 && nonPlayerMoved === 0) {
+          const msg = "\u76EE\u524D\u672A\u5206\u914D\u5340\u5187\u5F85\u6574\u7406\u5605\u5361\u7247\uFF08\u5982\u6709\u5F85\u514C\u63DB\u91D1\u5E63\uFF0F\u9078\u5361\u5305\uFF0C\u8ACB\u5148\u55BA EA \u756B\u9762\u9818\u53D6\uFF09";
+          this.setLiveStatus({ active: false, stage: "done", message: msg, percent: 100 });
+          this.showToast(msg, "info");
+          return;
+        }
+        if (totalMoves === 0 && nonPlayerMoved === 0) {
+          const msg = "\u5187\u9700\u8981\u79FB\u52D5\u5605\u5361\u724C\uFF08\u53EF\u80FD\u5168\u90E8\u5DF2\u9396\u5B9A\u3001\u975E\u91CD\u8907\u5361\u6216 SBC \u5009\u5EAB\u5DF2\u6EFF\uFF09";
           this.setLiveStatus({ active: false, stage: "warning", message: msg, percent: 100 });
           this.showToast(msg, "warning");
           return;
         }
-        this.statusText = `\u6B63\u5728\u6574\u7406 ${totalMoves} \u5F35\u672A\u5206\u914D\u5361...`;
-        this.setLiveStatus({
-          active: true,
-          stage: "pack",
-          message: this.statusText,
-          percent: 0
-        });
-        if (this.isOpen) await this.renderDrawer();
-        let liveSyncedBatches = 0;
-        const summary = await executeUnassignedPlan(
-          plan,
-          this.deps.bridge,
-          this.deps.actionQueue,
-          (p) => {
-            this.statusText = `\u8655\u7406\u4E2D ${p.done}/${p.total}\uFF1A${p.currentLabel}`;
-            const pct = p.total > 0 ? Math.round(p.done / p.total * 100) : 100;
-            this.setLiveStatus({
-              active: true,
-              stage: "pack",
-              message: this.statusText,
-              percent: pct
-            });
-            const statusEl = this.drawer?.querySelector(".fc27e-queue-status");
-            if (statusEl) statusEl.textContent = this.statusText;
-          },
-          async (batch) => {
-            this.deps.bridge.invalidateCache?.(["unassigned"]);
-            liveSyncedBatches += 1;
-            await this.deps.bridge.syncMainView?.({
-              movedDestinations: [batch.destination],
-              movedIds: batch.movedIds
-            });
-          }
-        );
-        const movedTotal = summary.movedToStorage + summary.movedToClub + summary.movedToTransfer;
-        if (movedTotal > 0) {
+        if (grandMoved > 0) {
           this.deps.bridge.invalidateCache?.(["unassigned"]);
           if (liveSyncedBatches === 0) {
             const movedDestinations = [];
             if (summary.movedToStorage > 0) movedDestinations.push("storage");
-            if (summary.movedToClub > 0) movedDestinations.push("club");
+            if (summary.movedToClub > 0 || nonPlayerMoved > 0) movedDestinations.push("club");
             if (summary.movedToTransfer > 0) movedDestinations.push("transfer");
             this.setLiveStatus({
               active: true,
@@ -8333,7 +8652,7 @@
             });
             await this.deps.bridge.syncMainView?.({
               movedDestinations,
-              movedIds: summary.movedIds
+              movedIds: [...summary.movedIds, ...nonPlayerIds]
             });
           }
           if (this.deps.settings.autoRefreshPool && this.deps.bridge.hasWarmInventoryCache?.()) {
@@ -8353,16 +8672,33 @@
             }
           });
         }
-        this.statusText = summary.aborted ? "\u5DF2\u53D6\u6D88\u57F7\u884C" : `\u5B8C\u6210\uFF1A\u5009\u5EAB ${summary.movedToStorage}\u3001\u7403\u6703 ${summary.movedToClub}\u3001\u8F49\u6703 ${summary.movedToTransfer}${movedTotal > 0 ? "\uFF08\u5DF2\u5373\u6642\u540C\u6B65\uFF0C\u514D\u91CD\u8B80\u7403\u6703\uFF09" : ""}`;
-        this.setLiveStatus({
-          active: false,
-          stage: summary.aborted ? "warning" : "done",
-          message: this.statusText,
-          percent: 100
-        });
-        this.showToast(this.statusText, summary.aborted ? "warning" : "success");
+        if (summary.aborted) {
+          this.statusText = "\u5DF2\u53D6\u6D88\u57F7\u884C";
+          this.setLiveStatus({ active: false, stage: "warning", message: this.statusText, percent: 100 });
+          this.showToast(this.statusText, "warning");
+        } else if (grandMoved === 0 && summary.failed > 0) {
+          this.statusText = `\u26A0\uFE0F \u6574\u7406\u5931\u6557\uFF08${summary.failed} \u5F35\u672A\u80FD\u79FB\u52D5${summary.lastError ? `\uFF1A${summary.lastError}` : ""}\uFF09`;
+          this.setLiveStatus({ active: false, stage: "error", message: this.statusText, percent: 100 });
+          this.showToast(this.statusText, "error");
+        } else {
+          const nonPlayerText = nonPlayerMoved > 0 ? `\u3001\u6D88\u8017\u54C1 ${nonPlayerMoved}` : "";
+          const failText = summary.failed > 0 ? `\uFF08\u5931\u6557 ${summary.failed} \u5F35\uFF09` : "";
+          this.statusText = `\u5B8C\u6210\uFF1A\u5009\u5EAB ${summary.movedToStorage}\u3001\u7403\u6703 ${summary.movedToClub}\u3001\u8F49\u6703 ${summary.movedToTransfer}${nonPlayerText}${failText}${grandMoved > 0 && summary.failed === 0 ? "\uFF08\u5DF2\u5373\u6642\u540C\u6B65\uFF0C\u514D\u91CD\u8B80\u7403\u6703\uFF09" : ""}`;
+          this.setLiveStatus({
+            active: false,
+            stage: summary.failed > 0 ? "warning" : "done",
+            message: this.statusText,
+            percent: 100
+          });
+          this.showToast(this.statusText, summary.failed > 0 ? "warning" : "success");
+        }
         this.deps.onStateChange?.();
         if (this.isOpen) await this.renderDrawer();
+      } catch (err) {
+        const msg = `\u274C \u4E00\u9375\u6574\u7406\u767C\u751F\u932F\u8AA4\uFF1A${String(err)}`;
+        this.statusText = msg;
+        this.setLiveStatus({ active: false, stage: "error", message: msg, percent: 100 });
+        this.showToast(msg, "error");
       } finally {
         this.busy = false;
         this.syncLiveStatusDom();
@@ -9409,11 +9745,14 @@
 .fc27e-inline-pack-bar {
   position: sticky;
   top: 0;
-  z-index: 25;
+  z-index: 9990;
+  isolation: isolate;
   flex: 0 0 auto;
   width: 100%;
   box-sizing: border-box;
-  pointer-events: auto;
+  pointer-events: auto !important;
+  touch-action: manipulation;
+  user-select: none;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -9421,13 +9760,18 @@
   padding: 8px 10px;
   margin: 0 0 8px 0;
   border-radius: 10px;
-  background: rgba(11, 17, 32, 0.95);
+  background: rgba(11, 17, 32, 0.96);
   backdrop-filter: blur(8px);
-  border: 1px solid rgba(16, 185, 129, 0.42);
-  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+  border: 1px solid rgba(16, 185, 129, 0.48);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.5);
   color: #f8fafc;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang HK", "Noto Sans TC", sans-serif;
   font-size: 12px;
+}
+.fc27e-inline-pack-bar button {
+  pointer-events: auto !important;
+  touch-action: manipulation;
+  cursor: pointer;
 }
 .fc27e-inline-pack-meta {
   display: inline-flex;

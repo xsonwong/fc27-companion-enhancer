@@ -241,9 +241,17 @@ test('Built min bundle mounts idempotently in jsdom and runs SBC solve, Streamli
     'Main-screen pack overlay bar must update remaining count live'
   );
 
-  // Click main-screen "🧹 一鍵全整理" directly -> moves remaining cards to Club/Transfer and auto-removes bar when empty
-  (packResultsHost.querySelector('[data-act="smart-org"]') as HTMLButtonElement).click();
+  // Simulate EA scroll container swallowing bubble clicks -> document capture-phase pointerup MUST still trigger smart-org!
+  let hostSawClick = false;
+  packResultsHost.addEventListener('click', (e) => {
+    hostSawClick = true;
+    e.stopImmediatePropagation();
+  });
+  const smartBtn = packResultsHost.querySelector('[data-act="smart-org"]') as HTMLButtonElement;
+  smartBtn.dispatchEvent(new win.Event('pointerup', { bubbles: true, cancelable: true }));
+  smartBtn.dispatchEvent(new win.Event('click', { bubbles: true, cancelable: true })); // must dedup cleanly
   await new Promise((r) => setTimeout(r, 50));
+  assert.equal(hostSawClick, false, 'Pack overlay tap must stop propagation before EA host');
   assert.equal((await api.bridge.getUnassignedPlayers()).length, 0);
   assert.equal(
     packResultsHost.querySelector('.fc27e-inline-pack-bar'),
@@ -256,6 +264,16 @@ test('Built min bundle mounts idempotently in jsdom and runs SBC solve, Streamli
     ),
     'Moving cards to Club must trigger live syncMainView for club destination'
   );
+
+  // Verify handleOrganizeUnassigned catches bridge exceptions and shows visible error toast (never silent!)
+  const origGetUnassignedForErr = api.bridge.getUnassignedPlayers.bind(api.bridge);
+  api.bridge.getUnassignedPlayers = async () => {
+    throw new Error('simulated EA 503');
+  };
+  await api.ui.handleOrganizeUnassigned('smart_organize');
+  const errToast = win.document.querySelector('.fc27e-toast.is-error') as HTMLElement | null;
+  assert.ok(errToast?.textContent?.includes('simulated EA 503'), 'Errors in pack organize must display visible error toast');
+  api.bridge.getUnassignedPlayers = origGetUnassignedForErr;
 
   // Verify live status banner + Fodder tab render
   const liveBanner = win.document.getElementById('fc27e-live-status');

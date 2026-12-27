@@ -2275,6 +2275,113 @@ test('v1.3.4 pre-submit SBC capture reads live mounted squad before XHR/service 
   }
 });
 
+test('v1.3.5 pack organize harvests live Reveal Modal / Unassigned items when API returns empty, stores non-player consumables, and surfaces EA move errors', async () => {
+  const origWindow = (globalThis as Record<string, unknown>).window;
+  const moveCalls: Array<{ ids: number[]; pile: number }> = [];
+
+  const livePlayer = {
+    id: 8101,
+    definitionId: 81001,
+    rating: 83,
+    preferredPosition: 'ST',
+    possiblePositions: ['ST'],
+    teamId: 10,
+    leagueId: 13,
+    nationId: 14,
+    rareflag: 1,
+    untradeable: true,
+    isPlayer: () => true,
+    isDuplicate: () => false,
+    _staticData: { name: 'Live Reveal Player', firstName: 'Live', lastName: 'Player' },
+    getStaticData: () => ({ name: 'Live Reveal Player', firstName: 'Live', lastName: 'Player' }),
+  };
+  const liveConsumable = {
+    id: 8201,
+    type: 'consumable',
+    isPlayer: () => false,
+    isDuplicate: () => false,
+    isPlayerPickItem: () => false,
+    isRedeemable: () => false,
+  };
+  const dupConsumable = {
+    id: 8202,
+    type: 'consumable',
+    isPlayer: () => false,
+    isDuplicate: () => true,
+  };
+  const coinRedeem = {
+    id: 8203,
+    type: 'coin',
+    isPlayer: () => false,
+    isDuplicate: () => false,
+    isRedeemable: () => true,
+  };
+
+  let failNextMove = false;
+  const fakeWin: Record<string, any> = {
+    ItemPile: { TRANSFER: 5, PURCHASED: 6, CLUB: 7, STORAGE: 11 },
+    repositories: { Item: { setDirty: () => {} } },
+    __FC27E_LAST_REVEAL_VIEW__: {
+      getRootElement: () => ({ isConnected: true }),
+      listRows: [
+        { data: livePlayer },
+        { data: liveConsumable },
+        { data: dupConsumable },
+        { data: coinRedeem },
+      ],
+    },
+    services: {
+      Item: {
+        // Simulate EA requestUnassignedItems returning empty [] while Pack Reveal Modal holds live rows!
+        requestUnassignedItems: () => ({
+          observe: (_ctx: any, cb: any) => cb(null, { success: true, response: { items: [] } }),
+        }),
+        move: (itemsArg: any, pile: number) => {
+          const arr = Array.isArray(itemsArg) ? itemsArg : [itemsArg];
+          moveCalls.push({ ids: arr.map((x: any) => x.id), pile });
+          return {
+            observe: (_ctx: any, cb: any) => {
+              if (failNextMove) {
+                cb(null, { success: false, status: 461 });
+              } else {
+                cb(null, { success: true });
+              }
+            },
+          };
+        },
+      },
+    },
+  };
+
+  (globalThis as Record<string, unknown>).window = fakeWin;
+  try {
+    const bridge = new RealEABridge();
+
+    // 1. Live fallback harvests player from Pack Reveal Modal even when requestUnassignedItems() returned []
+    const unassigned = await bridge.getUnassignedPlayers(undefined, true);
+    assert.equal(unassigned.length, 1);
+    assert.equal(unassigned[0].id, 8101);
+    assert.equal(unassigned[0].name, 'Live Reveal Player');
+
+    // 2. moveUnassignedNonPlayersToClub moves ONLY safe non-duplicate consumable (8201), skipping dup (8202) & coin (8203)
+    const nonRes = await bridge.moveUnassignedNonPlayersToClub();
+    assert.equal(nonRes.success, true);
+    assert.equal(nonRes.movedCount, 1);
+    assert.deepEqual(nonRes.movedIds, [8201]);
+    assert.deepEqual(moveCalls[0], { ids: [8201], pile: 7 });
+
+    // 3. Failed move surfaces exact EA HTTP status code instead of silent failure
+    failNextMove = true;
+    const failedMove = await bridge.moveItem(unassigned[0], 'club');
+    assert.equal(failedMove.success, false);
+    assert.ok(failedMove.message.includes('461'), `Expected EA status 461 in message, got: ${failedMove.message}`);
+  } finally {
+    if (origWindow === undefined) delete (globalThis as Record<string, unknown>).window;
+    else (globalThis as Record<string, unknown>).window = origWindow;
+  }
+});
+
+
 
 
 

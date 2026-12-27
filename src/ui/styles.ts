@@ -145,11 +145,14 @@ export const PLUGIN_CSS = `
 .fc27e-inline-pack-bar {
   position: sticky;
   top: 0;
-  z-index: 25;
+  z-index: 9990;
+  isolation: isolate;
   flex: 0 0 auto;
   width: 100%;
   box-sizing: border-box;
-  pointer-events: auto;
+  pointer-events: auto !important;
+  touch-action: manipulation;
+  user-select: none;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -157,13 +160,18 @@ export const PLUGIN_CSS = `
   padding: 8px 10px;
   margin: 0 0 8px 0;
   border-radius: 10px;
-  background: rgba(11, 17, 32, 0.95);
+  background: rgba(11, 17, 32, 0.96);
   backdrop-filter: blur(8px);
-  border: 1px solid rgba(16, 185, 129, 0.42);
-  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+  border: 1px solid rgba(16, 185, 129, 0.48);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.5);
   color: #f8fafc;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang HK", "Noto Sans TC", sans-serif;
   font-size: 12px;
+}
+.fc27e-inline-pack-bar button {
+  pointer-events: auto !important;
+  touch-action: manipulation;
+  cursor: pointer;
 }
 .fc27e-inline-pack-meta {
   display: inline-flex;

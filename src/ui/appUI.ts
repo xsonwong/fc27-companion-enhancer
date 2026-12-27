@@ -136,6 +136,10 @@ export class AppUI {
   private openSwapPickerSlot: number | null = null;
   private statusText = '';
   private keyHandler: ((e: KeyboardEvent) => void) | null = null;
+  private packBarCaptureHandler: ((e: Event) => void) | null = null;
+  private lastPackBarAct = '';
+  private lastPackBarEventType = '';
+  private lastPackBarActAt = 0;
   private unsubscribeLock: (() => void) | null = null;
   private decoratedCards = new WeakMap<HTMLElement, NormalizedPlayerItem>();
   private decoratedSbcTiles = new WeakMap<HTMLElement, SBCSetSummary>();
@@ -159,6 +163,32 @@ export class AppUI {
 
   public setAutoRefreshTimings(timings: Partial<AutoRefreshTimings>): void {
     this.autoRefreshTimings = { ...this.autoRefreshTimings, ...timings };
+  }
+
+  private dispatchPackBarAction(act: string, eventType: string): void {
+    const now = Date.now();
+    // Deduplicate pointerup/touchend followed immediately by synthetic click for the same button
+    if (
+      act !== 'abort' &&
+      this.lastPackBarAct === act &&
+      this.lastPackBarEventType !== eventType &&
+      now - this.lastPackBarActAt < 450
+    ) {
+      return;
+    }
+    this.lastPackBarAct = act;
+    this.lastPackBarEventType = eventType;
+    this.lastPackBarActAt = now;
+
+    if (act === 'smart-org') {
+      void this.handleOrganizeUnassigned('smart_organize');
+    } else if (act === 'dup-storage') {
+      void this.handleOrganizeUnassigned('duplicates_to_storage');
+    } else if (act === 'abort') {
+      this.deps.actionQueue.abort();
+    } else if (act === 'open-pack') {
+      this.openDrawer('pack');
+    }
   }
 
   public mount(): void {
@@ -211,6 +241,24 @@ export class AppUI {
       }
     };
     window.addEventListener('keydown', this.keyHandler);
+
+    // Capture-phase delegate beats EA UTScrollView / UTClickShield gesture interception
+    this.packBarCaptureHandler = (e: Event) => {
+      const rawTarget = e.target as HTMLElement | null;
+      const btn = rawTarget?.closest?.('.fc27e-inline-pack-bar [data-act]') as HTMLElement | null;
+      if (!btn) return;
+      if (e.type === 'pointerup' && typeof (e as PointerEvent).button === 'number' && (e as PointerEvent).button !== 0) {
+        return;
+      }
+      const act = btn.dataset.act;
+      if (!act) return;
+      e.preventDefault();
+      e.stopPropagation();
+      this.dispatchPackBarAction(act, e.type);
+    };
+    document.addEventListener('pointerup', this.packBarCaptureHandler, true);
+    document.addEventListener('touchend', this.packBarCaptureHandler, true);
+    document.addEventListener('click', this.packBarCaptureHandler, true);
   }
 
   public unmount(): void {
@@ -232,6 +280,12 @@ export class AppUI {
     if (this.keyHandler) {
       window.removeEventListener('keydown', this.keyHandler);
       this.keyHandler = null;
+    }
+    if (this.packBarCaptureHandler) {
+      document.removeEventListener('pointerup', this.packBarCaptureHandler, true);
+      document.removeEventListener('touchend', this.packBarCaptureHandler, true);
+      document.removeEventListener('click', this.packBarCaptureHandler, true);
+      this.packBarCaptureHandler = null;
     }
     this.unsubscribeLock?.();
     this.unsubscribeLock = null;
@@ -942,18 +996,19 @@ export class AppUI {
         <button type="button" class="fc27e-btn fc27e-btn-sm" data-act="open-pack" title="打開開包與設定分頁">⚙️ 工具箱</button>
         <span class="fc27e-inline-status"></span>
       `;
-      bar.addEventListener('click', (e) => e.stopPropagation());
-      bar.querySelector('[data-act="smart-org"]')?.addEventListener('click', () => {
-        void this.handleOrganizeUnassigned('smart_organize');
-      });
-      bar.querySelector('[data-act="dup-storage"]')?.addEventListener('click', () => {
-        void this.handleOrganizeUnassigned('duplicates_to_storage');
-      });
-      bar.querySelector('[data-act="abort"]')?.addEventListener('click', () => {
-        this.deps.actionQueue.abort();
-      });
-      bar.querySelector('[data-act="open-pack"]')?.addEventListener('click', () => {
-        this.openDrawer('pack');
+      const blockParentGestures = (e: Event) => {
+        e.stopPropagation();
+      };
+      for (const evName of ['pointerdown', 'mousedown', 'touchstart', 'mouseup', 'touchend', 'click']) {
+        bar.addEventListener(evName, blockParentGestures);
+      }
+      bar.querySelectorAll<HTMLElement>('[data-act]').forEach((btn) => {
+        btn.addEventListener('click', (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          const act = btn.dataset.act;
+          if (act) this.dispatchPackBarAction(act, 'click');
+        });
       });
       containerEl.prepend(bar);
     }
@@ -1744,25 +1799,38 @@ export class AppUI {
 
     this.cancelPendingAutoRefresh();
     this.busy = true;
+    const initMsg =
+      mode === 'smart_organize'
+        ? '⏳ 正在讀取開包／未分配卡片並準備一鍵整理...'
+        : '⏳ 正在讀取未分配重複卡...';
     this.setLiveStatus({
       active: true,
       stage: 'pool',
-      message: '正在讀取未分配區與 SBC 倉庫容量...',
+      message: initMsg,
       percent: 15,
       resetTimer: true,
     });
+    this.showToast(initMsg, 'info');
 
     try {
-      const [unassigned, cap] = await Promise.all([
-        this.deps.bridge.getUnassignedPlayers(this.handleInventoryProgress, true),
-        this.deps.bridge.getStorageCapacity(),
-      ]);
-      if (unassigned.length === 0) {
-        const msg = '目前未分配區冇待處理嘅球員卡（如有非球員消耗品可用 EA 原生收入球會）';
-        this.setLiveStatus({ active: false, stage: 'done', message: msg, percent: 100 });
-        this.showToast(msg, 'info');
-        return;
+      const unassigned = await this.deps.bridge.getUnassignedPlayers(
+        this.handleInventoryProgress,
+        true
+      );
+
+      // Only query SBC Storage capacity when duplicate players actually need Storage; never block Club/Transfer!
+      const needsStorageCap = unassigned.some(
+        (it) => it.isDuplicate && (!it.isTradeable || mode === 'duplicates_to_storage')
+      );
+      let cap = { used: 0, max: 100 };
+      if (needsStorageCap) {
+        try {
+          cap = await this.deps.bridge.getStorageCapacity();
+        } catch {
+          cap = { used: 0, max: 100 };
+        }
       }
+
       const plan = planUnassignedActions(
         unassigned,
         cap.used,
@@ -1771,59 +1839,114 @@ export class AppUI {
         mode
       );
       const totalMoves = plan.toStorageCount + plan.toClubCount + plan.toTransferCount;
-      if (totalMoves === 0) {
-        const msg = '冇需要移動嘅卡牌（可能全部已鎖定或倉庫已滿）';
+
+      let summary: {
+        movedToStorage: number;
+        movedToClub: number;
+        movedToTransfer: number;
+        movedIds: number[];
+        failed: number;
+        aborted: boolean;
+        lastError?: string;
+      } = {
+        movedToStorage: 0,
+        movedToClub: 0,
+        movedToTransfer: 0,
+        movedIds: [],
+        failed: 0,
+        aborted: false,
+      };
+      let liveSyncedBatches = 0;
+
+      if (totalMoves > 0) {
+        this.statusText = `正在整理 ${totalMoves} 張未分配球員卡...`;
+        this.setLiveStatus({
+          active: true,
+          stage: 'pack',
+          message: this.statusText,
+          percent: 25,
+        });
+        if (this.isOpen) await this.renderDrawer();
+
+        summary = await executeUnassignedPlan(
+          plan,
+          this.deps.bridge,
+          this.deps.actionQueue,
+          (p) => {
+            this.statusText = `處理中 ${p.done}/${p.total}：${p.currentLabel}`;
+            const pct = p.total > 0 ? Math.round((p.done / p.total) * 100) : 100;
+            this.setLiveStatus({
+              active: true,
+              stage: 'pack',
+              message: this.statusText,
+              percent: pct,
+            });
+            const statusEl = this.drawer?.querySelector('.fc27e-queue-status');
+            if (statusEl) statusEl.textContent = this.statusText;
+          },
+          async (batch) => {
+            // moveItem/moveItemsBatch already patched Club/Storage caches locally; only refresh Unassigned!
+            this.deps.bridge.invalidateCache?.(['unassigned']);
+            liveSyncedBatches += 1;
+            await this.deps.bridge.syncMainView?.({
+              movedDestinations: [batch.destination],
+              movedIds: batch.movedIds,
+            });
+          }
+        );
+      }
+
+      // In Smart Organize mode, also safely store non-duplicate non-player consumables/club items to Club
+      let nonPlayerMoved = 0;
+      let nonPlayerIds: number[] = [];
+      if (
+        mode === 'smart_organize' &&
+        !summary.aborted &&
+        typeof this.deps.bridge.moveUnassignedNonPlayersToClub === 'function'
+      ) {
+        try {
+          const nonRes = await this.deps.bridge.moveUnassignedNonPlayersToClub();
+          nonPlayerMoved = nonRes.movedCount ?? 0;
+          nonPlayerIds = nonRes.movedIds ?? [];
+          if (nonPlayerMoved > 0) {
+            this.deps.bridge.invalidateCache?.(['unassigned']);
+            liveSyncedBatches += 1;
+            await this.deps.bridge.syncMainView?.({
+              movedDestinations: ['club'],
+              movedIds: nonPlayerIds,
+            });
+          }
+        } catch {
+          // Never block player summary if non-player move fails
+        }
+      }
+
+      const movedTotal =
+        summary.movedToStorage + summary.movedToClub + summary.movedToTransfer;
+      const grandMoved = movedTotal + nonPlayerMoved;
+
+      if (unassigned.length === 0 && nonPlayerMoved === 0) {
+        const msg =
+          '目前未分配區冇待整理嘅卡片（如有待兌換金幣／選卡包，請先喺 EA 畫面領取）';
+        this.setLiveStatus({ active: false, stage: 'done', message: msg, percent: 100 });
+        this.showToast(msg, 'info');
+        return;
+      }
+
+      if (totalMoves === 0 && nonPlayerMoved === 0) {
+        const msg = '冇需要移動嘅卡牌（可能全部已鎖定、非重複卡或 SBC 倉庫已滿）';
         this.setLiveStatus({ active: false, stage: 'warning', message: msg, percent: 100 });
         this.showToast(msg, 'warning');
         return;
       }
 
-      this.statusText = `正在整理 ${totalMoves} 張未分配卡...`;
-      this.setLiveStatus({
-        active: true,
-        stage: 'pack',
-        message: this.statusText,
-        percent: 0,
-      });
-      if (this.isOpen) await this.renderDrawer();
-
-      let liveSyncedBatches = 0;
-      const summary = await executeUnassignedPlan(
-        plan,
-        this.deps.bridge,
-        this.deps.actionQueue,
-        (p) => {
-          this.statusText = `處理中 ${p.done}/${p.total}：${p.currentLabel}`;
-          const pct = p.total > 0 ? Math.round((p.done / p.total) * 100) : 100;
-          this.setLiveStatus({
-            active: true,
-            stage: 'pack',
-            message: this.statusText,
-            percent: pct,
-          });
-          const statusEl = this.drawer?.querySelector('.fc27e-queue-status');
-          if (statusEl) statusEl.textContent = this.statusText;
-        },
-        async (batch) => {
-          // moveItem/moveItemsBatch already patched Club/Storage caches locally; only refresh Unassigned!
-          this.deps.bridge.invalidateCache?.(['unassigned']);
-          liveSyncedBatches += 1;
-          await this.deps.bridge.syncMainView?.({
-            movedDestinations: [batch.destination],
-            movedIds: batch.movedIds,
-          });
-        }
-      );
-
-      const movedTotal =
-        summary.movedToStorage + summary.movedToClub + summary.movedToTransfer;
-      if (movedTotal > 0) {
+      if (grandMoved > 0) {
         this.deps.bridge.invalidateCache?.(['unassigned']);
 
         if (liveSyncedBatches === 0) {
           const movedDestinations: Array<'club' | 'storage' | 'transfer'> = [];
           if (summary.movedToStorage > 0) movedDestinations.push('storage');
-          if (summary.movedToClub > 0) movedDestinations.push('club');
+          if (summary.movedToClub > 0 || nonPlayerMoved > 0) movedDestinations.push('club');
           if (summary.movedToTransfer > 0) movedDestinations.push('transfer');
 
           this.setLiveStatus({
@@ -1834,7 +1957,7 @@ export class AppUI {
           });
           await this.deps.bridge.syncMainView?.({
             movedDestinations,
-            movedIds: summary.movedIds,
+            movedIds: [...summary.movedIds, ...nonPlayerIds],
           });
         }
 
@@ -1858,20 +1981,37 @@ export class AppUI {
         });
       }
 
-      this.statusText = summary.aborted
-        ? '已取消執行'
-        : `完成：倉庫 ${summary.movedToStorage}、球會 ${summary.movedToClub}、轉會 ${summary.movedToTransfer}${
-            movedTotal > 0 ? '（已即時同步，免重讀球會）' : ''
-          }`;
-      this.setLiveStatus({
-        active: false,
-        stage: summary.aborted ? 'warning' : 'done',
-        message: this.statusText,
-        percent: 100,
-      });
-      this.showToast(this.statusText, summary.aborted ? 'warning' : 'success');
+      if (summary.aborted) {
+        this.statusText = '已取消執行';
+        this.setLiveStatus({ active: false, stage: 'warning', message: this.statusText, percent: 100 });
+        this.showToast(this.statusText, 'warning');
+      } else if (grandMoved === 0 && summary.failed > 0) {
+        this.statusText = `⚠️ 整理失敗（${summary.failed} 張未能移動${
+          summary.lastError ? `：${summary.lastError}` : ''
+        }）`;
+        this.setLiveStatus({ active: false, stage: 'error', message: this.statusText, percent: 100 });
+        this.showToast(this.statusText, 'error');
+      } else {
+        const nonPlayerText = nonPlayerMoved > 0 ? `、消耗品 ${nonPlayerMoved}` : '';
+        const failText = summary.failed > 0 ? `（失敗 ${summary.failed} 張）` : '';
+        this.statusText = `完成：倉庫 ${summary.movedToStorage}、球會 ${summary.movedToClub}、轉會 ${summary.movedToTransfer}${nonPlayerText}${failText}${
+          grandMoved > 0 && summary.failed === 0 ? '（已即時同步，免重讀球會）' : ''
+        }`;
+        this.setLiveStatus({
+          active: false,
+          stage: summary.failed > 0 ? 'warning' : 'done',
+          message: this.statusText,
+          percent: 100,
+        });
+        this.showToast(this.statusText, summary.failed > 0 ? 'warning' : 'success');
+      }
       this.deps.onStateChange?.();
       if (this.isOpen) await this.renderDrawer();
+    } catch (err) {
+      const msg = `❌ 一鍵整理發生錯誤：${String(err)}`;
+      this.statusText = msg;
+      this.setLiveStatus({ active: false, stage: 'error', message: msg, percent: 100 });
+      this.showToast(msg, 'error');
     } finally {
       this.busy = false;
       this.syncLiveStatusDom();

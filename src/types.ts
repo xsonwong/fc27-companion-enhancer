@@ -1,4 +1,4 @@
-export const PLUGIN_VERSION = '1.3.4';
+export const PLUGIN_VERSION = '1.3.5';
 export const REPO_HOMEPAGE_URL = 'https://github.com/xsonwong/fc27-companion-enhancer';
 export const USERSCRIPT_DOWNLOAD_URL =
   'https://raw.githubusercontent.com/xsonwong/fc27-companion-enhancer/main/dist/fc27-companion-enhancer.user.js';
@@ -490,6 +490,12 @@ export interface CompanionBridge {
     items: NormalizedPlayerItem[],
     destination: 'club' | 'storage' | 'transfer'
   ): Promise<{ success: boolean; movedIds: number[]; message: string }>;
+  moveUnassignedNonPlayersToClub?(): Promise<{
+    success: boolean;
+    movedCount: number;
+    movedIds: number[];
+    message: string;
+  }>;
   syncMainView?(options?: {
     movedDestinations?: Array<'club' | 'storage' | 'transfer'>;
     movedIds?: number[];
