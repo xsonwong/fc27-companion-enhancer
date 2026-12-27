@@ -7,6 +7,7 @@ import {
   normalizeEASBCSet,
   parseEAEligibilityRequirement,
   RealEABridge,
+  scanVisiblePackOverlay,
 } from '../src/bridge/eaBridge.ts';
 import { MockEABridge } from '../src/bridge/mockBridge.ts';
 import {
@@ -1886,6 +1887,198 @@ test('EA Pack Results / Unassigned hooks fire onPackResultsReady idempotently wi
     else (globalThis as Record<string, unknown>).window = origWindow;
   }
 });
+
+test('v1.3.3 real EA Pack Reveal Modal (setupFooter/addItems), viewmodel methods, inheritance guard, syncMainView row removal & DOM fallback', async () => {
+  const origWindow = (globalThis as Record<string, unknown>).window;
+  const origDocument = (globalThis as Record<string, unknown>).document;
+  const calls: Array<{ root: any; stats: any }> = [];
+
+  const regularPlayers = [
+    { id: 901, isPlayer: () => true, isDuplicate: () => false },
+    { id: 902, isPlayer: () => true, isDuplicate: () => false },
+  ];
+  const dupPlayers = [{ id: 903, isPlayer: () => true, isDuplicate: () => true }];
+  const consumable = { id: 904, isPlayer: () => false, isDuplicate: () => false };
+
+  const unassignedRoot = { tagName: 'DIV', isConnected: true };
+  const transferRoot = { tagName: 'DIV', isConnected: true };
+  const modalRoot = { tagName: 'DIV', isConnected: true };
+
+  // Base list view shared between Unassigned and Transfer List (real EA inheritance!)
+  class MockBaseSectionedListView {
+    public sections: any[] = [];
+    getRealElement() {
+      return transferRoot;
+    }
+    renderSection() {
+      return null;
+    }
+  }
+
+  class MockRealUnassignedView extends MockBaseSectionedListView {
+    constructor() {
+      super();
+      this.sections = [
+        { listRows: [...regularPlayers, ...dupPlayers, consumable].map((item) => ({ data: item })) },
+      ];
+    }
+    override getRealElement() {
+      return unassignedRoot;
+    }
+  }
+
+  class MockTransferListView extends MockBaseSectionedListView {
+    constructor() {
+      super();
+      this.sections = [{ listRows: [{ data: regularPlayers[0] }] }];
+    }
+  }
+
+  // Real EA UTUnassignedItemsViewController: viewmodel uses methods (NO .items property!)
+  class MockRealUnassignedCtrl {
+    public viewmodel: any = {
+      length: 4,
+      getRegularItemsSection: () => [...regularPlayers, consumable],
+      getUntradeableDuplicates: () => dupPlayers,
+      getTradeableDuplicates: () => [],
+      getMovableItems: () => regularPlayers,
+    };
+    public view = new MockRealUnassignedView();
+    getView() {
+      return this.view;
+    }
+    renderView() {
+      return this.view;
+    }
+  }
+
+  const removedRowIds: number[] = [];
+  const makeRow = (item: any) => ({
+    data: item,
+    getRootElement: () => ({
+      remove: () => {
+        removedRowIds.push(item.id);
+      },
+    }),
+  });
+
+  // Real EA UTStoreRevealModalListView: setupFooter runs BEFORE addItems; uses listRows[{ data }]
+  class MockRealRevealModal {
+    public listRows: any[] = [];
+    public __actionContainer = { parentElement: modalRoot };
+    setupFooter() {
+      return this.__actionContainer;
+    }
+    addItems(items: any[]) {
+      this.listRows = items.map(makeRow);
+      return this.listRows;
+    }
+  }
+
+  const fakeWin: Record<string, any> = {
+    UTUnassignedItemsView: MockRealUnassignedView,
+    UTUnassignedItemsViewController: MockRealUnassignedCtrl,
+    UTStoreRevealModalListView: MockRealRevealModal,
+    services: {
+      Item: {
+        itemDao: { itemRepo: { unassigned: { reset: () => {} } } },
+        requestUnassignedItems: () => ({
+          observe: (_ctx: any, cb: any) => cb(null, { success: true, response: { items: [] } }),
+        }),
+      },
+    },
+    repositories: { Item: { setDirty: () => {} } },
+    ItemPile: { TRANSFER: 5, PURCHASED: 6, CLUB: 7, STORAGE: 11 },
+  };
+
+  (globalThis as Record<string, unknown>).window = fakeWin;
+  try {
+    const handlersRef = {
+      current: {
+        onRenderCard: () => {},
+        onSBCPanelReady: () => {},
+        onPackResultsReady: (root: any, stats: any) => {
+          calls.push({ root, stats });
+        },
+      },
+    };
+    installEAPrototypeHooks(handlersRef);
+
+    // 1. Transfer List subclass calling inherited renderSection must NOT fire pack overlay!
+    const transferView = new MockTransferListView();
+    transferView.renderSection();
+    assert.equal(calls.length, 0, 'Inherited renderSection on Transfer List must never inject pack bar');
+
+    // 2. Unassigned renderSection -> renderView with EA viewmodel methods (NO .items!) stays visible with exact counts
+    const ctrl = new MockRealUnassignedCtrl();
+    ctrl.view.renderSection();
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].root, unassignedRoot);
+    assert.deepEqual(calls[0].stats, { totalCount: 3, duplicateCount: 1, hasItems: true });
+
+    ctrl.renderView();
+    assert.equal(calls.length, 2);
+    assert.deepEqual(calls[1].stats, { totalCount: 3, duplicateCount: 1, hasItems: true });
+
+    // 3. When controller viewmodel.length hits 0 (even if view.sections still holds stale refs), emit hasItems: false
+    ctrl.viewmodel = {
+      length: 0,
+      getRegularItemsSection: () => [],
+      getUntradeableDuplicates: () => [],
+      getTradeableDuplicates: () => [],
+      getMovableItems: () => [],
+    };
+    ctrl.renderView();
+    assert.equal(calls.length, 3);
+    assert.equal(calls[2].stats.hasItems, false);
+
+    // 4. Pack Reveal Modal: setupFooter (while listRows=[]) still shows bar, then addItems populates exact stats
+    const modal = new MockRealRevealModal();
+    modal.setupFooter();
+    assert.equal(calls.length, 4);
+    assert.equal(calls[3].root, modalRoot);
+    assert.equal(calls[3].stats.hasItems, true, 'setupFooter must inject bar even before addItems runs');
+
+    modal.addItems([...regularPlayers, ...dupPlayers, consumable]);
+    assert.equal(calls.length, 5);
+    assert.equal(calls[4].root, modalRoot);
+    assert.deepEqual(calls[4].stats, { totalCount: 3, duplicateCount: 1, hasItems: true });
+
+    // 5. RealEABridge.syncMainView removes moved rows visually from open Pack Reveal Modal
+    const bridge = new RealEABridge();
+    await bridge.syncMainView({ movedDestinations: ['storage'], movedIds: [903] });
+    assert.deepEqual(removedRowIds, [903]);
+    assert.equal(modal.listRows.length, 3);
+    assert.equal(modal.listRows.some((r) => r.data.id === 903), false);
+
+    // 6. DOM-only fallback in scanVisiblePackOverlay catches .ut-store-reveal-modal-list-view with .listFUTItem
+    delete fakeWin.__FC27E_LAST_REVEAL_VIEW__;
+    const domModal: any = {
+      isConnected: true,
+      contains: () => false,
+      querySelector: () => null,
+      querySelectorAll: (sel: string) => (sel === '.listFUTItem' ? [{}, {}, {}] : []),
+    };
+    (globalThis as Record<string, unknown>).document = {
+      querySelectorAll: (sel: string) => (sel === '.ut-store-reveal-modal-list-view' ? [domModal] : []),
+    };
+    const domCalls: Array<{ root: any; stats: any }> = [];
+    scanVisiblePackOverlay({
+      onRenderCard: () => {},
+      onSBCPanelReady: () => {},
+      onPackResultsReady: (root, stats) => domCalls.push({ root, stats }),
+    });
+    assert.equal(domCalls.length, 1);
+    assert.equal(domCalls[0].root, domModal);
+    assert.deepEqual(domCalls[0].stats, { totalCount: 3, hasItems: true });
+  } finally {
+    if (origWindow === undefined) delete (globalThis as Record<string, unknown>).window;
+    else (globalThis as Record<string, unknown>).window = origWindow;
+    if (origDocument === undefined) delete (globalThis as Record<string, unknown>).document;
+    else (globalThis as Record<string, unknown>).document = origDocument;
+  }
+});
+
 
 
 

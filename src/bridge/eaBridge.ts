@@ -1036,7 +1036,7 @@ export class RealEABridge implements CompanionBridge {
     const pw = getPageWindow();
     if (!pw.services?.Item?.requestUnassignedItems) return [];
     const startGen = this.unassignedGen;
-    markEAItemPilesDirty(pw, ['PURCHASED', 'INBOX']);
+    markEAItemPilesDirty(pw, ['PURCHASED', 'INBOX'], true);
     onProgress?.({
       phase: 'unassigned',
       fetchedCount: 0,
@@ -1791,6 +1791,35 @@ export class RealEABridge implements CompanionBridge {
       }
     }
 
+    // Visually remove moved cards from an open Pack Reveal Modal (UTStoreRevealModalListView)
+    if (movedIdSet.size > 0 && pw.__FC27E_LAST_REVEAL_VIEW__) {
+      try {
+        const modalView = pw.__FC27E_LAST_REVEAL_VIEW__;
+        const modalRoot =
+          safeCall(modalView, 'getRealElement') ||
+          safeCall(modalView, 'getRootElement') ||
+          modalView.__root ||
+          modalView.__actionContainer?.parentElement ||
+          modalView.__actionContainer;
+        if (modalRoot && modalRoot.isConnected !== false && Array.isArray(modalView.listRows)) {
+          const remainingRows: any[] = [];
+          for (const row of modalView.listRows) {
+            const rid = Number(row?.data?.id ?? row?._data?.id ?? 0);
+            if (rid > 0 && movedIdSet.has(rid)) {
+              const rowEl =
+                safeCall(row, 'getRealElement') || safeCall(row, 'getRootElement') || row?.__root;
+              rowEl?.remove?.();
+            } else {
+              remainingRows.push(row);
+            }
+          }
+          modalView.listRows = remainingRows;
+        }
+      } catch {
+        // Never disrupt EA modal lifecycle
+      }
+    }
+
     // Refresh EA's background unassigned pile + Home hub unassigned tile count when not on Unassigned screen
     if (!refreshedUnassigned && pw.services?.Item?.requestUnassignedItems) {
       try {
@@ -2365,34 +2394,80 @@ export function installEAPrototypeHooks(handlersRef: { current: CardHookHandlers
 
   // 1b. Pack Results / Unassigned main-screen quick action overlay hooks
   const inspectPackStats = (
-    viewOrCtrl: any,
-    root: HTMLElement
-  ): { totalCount?: number; duplicateCount?: number; hasItems: boolean } => {
+    primary: any,
+    root: HTMLElement,
+    secondary?: any
+  ): { totalCount?: number; duplicateCount?: number; hasItems: boolean; knownEmpty: boolean } => {
     const rawList: any[] = [];
     const seen = new Set<any>();
     const addItems = (arr: any) => {
       if (!Array.isArray(arr)) return;
       for (const entry of arr) {
-        const it = entry?._item ?? entry?.item ?? entry;
+        const it = entry?.data ?? entry?._data ?? entry?._item ?? entry?.item ?? entry;
         if (!it || typeof it !== 'object' || seen.has(it)) continue;
+        // Skip section/row wrappers that aren't actual item entities
+        if (Array.isArray(it.listRows)) {
+          addItems(it.listRows);
+          continue;
+        }
         seen.add(it);
         rawList.push(it);
       }
     };
 
-    const vm = viewOrCtrl?.viewmodel ?? viewOrCtrl?._viewmodel ?? safeCall(viewOrCtrl, 'getViewModel');
-    addItems(safeCall(vm, 'getItems') ?? vm?.items ?? vm?._items ?? vm?._collection);
+    const sources = [primary, secondary].filter(Boolean);
+    let vmLength: number | null = null;
+    let sectionsLen: number | null = null;
+    let listRowsLen: number | null = null;
 
-    const sections = viewOrCtrl?.sections ?? viewOrCtrl?._sections;
-    if (Array.isArray(sections)) {
-      for (const sec of sections) {
-        addItems(
-          sec?.items ??
-            sec?._items ??
-            sec?.data ??
-            sec?._data ??
-            safeCall(sec, 'getItems')
-        );
+    for (let idx = 0; idx < sources.length; idx++) {
+      const src = sources[idx];
+      const vm = src?.viewmodel ?? src?._viewmodel ?? safeCall(src, 'getViewModel');
+      if (vm) {
+        if (typeof vm.length === 'number') {
+          vmLength = vmLength === null ? vm.length : Math.max(vmLength, vm.length);
+        }
+        addItems(safeCall(vm, 'getItems') ?? vm.items ?? vm._items ?? vm._collection);
+        addItems(safeCall(vm, 'getRegularItemsSection'));
+        addItems(safeCall(vm, 'getMovableItems'));
+        addItems(safeCall(vm, 'getUntradeableDuplicates'));
+        addItems(safeCall(vm, 'getTradeableDuplicates'));
+        const disc = safeCall(vm, 'getDiscardableInfo');
+        addItems(disc?.untradeableDuplicates?.entities);
+        addItems(disc?.tradeableDuplicates?.entities);
+      }
+
+      if (Array.isArray(src.listRows)) {
+        listRowsLen =
+          listRowsLen === null ? src.listRows.length : Math.max(listRowsLen, src.listRows.length);
+        addItems(src.listRows);
+      }
+
+      const sections = src.sections ?? src._sections;
+      if (Array.isArray(sections)) {
+        sectionsLen =
+          sectionsLen === null ? sections.length : Math.max(sectionsLen, sections.length);
+        for (const sec of sections) {
+          addItems(
+            sec?.listRows ??
+              sec?._listRows ??
+              sec?.items ??
+              sec?._items ??
+              sec?.data ??
+              sec?._data ??
+              safeCall(sec, 'getItems')
+          );
+        }
+      }
+
+      // If the primary controller's viewmodel authoritatively reports 0 items, don't read stale view.sections
+      if (idx === 0 && vm && typeof vm.length === 'number' && vm.length === 0 && rawList.length === 0) {
+        return {
+          totalCount: 0,
+          duplicateCount: 0,
+          hasItems: false,
+          knownEmpty: true,
+        };
       }
     }
 
@@ -2406,9 +2481,10 @@ export function installEAPrototypeHooks(handlersRef: { current: CardHookHandlers
           : Boolean((Number(it.duplicateId) || 0) > 0 || it.isDuplicate === true)
       ).length;
       return {
-        totalCount: players.length,
-        duplicateCount: dupCount,
-        hasItems: rawList.length > 0,
+        totalCount: players.length > 0 ? players.length : rawList.length,
+        duplicateCount: players.length > 0 ? dupCount : 0,
+        hasItems: true,
+        knownEmpty: false,
       };
     }
 
@@ -2416,21 +2492,62 @@ export function installEAPrototypeHooks(handlersRef: { current: CardHookHandlers
       typeof root?.querySelectorAll === 'function'
         ? root.querySelectorAll('.listFUTItem').length
         : 0;
-    const vmLen = typeof vm?.length === 'number' ? vm.length : 0;
-    const secLen = Array.isArray(sections) ? sections.length : 0;
-    const totalCount = domItems > 0 ? domItems : vmLen > 0 ? vmLen : undefined;
+    const totalCount =
+      domItems > 0
+        ? domItems
+        : vmLength && vmLength > 0
+        ? vmLength
+        : listRowsLen && listRowsLen > 0
+        ? listRowsLen
+        : undefined;
+    const hasItems = Boolean(
+      (totalCount && totalCount > 0) ||
+        (sectionsLen !== null && sectionsLen > 0) ||
+        (listRowsLen !== null && listRowsLen > 0)
+    );
+    const knownEmpty =
+      !hasItems &&
+      domItems === 0 &&
+      (vmLength === 0 || (sectionsLen === 0 && listRowsLen === null) || listRowsLen === 0);
+
     return {
       totalCount,
-      hasItems: Boolean((totalCount && totalCount > 0) || secLen > 0),
+      hasItems,
+      knownEmpty,
     };
   };
 
-  const notifyPackContainer = (viewOrCtrl: any, rootEl: HTMLElement | null | undefined) => {
-    if (!rootEl) return;
-    const stats = inspectPackStats(viewOrCtrl, rootEl);
-    pw.__FC27E_HOOK_HANDLERS__?.current?.onPackResultsReady?.(rootEl, stats);
+  const getViewRootEl = (view: any): HTMLElement | null => {
+    const el =
+      safeCall(view, 'getRealElement') ||
+      safeCall(view, 'getRootElement') ||
+      view?.__root ||
+      view?.__actionContainer?.parentElement ||
+      view?.__actionContainer ||
+      null;
+    return el && typeof el === 'object' ? (el as HTMLElement) : null;
   };
 
+  const notifyPackContainer = (
+    primary: any,
+    rootEl: HTMLElement | null | undefined,
+    secondary?: any,
+    allowRemove = false
+  ) => {
+    if (!rootEl) return;
+    const stats = inspectPackStats(primary, rootEl, secondary);
+    if (!stats.hasItems && (!allowRemove || !stats.knownEmpty)) {
+      // Never delete an already-injected bar when an intermediate/controller hook couldn't read counts
+      return;
+    }
+    pw.__FC27E_HOOK_HANDLERS__?.current?.onPackResultsReady?.(rootEl, {
+      totalCount: stats.totalCount,
+      duplicateCount: stats.duplicateCount,
+      hasItems: stats.hasItems,
+    });
+  };
+
+  // EA Unassigned Items screen (also shown after opening packs when navigating to Unassigned)
   if (pw.UTUnassignedItemsView?.prototype) {
     hookOnce(
       pw.UTUnassignedItemsView.prototype,
@@ -2439,11 +2556,12 @@ export function installEAPrototypeHooks(handlersRef: { current: CardHookHandlers
         function (this: any, ...args: any[]) {
           const res = orig.apply(this, args);
           try {
-            const root =
-              safeCall(this, 'getRealElement') ||
-              safeCall(this, 'getRootElement') ||
-              this.__root;
-            notifyPackContainer(this, root);
+            // Guard against shared base-class inheritance (never inject on Transfer List!)
+            if (pw.UTUnassignedItemsView && !(this instanceof pw.UTUnassignedItemsView)) {
+              return res;
+            }
+            const root = getViewRootEl(this);
+            notifyPackContainer(this, root, res, false);
           } catch {
             // Never break EA Unassigned / Pack Result rendering
           }
@@ -2460,12 +2578,16 @@ export function installEAPrototypeHooks(handlersRef: { current: CardHookHandlers
         function (this: any, ...args: any[]) {
           const res = orig.apply(this, args);
           try {
+            if (
+              pw.UTUnassignedItemsViewController &&
+              !(this instanceof pw.UTUnassignedItemsViewController)
+            ) {
+              return res;
+            }
             const view = safeCall(this, 'getView') ?? this._view;
-            const root =
-              safeCall(view, 'getRealElement') ||
-              safeCall(view, 'getRootElement') ||
-              view?.__root;
-            notifyPackContainer(this, root);
+            const root = getViewRootEl(view);
+            // Inspect BOTH controller viewmodel AND view sections; only remove when definitively empty!
+            notifyPackContainer(this, root, view, true);
           } catch {
             // ignore
           }
@@ -2474,44 +2596,48 @@ export function installEAPrototypeHooks(handlersRef: { current: CardHookHandlers
     );
   }
 
+  // EA Pack Opening Result Modal (UTStoreRevealModalListView uses addItems + setupFooter!)
   if (pw.UTStoreRevealModalListView?.prototype) {
-    hookOnce(
-      pw.UTStoreRevealModalListView.prototype,
-      'render',
-      (orig) =>
-        function (this: any, ...args: any[]) {
-          const res = orig.apply(this, args);
-          try {
-            const root =
-              safeCall(this, 'getRealElement') ||
-              safeCall(this, 'getRootElement') ||
-              this.__root;
-            notifyPackContainer(this, root);
-          } catch {
-            // ignore
+    for (const method of ['setupFooter', 'addItems', 'render']) {
+      hookOnce(
+        pw.UTStoreRevealModalListView.prototype,
+        method,
+        (orig) =>
+          function (this: any, ...args: any[]) {
+            const res = orig.apply(this, args);
+            try {
+              if (
+                pw.UTStoreRevealModalListView &&
+                !(this instanceof pw.UTStoreRevealModalListView)
+              ) {
+                return res;
+              }
+              pw.__FC27E_LAST_REVEAL_VIEW__ = this;
+              const root = getViewRootEl(this);
+              if (root) {
+                const secondary =
+                  method === 'addItems' && Array.isArray(args[0]) ? { listRows: args[0] } : undefined;
+                const stats = inspectPackStats(this, root, secondary);
+                // setupFooter often runs while listRows is still []; always inject bar and let addItems enrich counts
+                const showBar = method === 'setupFooter' ? true : stats.hasItems || !stats.knownEmpty;
+                pw.__FC27E_HOOK_HANDLERS__?.current?.onPackResultsReady?.(root, {
+                  totalCount: stats.totalCount,
+                  duplicateCount: stats.duplicateCount,
+                  hasItems: showBar,
+                });
+              }
+            } catch {
+              // Never break EA Store Pack Reveal modal
+            }
+            return res;
           }
-          return res;
-        }
-    );
+      );
+    }
   }
 
   // If user loads/reloads plugin while already on Pack Results / Unassigned screen, inject immediately
   try {
-    for (const ctrl of collectMountedControllers(pw)) {
-      const clsName = String(ctrl?.className ?? ctrl?.constructor?.name ?? '');
-      const isUnassigned =
-        (pw.UTUnassignedItemsViewController && ctrl instanceof pw.UTUnassignedItemsViewController) ||
-        (/UnassignedItemsViewController/i.test(clsName) && !/Split/i.test(clsName));
-      if (!isUnassigned) continue;
-      const view = safeCall(ctrl, 'getView') ?? ctrl._view;
-      const root =
-        safeCall(view, 'getRealElement') ||
-        safeCall(view, 'getRootElement') ||
-        view?.__root;
-      if (root) {
-        notifyPackContainer(ctrl, root);
-      }
-    }
+    scanVisiblePackOverlay(pw.__FC27E_HOOK_HANDLERS__?.current);
   } catch {
     // ignore
   }
@@ -3004,3 +3130,155 @@ export function installEAPrototypeHooks(handlersRef: { current: CardHookHandlers
     };
   }
 }
+
+/**
+ * Scans currently mounted EA Unassigned / Pack Reveal controllers AND visible DOM pack containers
+ * as a rock-solid fallback for lazy-loaded views or hot-reloads while already viewing pack results.
+ */
+export function scanVisiblePackOverlay(handlers?: CardHookHandlers): void {
+  if (!handlers?.onPackResultsReady) return;
+  const pw = getPageWindow();
+
+  const extractStatsFromObj = (
+    primary: any,
+    root: HTMLElement,
+    secondary?: any
+  ): { totalCount?: number; duplicateCount?: number; hasItems: boolean } => {
+    const rawList: any[] = [];
+    const seen = new Set<any>();
+    const add = (arr: any) => {
+      if (!Array.isArray(arr)) return;
+      for (const entry of arr) {
+        const it = entry?.data ?? entry?._data ?? entry?._item ?? entry?.item ?? entry;
+        if (!it || typeof it !== 'object' || seen.has(it)) continue;
+        if (Array.isArray(it.listRows)) {
+          add(it.listRows);
+          continue;
+        }
+        seen.add(it);
+        rawList.push(it);
+      }
+    };
+    for (const src of [primary, secondary].filter(Boolean)) {
+      const vm = src?.viewmodel ?? src?._viewmodel ?? safeCall(src, 'getViewModel');
+      if (vm) {
+        add(safeCall(vm, 'getItems') ?? vm.items ?? vm._items ?? vm._collection);
+        add(safeCall(vm, 'getRegularItemsSection'));
+        add(safeCall(vm, 'getMovableItems'));
+        add(safeCall(vm, 'getUntradeableDuplicates'));
+        add(safeCall(vm, 'getTradeableDuplicates'));
+      }
+      if (Array.isArray(src.listRows)) add(src.listRows);
+      const sections = src.sections ?? src._sections;
+      if (Array.isArray(sections)) {
+        for (const sec of sections) {
+          add(sec?.listRows ?? sec?.items ?? sec?.data ?? safeCall(sec, 'getItems'));
+        }
+      }
+    }
+    if (rawList.length > 0) {
+      const players = rawList.filter((it) =>
+        typeof it.isPlayer === 'function' ? Boolean(safeCall(it, 'isPlayer')) : true
+      );
+      const dupCount = players.filter((it) =>
+        typeof it.isDuplicate === 'function'
+          ? Boolean(safeCall(it, 'isDuplicate'))
+          : Boolean((Number(it.duplicateId) || 0) > 0 || it.isDuplicate === true)
+      ).length;
+      return {
+        totalCount: players.length > 0 ? players.length : rawList.length,
+        duplicateCount: players.length > 0 ? dupCount : 0,
+        hasItems: true,
+      };
+    }
+    const domItems =
+      typeof root?.querySelectorAll === 'function'
+        ? root.querySelectorAll('.listFUTItem').length
+        : 0;
+    return {
+      totalCount: domItems > 0 ? domItems : undefined,
+      hasItems: domItems > 0,
+    };
+  };
+
+  const handledRoots = new Set<HTMLElement>();
+
+  // 1. Check active Pack Reveal Modal view if mounted
+  try {
+    const revealView = pw.__FC27E_LAST_REVEAL_VIEW__;
+    if (revealView) {
+      const root =
+        safeCall(revealView, 'getRealElement') ||
+        safeCall(revealView, 'getRootElement') ||
+        revealView.__root ||
+        revealView.__actionContainer?.parentElement ||
+        revealView.__actionContainer;
+      if (root && root.isConnected !== false) {
+        const stats = extractStatsFromObj(revealView, root);
+        if (stats.hasItems) {
+          handledRoots.add(root);
+          handlers.onPackResultsReady(root, stats);
+        }
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  // 2. Check mounted EA Unassigned / Pack Reveal controllers
+  try {
+    for (const ctrl of collectMountedControllers(pw)) {
+      const clsName = String(ctrl?.className ?? ctrl?.constructor?.name ?? '');
+      const isUnassigned =
+        (pw.UTUnassignedItemsViewController && ctrl instanceof pw.UTUnassignedItemsViewController) ||
+        (/UnassignedItemsViewController|StoreReveal/i.test(clsName) && !/Split/i.test(clsName));
+      if (!isUnassigned) continue;
+      const view = safeCall(ctrl, 'getView') ?? ctrl._view;
+      const root =
+        safeCall(view, 'getRealElement') ||
+        safeCall(view, 'getRootElement') ||
+        view?.__root;
+      if (!root || root.isConnected === false || handledRoots.has(root)) continue;
+      const stats = extractStatsFromObj(ctrl, root, view);
+      if (stats.hasItems) {
+        handledRoots.add(root);
+        handlers.onPackResultsReady(root, stats);
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  // 3. DOM fallback for EA Pack Reveal / Unassigned views (even if EA renames classes or lazy-loads chunks)
+  if (typeof document === 'undefined') return;
+  try {
+    const selectors = [
+      '.ut-store-reveal-modal-list-view',
+      '.ut-unassigned-items-view',
+      '.ut-unassigned-view',
+    ];
+    for (const sel of selectors) {
+      document.querySelectorAll<HTMLElement>(sel).forEach((el) => {
+        if (!el || el.isConnected === false) return;
+        const overlapsHandled = Array.from(handledRoots).some(
+          (r) => r === el || r.contains?.(el) || el.contains?.(r)
+        );
+        if (overlapsHandled || el.querySelector('.fc27e-inline-pack-bar')) {
+          handledRoots.add(el);
+          return;
+        }
+        const domCount = el.querySelectorAll('.listFUTItem').length;
+        if (domCount > 0) {
+          handledRoots.add(el);
+          handlers.onPackResultsReady?.(el, {
+            totalCount: domCount,
+            hasItems: true,
+          });
+        }
+      });
+    }
+  } catch {
+    // ignore
+  }
+}
+

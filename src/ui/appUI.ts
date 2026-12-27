@@ -902,6 +902,7 @@ export class AppUI {
     stats?: { totalCount?: number; duplicateCount?: number; hasItems: boolean }
   ): void {
     if (!containerEl) return;
+    if (containerEl.closest?.('.fc27e-inline-pack-bar')) return;
 
     const existing = containerEl.querySelector('.fc27e-inline-pack-bar') as HTMLDivElement | null;
     if (stats && stats.hasItems === false) {
@@ -1730,11 +1731,11 @@ export class AppUI {
 
     try {
       const [unassigned, cap] = await Promise.all([
-        this.deps.bridge.getUnassignedPlayers(this.handleInventoryProgress),
+        this.deps.bridge.getUnassignedPlayers(this.handleInventoryProgress, true),
         this.deps.bridge.getStorageCapacity(),
       ]);
       if (unassigned.length === 0) {
-        const msg = '目前未分配區冇球員卡';
+        const msg = '目前未分配區冇待處理嘅球員卡（如有非球員消耗品可用 EA 原生收入球會）';
         this.setLiveStatus({ active: false, stage: 'done', message: msg, percent: 100 });
         this.showToast(msg, 'info');
         return;
@@ -2867,7 +2868,7 @@ export class AppUI {
 
   private async renderPackAndSettingsTab(body: HTMLDivElement): Promise<void> {
     const [unassigned, cap] = await Promise.all([
-      this.deps.bridge.getUnassignedPlayers(),
+      this.deps.bridge.getUnassignedPlayers(undefined, true),
       this.deps.bridge.getStorageCapacity(),
     ]);
     const s = this.deps.settings;

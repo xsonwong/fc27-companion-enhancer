@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FC 27 Companion Enhancer (SBC 一鍵填陣 / fut.to 卡面增強)
 // @namespace    https://github.com/xsonwong/fc27-companion-enhancer
-// @version      1.3.2
+// @version      1.3.3
 // @description  EA SPORTS FC 27 Web App / Companion 插件：支援傳統 11 人及 FC 27 Streamlined 分數制一鍵 SBC、SBC 性價比「值唔值得做」評級與 FUT.GG/FUTBIN 快速查評、條件模板、卡面價格/Meta 徽章、Holographic/主力防呆鎖定、Fodder 庫存分析及重複卡整理。
 // @author       FC 27 Community
 // @license      MIT
@@ -1111,7 +1111,7 @@
       const pw = getPageWindow();
       if (!pw.services?.Item?.requestUnassignedItems) return [];
       const startGen = this.unassignedGen;
-      markEAItemPilesDirty(pw, ["PURCHASED", "INBOX"]);
+      markEAItemPilesDirty(pw, ["PURCHASED", "INBOX"], true);
       onProgress?.({
         phase: "unassigned",
         fetchedCount: 0,
@@ -1665,6 +1665,26 @@
           }
         }
       }
+      if (movedIdSet.size > 0 && pw.__FC27E_LAST_REVEAL_VIEW__) {
+        try {
+          const modalView = pw.__FC27E_LAST_REVEAL_VIEW__;
+          const modalRoot = safeCall(modalView, "getRealElement") || safeCall(modalView, "getRootElement") || modalView.__root || modalView.__actionContainer?.parentElement || modalView.__actionContainer;
+          if (modalRoot && modalRoot.isConnected !== false && Array.isArray(modalView.listRows)) {
+            const remainingRows = [];
+            for (const row of modalView.listRows) {
+              const rid = Number(row?.data?.id ?? row?._data?.id ?? 0);
+              if (rid > 0 && movedIdSet.has(rid)) {
+                const rowEl = safeCall(row, "getRealElement") || safeCall(row, "getRootElement") || row?.__root;
+                rowEl?.remove?.();
+              } else {
+                remainingRows.push(row);
+              }
+            }
+            modalView.listRows = remainingRows;
+          }
+        } catch {
+        }
+      }
       if (!refreshedUnassigned && pw.services?.Item?.requestUnassignedItems) {
         try {
           const res = await observeAsPromise(pw.services.Item.requestUnassignedItems());
@@ -2143,26 +2163,62 @@
         return res;
       });
     }
-    const inspectPackStats = (viewOrCtrl, root) => {
+    const inspectPackStats = (primary, root, secondary) => {
       const rawList = [];
       const seen = /* @__PURE__ */ new Set();
       const addItems = (arr) => {
         if (!Array.isArray(arr)) return;
         for (const entry of arr) {
-          const it = entry?._item ?? entry?.item ?? entry;
+          const it = entry?.data ?? entry?._data ?? entry?._item ?? entry?.item ?? entry;
           if (!it || typeof it !== "object" || seen.has(it)) continue;
+          if (Array.isArray(it.listRows)) {
+            addItems(it.listRows);
+            continue;
+          }
           seen.add(it);
           rawList.push(it);
         }
       };
-      const vm = viewOrCtrl?.viewmodel ?? viewOrCtrl?._viewmodel ?? safeCall(viewOrCtrl, "getViewModel");
-      addItems(safeCall(vm, "getItems") ?? vm?.items ?? vm?._items ?? vm?._collection);
-      const sections = viewOrCtrl?.sections ?? viewOrCtrl?._sections;
-      if (Array.isArray(sections)) {
-        for (const sec of sections) {
-          addItems(
-            sec?.items ?? sec?._items ?? sec?.data ?? sec?._data ?? safeCall(sec, "getItems")
-          );
+      const sources = [primary, secondary].filter(Boolean);
+      let vmLength = null;
+      let sectionsLen = null;
+      let listRowsLen = null;
+      for (let idx = 0; idx < sources.length; idx++) {
+        const src = sources[idx];
+        const vm = src?.viewmodel ?? src?._viewmodel ?? safeCall(src, "getViewModel");
+        if (vm) {
+          if (typeof vm.length === "number") {
+            vmLength = vmLength === null ? vm.length : Math.max(vmLength, vm.length);
+          }
+          addItems(safeCall(vm, "getItems") ?? vm.items ?? vm._items ?? vm._collection);
+          addItems(safeCall(vm, "getRegularItemsSection"));
+          addItems(safeCall(vm, "getMovableItems"));
+          addItems(safeCall(vm, "getUntradeableDuplicates"));
+          addItems(safeCall(vm, "getTradeableDuplicates"));
+          const disc = safeCall(vm, "getDiscardableInfo");
+          addItems(disc?.untradeableDuplicates?.entities);
+          addItems(disc?.tradeableDuplicates?.entities);
+        }
+        if (Array.isArray(src.listRows)) {
+          listRowsLen = listRowsLen === null ? src.listRows.length : Math.max(listRowsLen, src.listRows.length);
+          addItems(src.listRows);
+        }
+        const sections = src.sections ?? src._sections;
+        if (Array.isArray(sections)) {
+          sectionsLen = sectionsLen === null ? sections.length : Math.max(sectionsLen, sections.length);
+          for (const sec of sections) {
+            addItems(
+              sec?.listRows ?? sec?._listRows ?? sec?.items ?? sec?._items ?? sec?.data ?? sec?._data ?? safeCall(sec, "getItems")
+            );
+          }
+        }
+        if (idx === 0 && vm && typeof vm.length === "number" && vm.length === 0 && rawList.length === 0) {
+          return {
+            totalCount: 0,
+            duplicateCount: 0,
+            hasItems: false,
+            knownEmpty: true
+          };
         }
       }
       if (rawList.length > 0) {
@@ -2173,24 +2229,39 @@
           (it) => typeof it.isDuplicate === "function" ? Boolean(safeCall(it, "isDuplicate")) : Boolean((Number(it.duplicateId) || 0) > 0 || it.isDuplicate === true)
         ).length;
         return {
-          totalCount: players.length,
-          duplicateCount: dupCount,
-          hasItems: rawList.length > 0
+          totalCount: players.length > 0 ? players.length : rawList.length,
+          duplicateCount: players.length > 0 ? dupCount : 0,
+          hasItems: true,
+          knownEmpty: false
         };
       }
       const domItems = typeof root?.querySelectorAll === "function" ? root.querySelectorAll(".listFUTItem").length : 0;
-      const vmLen = typeof vm?.length === "number" ? vm.length : 0;
-      const secLen = Array.isArray(sections) ? sections.length : 0;
-      const totalCount = domItems > 0 ? domItems : vmLen > 0 ? vmLen : void 0;
+      const totalCount = domItems > 0 ? domItems : vmLength && vmLength > 0 ? vmLength : listRowsLen && listRowsLen > 0 ? listRowsLen : void 0;
+      const hasItems = Boolean(
+        totalCount && totalCount > 0 || sectionsLen !== null && sectionsLen > 0 || listRowsLen !== null && listRowsLen > 0
+      );
+      const knownEmpty = !hasItems && domItems === 0 && (vmLength === 0 || sectionsLen === 0 && listRowsLen === null || listRowsLen === 0);
       return {
         totalCount,
-        hasItems: Boolean(totalCount && totalCount > 0 || secLen > 0)
+        hasItems,
+        knownEmpty
       };
     };
-    const notifyPackContainer = (viewOrCtrl, rootEl) => {
+    const getViewRootEl = (view) => {
+      const el = safeCall(view, "getRealElement") || safeCall(view, "getRootElement") || view?.__root || view?.__actionContainer?.parentElement || view?.__actionContainer || null;
+      return el && typeof el === "object" ? el : null;
+    };
+    const notifyPackContainer = (primary, rootEl, secondary, allowRemove = false) => {
       if (!rootEl) return;
-      const stats = inspectPackStats(viewOrCtrl, rootEl);
-      pw.__FC27E_HOOK_HANDLERS__?.current?.onPackResultsReady?.(rootEl, stats);
+      const stats = inspectPackStats(primary, rootEl, secondary);
+      if (!stats.hasItems && (!allowRemove || !stats.knownEmpty)) {
+        return;
+      }
+      pw.__FC27E_HOOK_HANDLERS__?.current?.onPackResultsReady?.(rootEl, {
+        totalCount: stats.totalCount,
+        duplicateCount: stats.duplicateCount,
+        hasItems: stats.hasItems
+      });
     };
     if (pw.UTUnassignedItemsView?.prototype) {
       hookOnce(
@@ -2199,8 +2270,11 @@
         (orig) => function(...args) {
           const res = orig.apply(this, args);
           try {
-            const root = safeCall(this, "getRealElement") || safeCall(this, "getRootElement") || this.__root;
-            notifyPackContainer(this, root);
+            if (pw.UTUnassignedItemsView && !(this instanceof pw.UTUnassignedItemsView)) {
+              return res;
+            }
+            const root = getViewRootEl(this);
+            notifyPackContainer(this, root, res, false);
           } catch {
           }
           return res;
@@ -2214,9 +2288,12 @@
         (orig) => function(...args) {
           const res = orig.apply(this, args);
           try {
+            if (pw.UTUnassignedItemsViewController && !(this instanceof pw.UTUnassignedItemsViewController)) {
+              return res;
+            }
             const view = safeCall(this, "getView") ?? this._view;
-            const root = safeCall(view, "getRealElement") || safeCall(view, "getRootElement") || view?.__root;
-            notifyPackContainer(this, root);
+            const root = getViewRootEl(view);
+            notifyPackContainer(this, root, view, true);
           } catch {
           }
           return res;
@@ -2224,31 +2301,37 @@
       );
     }
     if (pw.UTStoreRevealModalListView?.prototype) {
-      hookOnce(
-        pw.UTStoreRevealModalListView.prototype,
-        "render",
-        (orig) => function(...args) {
-          const res = orig.apply(this, args);
-          try {
-            const root = safeCall(this, "getRealElement") || safeCall(this, "getRootElement") || this.__root;
-            notifyPackContainer(this, root);
-          } catch {
+      for (const method of ["setupFooter", "addItems", "render"]) {
+        hookOnce(
+          pw.UTStoreRevealModalListView.prototype,
+          method,
+          (orig) => function(...args) {
+            const res = orig.apply(this, args);
+            try {
+              if (pw.UTStoreRevealModalListView && !(this instanceof pw.UTStoreRevealModalListView)) {
+                return res;
+              }
+              pw.__FC27E_LAST_REVEAL_VIEW__ = this;
+              const root = getViewRootEl(this);
+              if (root) {
+                const secondary = method === "addItems" && Array.isArray(args[0]) ? { listRows: args[0] } : void 0;
+                const stats = inspectPackStats(this, root, secondary);
+                const showBar = method === "setupFooter" ? true : stats.hasItems || !stats.knownEmpty;
+                pw.__FC27E_HOOK_HANDLERS__?.current?.onPackResultsReady?.(root, {
+                  totalCount: stats.totalCount,
+                  duplicateCount: stats.duplicateCount,
+                  hasItems: showBar
+                });
+              }
+            } catch {
+            }
+            return res;
           }
-          return res;
-        }
-      );
+        );
+      }
     }
     try {
-      for (const ctrl of collectMountedControllers(pw)) {
-        const clsName = String(ctrl?.className ?? ctrl?.constructor?.name ?? "");
-        const isUnassigned = pw.UTUnassignedItemsViewController && ctrl instanceof pw.UTUnassignedItemsViewController || /UnassignedItemsViewController/i.test(clsName) && !/Split/i.test(clsName);
-        if (!isUnassigned) continue;
-        const view = safeCall(ctrl, "getView") ?? ctrl._view;
-        const root = safeCall(view, "getRealElement") || safeCall(view, "getRootElement") || view?.__root;
-        if (root) {
-          notifyPackContainer(ctrl, root);
-        }
-      }
+      scanVisiblePackOverlay(pw.__FC27E_HOOK_HANDLERS__?.current);
     } catch {
     }
     const sbcTargets = [pw.UTSBCService?.prototype, pw.services?.SBC].filter(Boolean);
@@ -2655,6 +2738,122 @@
         }
         return promise;
       };
+    }
+  }
+  function scanVisiblePackOverlay(handlers) {
+    if (!handlers?.onPackResultsReady) return;
+    const pw = getPageWindow();
+    const extractStatsFromObj = (primary, root, secondary) => {
+      const rawList = [];
+      const seen = /* @__PURE__ */ new Set();
+      const add = (arr) => {
+        if (!Array.isArray(arr)) return;
+        for (const entry of arr) {
+          const it = entry?.data ?? entry?._data ?? entry?._item ?? entry?.item ?? entry;
+          if (!it || typeof it !== "object" || seen.has(it)) continue;
+          if (Array.isArray(it.listRows)) {
+            add(it.listRows);
+            continue;
+          }
+          seen.add(it);
+          rawList.push(it);
+        }
+      };
+      for (const src of [primary, secondary].filter(Boolean)) {
+        const vm = src?.viewmodel ?? src?._viewmodel ?? safeCall(src, "getViewModel");
+        if (vm) {
+          add(safeCall(vm, "getItems") ?? vm.items ?? vm._items ?? vm._collection);
+          add(safeCall(vm, "getRegularItemsSection"));
+          add(safeCall(vm, "getMovableItems"));
+          add(safeCall(vm, "getUntradeableDuplicates"));
+          add(safeCall(vm, "getTradeableDuplicates"));
+        }
+        if (Array.isArray(src.listRows)) add(src.listRows);
+        const sections = src.sections ?? src._sections;
+        if (Array.isArray(sections)) {
+          for (const sec of sections) {
+            add(sec?.listRows ?? sec?.items ?? sec?.data ?? safeCall(sec, "getItems"));
+          }
+        }
+      }
+      if (rawList.length > 0) {
+        const players = rawList.filter(
+          (it) => typeof it.isPlayer === "function" ? Boolean(safeCall(it, "isPlayer")) : true
+        );
+        const dupCount = players.filter(
+          (it) => typeof it.isDuplicate === "function" ? Boolean(safeCall(it, "isDuplicate")) : Boolean((Number(it.duplicateId) || 0) > 0 || it.isDuplicate === true)
+        ).length;
+        return {
+          totalCount: players.length > 0 ? players.length : rawList.length,
+          duplicateCount: players.length > 0 ? dupCount : 0,
+          hasItems: true
+        };
+      }
+      const domItems = typeof root?.querySelectorAll === "function" ? root.querySelectorAll(".listFUTItem").length : 0;
+      return {
+        totalCount: domItems > 0 ? domItems : void 0,
+        hasItems: domItems > 0
+      };
+    };
+    const handledRoots = /* @__PURE__ */ new Set();
+    try {
+      const revealView = pw.__FC27E_LAST_REVEAL_VIEW__;
+      if (revealView) {
+        const root = safeCall(revealView, "getRealElement") || safeCall(revealView, "getRootElement") || revealView.__root || revealView.__actionContainer?.parentElement || revealView.__actionContainer;
+        if (root && root.isConnected !== false) {
+          const stats = extractStatsFromObj(revealView, root);
+          if (stats.hasItems) {
+            handledRoots.add(root);
+            handlers.onPackResultsReady(root, stats);
+          }
+        }
+      }
+    } catch {
+    }
+    try {
+      for (const ctrl of collectMountedControllers(pw)) {
+        const clsName = String(ctrl?.className ?? ctrl?.constructor?.name ?? "");
+        const isUnassigned = pw.UTUnassignedItemsViewController && ctrl instanceof pw.UTUnassignedItemsViewController || /UnassignedItemsViewController|StoreReveal/i.test(clsName) && !/Split/i.test(clsName);
+        if (!isUnassigned) continue;
+        const view = safeCall(ctrl, "getView") ?? ctrl._view;
+        const root = safeCall(view, "getRealElement") || safeCall(view, "getRootElement") || view?.__root;
+        if (!root || root.isConnected === false || handledRoots.has(root)) continue;
+        const stats = extractStatsFromObj(ctrl, root, view);
+        if (stats.hasItems) {
+          handledRoots.add(root);
+          handlers.onPackResultsReady(root, stats);
+        }
+      }
+    } catch {
+    }
+    if (typeof document === "undefined") return;
+    try {
+      const selectors = [
+        ".ut-store-reveal-modal-list-view",
+        ".ut-unassigned-items-view",
+        ".ut-unassigned-view"
+      ];
+      for (const sel of selectors) {
+        document.querySelectorAll(sel).forEach((el) => {
+          if (!el || el.isConnected === false) return;
+          const overlapsHandled = Array.from(handledRoots).some(
+            (r) => r === el || r.contains?.(el) || el.contains?.(r)
+          );
+          if (overlapsHandled || el.querySelector(".fc27e-inline-pack-bar")) {
+            handledRoots.add(el);
+            return;
+          }
+          const domCount = el.querySelectorAll(".listFUTItem").length;
+          if (domCount > 0) {
+            handledRoots.add(el);
+            handlers.onPackResultsReady?.(el, {
+              totalCount: domCount,
+              hasItems: true
+            });
+          }
+        });
+      }
+    } catch {
     }
   }
 
@@ -5204,7 +5403,7 @@
   }
 
   // src/types.ts
-  var PLUGIN_VERSION = "1.3.2";
+  var PLUGIN_VERSION = "1.3.3";
   var REPO_HOMEPAGE_URL = "https://github.com/xsonwong/fc27-companion-enhancer";
   var USERSCRIPT_DOWNLOAD_URL = "https://raw.githubusercontent.com/xsonwong/fc27-companion-enhancer/main/dist/fc27-companion-enhancer.user.js";
   var DEFAULT_SETTINGS = {
@@ -7203,6 +7402,7 @@
     }
     injectInlinePackBar(containerEl, stats) {
       if (!containerEl) return;
+      if (containerEl.closest?.(".fc27e-inline-pack-bar")) return;
       const existing = containerEl.querySelector(".fc27e-inline-pack-bar");
       if (stats && stats.hasItems === false) {
         existing?.remove();
@@ -7914,11 +8114,11 @@
       });
       try {
         const [unassigned, cap] = await Promise.all([
-          this.deps.bridge.getUnassignedPlayers(this.handleInventoryProgress),
+          this.deps.bridge.getUnassignedPlayers(this.handleInventoryProgress, true),
           this.deps.bridge.getStorageCapacity()
         ]);
         if (unassigned.length === 0) {
-          const msg = "\u76EE\u524D\u672A\u5206\u914D\u5340\u5187\u7403\u54E1\u5361";
+          const msg = "\u76EE\u524D\u672A\u5206\u914D\u5340\u5187\u5F85\u8655\u7406\u5605\u7403\u54E1\u5361\uFF08\u5982\u6709\u975E\u7403\u54E1\u6D88\u8017\u54C1\u53EF\u7528 EA \u539F\u751F\u6536\u5165\u7403\u6703\uFF09";
           this.setLiveStatus({ active: false, stage: "done", message: msg, percent: 100 });
           this.showToast(msg, "info");
           return;
@@ -8829,7 +9029,7 @@
     }
     async renderPackAndSettingsTab(body) {
       const [unassigned, cap] = await Promise.all([
-        this.deps.bridge.getUnassignedPlayers(),
+        this.deps.bridge.getUnassignedPlayers(void 0, true),
         this.deps.bridge.getStorageCapacity()
       ]);
       const s = this.deps.settings;
@@ -9064,6 +9264,10 @@
   position: sticky;
   top: 0;
   z-index: 25;
+  flex: 0 0 auto;
+  width: 100%;
+  box-sizing: border-box;
+  pointer-events: auto;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -9960,6 +10164,8 @@
     });
     ui.mount();
     let hookRetryTimer = null;
+    let domScanTimer = null;
+    let domObserver = null;
     if (!bridge.isMock) {
       const handlersRef = {
         current: {
@@ -9976,13 +10182,48 @@
         attempts += 1;
         installEAPrototypeHooks(handlersRef);
         const allReady = Boolean(
-          pw.services?.SBC && pw.services?.Item && pw.UTSBCSetTileView?.prototype && pw.UTUnassignedItemsView?.prototype && (pw.services?.Store || pw.UTStorePackEntity?.prototype)
+          pw.services?.SBC && pw.services?.Item && pw.UTSBCSetTileView?.prototype && pw.UTUnassignedItemsView?.prototype && pw.UTStoreRevealModalListView?.prototype && (pw.services?.Store || pw.UTStorePackEntity?.prototype)
         );
-        if (allReady || attempts >= 8) {
+        if (allReady || attempts >= 10) {
           if (hookRetryTimer) clearInterval(hookRetryTimer);
           hookRetryTimer = null;
         }
       }, 2500);
+      if (typeof MutationObserver !== "undefined" && document.body) {
+        const scheduleScan = () => {
+          if (domScanTimer) return;
+          domScanTimer = setTimeout(() => {
+            domScanTimer = null;
+            try {
+              installEAPrototypeHooks(handlersRef);
+              scanVisiblePackOverlay(handlersRef.current);
+            } catch {
+            }
+          }, 280);
+        };
+        domObserver = new MutationObserver((mutations) => {
+          for (const m of mutations) {
+            if (m.addedNodes.length === 0) continue;
+            for (const node of Array.from(m.addedNodes)) {
+              if (node.nodeType !== 1) continue;
+              const el = node;
+              const cls = typeof el.className === "string" ? el.className : "";
+              if (cls.includes("fc27e-") || el.id === "fc27e-drawer" || el.id === "fc27e-fab") {
+                continue;
+              }
+              if (/unassigned|reveal|pack|listFUTItem|ut-navigation-container/i.test(cls) || Boolean(
+                el.querySelector?.(
+                  ".ut-store-reveal-modal-list-view, .ut-unassigned-view, .ut-unassigned-items-view"
+                )
+              )) {
+                scheduleScan();
+                return;
+              }
+            }
+          }
+        });
+        domObserver.observe(document.body, { childList: true, subtree: true });
+      }
     }
     const instance = {
       version: PLUGIN_VERSION,
@@ -9997,6 +10238,14 @@
         if (hookRetryTimer) {
           clearInterval(hookRetryTimer);
           hookRetryTimer = null;
+        }
+        if (domScanTimer) {
+          clearTimeout(domScanTimer);
+          domScanTimer = null;
+        }
+        if (domObserver) {
+          domObserver.disconnect();
+          domObserver = null;
         }
         actionQueue.abort();
         ui.unmount();

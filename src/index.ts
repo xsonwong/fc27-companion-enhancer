@@ -1,4 +1,8 @@
-import { installEAPrototypeHooks, RealEABridge } from './bridge/eaBridge';
+import {
+  installEAPrototypeHooks,
+  RealEABridge,
+  scanVisiblePackOverlay,
+} from './bridge/eaBridge';
 import { MockEABridge } from './bridge/mockBridge';
 import { PriceService } from './core/cardEnhancer';
 import { LockManager } from './core/protection';
@@ -123,6 +127,9 @@ export function bootstrapEnhancer(options: { forceMock?: boolean; customBridge?:
   ui.mount();
 
   let hookRetryTimer: ReturnType<typeof setInterval> | null = null;
+  let domScanTimer: ReturnType<typeof setTimeout> | null = null;
+  let domObserver: MutationObserver | null = null;
+
   if (!bridge.isMock) {
     const handlersRef = {
       current: {
@@ -150,13 +157,59 @@ export function bootstrapEnhancer(options: { forceMock?: boolean; customBridge?:
           pw.services?.Item &&
           pw.UTSBCSetTileView?.prototype &&
           pw.UTUnassignedItemsView?.prototype &&
+          pw.UTStoreRevealModalListView?.prototype &&
           (pw.services?.Store || pw.UTStorePackEntity?.prototype)
       );
-      if (allReady || attempts >= 8) {
+      if (allReady || attempts >= 10) {
         if (hookRetryTimer) clearInterval(hookRetryTimer);
         hookRetryTimer = null;
       }
     }, 2500);
+
+    // Throttled passive DOM observer: catches lazy-loaded EA Pack Reveal / Unassigned views even hours later
+    if (typeof MutationObserver !== 'undefined' && document.body) {
+      const scheduleScan = () => {
+        if (domScanTimer) return;
+        domScanTimer = setTimeout(() => {
+          domScanTimer = null;
+          try {
+            installEAPrototypeHooks(handlersRef);
+            scanVisiblePackOverlay(handlersRef.current);
+          } catch {
+            // ignore
+          }
+        }, 280);
+      };
+      domObserver = new MutationObserver((mutations) => {
+        for (const m of mutations) {
+          if (m.addedNodes.length === 0) continue;
+          for (const node of Array.from(m.addedNodes)) {
+            if (node.nodeType !== 1) continue;
+            const el = node as HTMLElement;
+            const cls = typeof el.className === 'string' ? el.className : '';
+            if (
+              cls.includes('fc27e-') ||
+              el.id === 'fc27e-drawer' ||
+              el.id === 'fc27e-fab'
+            ) {
+              continue;
+            }
+            if (
+              /unassigned|reveal|pack|listFUTItem|ut-navigation-container/i.test(cls) ||
+              Boolean(
+                el.querySelector?.(
+                  '.ut-store-reveal-modal-list-view, .ut-unassigned-view, .ut-unassigned-items-view'
+                )
+              )
+            ) {
+              scheduleScan();
+              return;
+            }
+          }
+        }
+      });
+      domObserver.observe(document.body, { childList: true, subtree: true });
+    }
   }
 
   const instance: EnhancerInstance = {
@@ -172,6 +225,14 @@ export function bootstrapEnhancer(options: { forceMock?: boolean; customBridge?:
       if (hookRetryTimer) {
         clearInterval(hookRetryTimer);
         hookRetryTimer = null;
+      }
+      if (domScanTimer) {
+        clearTimeout(domScanTimer);
+        domScanTimer = null;
+      }
+      if (domObserver) {
+        domObserver.disconnect();
+        domObserver = null;
       }
       actionQueue.abort();
       ui.unmount();

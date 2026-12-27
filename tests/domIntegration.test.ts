@@ -209,13 +209,26 @@ test('Built min bundle mounts idempotently in jsdom and runs SBC solve, Streamli
     hasItems: true,
   });
   assert.equal(packResultsHost.querySelectorAll('.fc27e-inline-pack-bar').length, 1, 'Pack overlay bar must be strictly idempotent');
+  const existingBar = packResultsHost.querySelector('.fc27e-inline-pack-bar') as HTMLElement;
+  api.ui.injectInlinePackBar(existingBar, { totalCount: 1, hasItems: true });
+  assert.equal(packResultsHost.querySelectorAll('.fc27e-inline-pack-bar').length, 1, 'Nested injectInlinePackBar must never create duplicate bars');
   assert.ok(packResultsHost.querySelector('[data-el="pack-bar-meta"]')?.textContent?.includes(`重複 ${beforeDupCount}`));
   assert.ok(packResultsHost.querySelector('[data-act="dup-storage"]')?.textContent?.includes(`(${beforeDupCount})`));
+
+  // Spy on getUnassignedPlayers to confirm clicking organize ALWAYS passes forceRefresh=true (never stale empty cache)
+  const unassignedForceFlags: Array<boolean | undefined> = [];
+  const origGetUnassigned = api.bridge.getUnassignedPlayers.bind(api.bridge);
+  api.bridge.getUnassignedPlayers = async (onProgress?: any, forceRefresh?: boolean) => {
+    unassignedForceFlags.push(forceRefresh);
+    return origGetUnassigned(onProgress, forceRefresh);
+  };
 
   // Click main-screen "📦 重複卡入倉庫" directly (without opening Drawer)
   const beforeSyncCount = api.bridge.syncMainViewCount;
   (packResultsHost.querySelector('[data-act="dup-storage"]') as HTMLButtonElement).click();
   await new Promise((r) => setTimeout(r, 40));
+  assert.equal(unassignedForceFlags[0], true, 'Pack overlay organize must force fresh unassigned fetch');
+  api.bridge.getUnassignedPlayers = origGetUnassigned;
   const afterDupMove = (await api.bridge.getUnassignedPlayers()).length;
   assert.ok(afterDupMove < beforeUnassigned);
   assert.equal(api.bridge.syncMainViewCount, beforeSyncCount + 1);

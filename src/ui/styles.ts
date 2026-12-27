@@ -146,6 +146,10 @@ export const PLUGIN_CSS = `
   position: sticky;
   top: 0;
   z-index: 25;
+  flex: 0 0 auto;
+  width: 100%;
+  box-sizing: border-box;
+  pointer-events: auto;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
