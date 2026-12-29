@@ -3350,6 +3350,13 @@ export class AppUI {
           <button type="button" class="fc27e-btn fc27e-btn-sm" data-el="btn-tl-to-club" title="將轉會名單中未掛牌且球會未有同卡嘅球員移入球會，立即釋放轉會名單位">📥 轉會無重複入球會</button>
           ${this.deps.actionQueue.isRunning() ? `<button type="button" class="fc27e-btn fc27e-btn-danger fc27e-btn-sm" data-el="btn-abort">停止</button>` : ''}
         </div>
+        <div style="border-top:1px solid rgba(148,163,184,0.16);margin-top:8px;padding-top:6px;">
+          <label class="fc27e-toggle-row"><span>⚡ 跳過開包動畫（即時直入開包結果，避免卡頓）</span><input type="checkbox" data-s="skipPackAnimation" ${s.skipPackAnimation ? 'checked' : ''} /></label>
+          <div class="fc27e-toggle-row">
+            <span style="font-size:11px;color:#94a3b8;">保留高分 Walkout 動畫門檻（OVR，0 = 全部跳過）</span>
+            <input type="number" class="fc27e-input" style="width:74px;" data-s="skipPackAnimationKeepMinOvr" value="${s.skipPackAnimationKeepMinOvr}" min="0" max="99" />
+          </div>
+        </div>
         <div class="fc27e-queue-status" style="font-size:11px;color:#38bdf8;">${this.statusText}</div>
       </div>
       <div class="fc27e-card">
@@ -3488,7 +3495,11 @@ export class AppUI {
     body.querySelectorAll('[data-s]').forEach((input) => {
       input.addEventListener('change', () => {
         const key = (input as HTMLElement).dataset.s as keyof PluginSettings;
-        if (
+        if (key === 'skipPackAnimationKeepMinOvr') {
+          const val = Math.max(0, Math.min(99, Math.round(Number((input as HTMLInputElement).value) || 0)));
+          this.deps.settings.skipPackAnimationKeepMinOvr = val;
+          (input as HTMLInputElement).value = String(val);
+        } else if (
           key === 'rateLimitMaxPerMinute' ||
           key === 'rateLimitMinDelayMs' ||
           key === 'rateLimitMaxDelayMs'

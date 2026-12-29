@@ -1,4 +1,4 @@
-export const PLUGIN_VERSION = '1.4.2';
+export const PLUGIN_VERSION = '1.4.3';
 export type ConnectionStatus = 'live' | 'sandbox' | 'disconnected';
 export const REPO_HOMEPAGE_URL = 'https://github.com/xsonwong/fc27-companion-enhancer';
 export const USERSCRIPT_DOWNLOAD_URL =
@@ -268,6 +268,9 @@ export interface PluginSettings {
   autoRefreshPool: boolean;
   preferStorageAndDuplicates: boolean;
   preferTransferList: boolean;
+  skipPackAnimation: boolean;
+  /** Keep walkout animation when highest pull OVR >= threshold (0 = skip all pack animations) */
+  skipPackAnimationKeepMinOvr: number;
   solverMaxIterations: number;
   solverRestarts: number;
   rateLimitMinDelayMs: number;
@@ -293,6 +296,8 @@ export const DEFAULT_SETTINGS: PluginSettings = {
   autoRefreshPool: true,
   preferStorageAndDuplicates: true,
   preferTransferList: true,
+  skipPackAnimation: true,
+  skipPackAnimationKeepMinOvr: 0,
   solverMaxIterations: 5000,
   solverRestarts: 4,
   rateLimitMinDelayMs: 380,

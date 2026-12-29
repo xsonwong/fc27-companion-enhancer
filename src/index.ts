@@ -61,6 +61,12 @@ function loadSettings(): PluginSettings {
     if (typeof parsed.preferTransferList === 'boolean') {
       merged.preferTransferList = parsed.preferTransferList;
     }
+    if (typeof parsed.skipPackAnimation === 'boolean') {
+      merged.skipPackAnimation = parsed.skipPackAnimation;
+    }
+    if (typeof parsed.skipPackAnimationKeepMinOvr === 'number' && Number.isFinite(parsed.skipPackAnimationKeepMinOvr)) {
+      merged.skipPackAnimationKeepMinOvr = Math.max(0, Math.min(99, Math.round(parsed.skipPackAnimationKeepMinOvr)));
+    }
     if (typeof parsed.rateLimitMinDelayMs === 'number') {
       merged.rateLimitMinDelayMs = parsed.rateLimitMinDelayMs;
     }
@@ -192,6 +198,10 @@ export function bootstrapEnhancer(options: { forceMock?: boolean; customBridge?:
         onRenderSBCTile: (rootEl: HTMLElement, setSummary: import('./types').SBCSetSummary) =>
           ui.decorateSBCTile(rootEl, setSummary),
         onPoolMutated: (ev: import('./types').PoolMutationEvent) => ui.handlePoolMutated(ev),
+        getPackAnimationConfig: () => ({
+          skipPackAnimation: settings.skipPackAnimation,
+          skipPackAnimationKeepMinOvr: settings.skipPackAnimationKeepMinOvr,
+        }),
       },
     };
     installEAPrototypeHooks(handlersRef);
@@ -216,6 +226,8 @@ export function bootstrapEnhancer(options: { forceMock?: boolean; customBridge?:
           pw.UTSBCSetTileView?.prototype &&
           pw.UTUnassignedItemsView?.prototype &&
           pw.UTStoreRevealModalListView?.prototype &&
+          pw.UTPackAnimationView?.prototype &&
+          pw.UTPackAnimationViewController?.prototype &&
           (pw.services?.Store || pw.UTStorePackEntity?.prototype)
       );
       if (allReady || attempts >= 10) {
@@ -224,7 +236,7 @@ export function bootstrapEnhancer(options: { forceMock?: boolean; customBridge?:
       }
     }, 2500);
 
-    // Throttled passive DOM observer: catches lazy-loaded EA Pack Reveal / Unassigned views even hours later
+    // Throttled passive DOM observer: catches lazy-loaded EA Pack Reveal / Unassigned / Store views even hours later
     if (typeof MutationObserver !== 'undefined' && document.body) {
       const scheduleScan = () => {
         if (domScanTimer) return;
@@ -253,7 +265,7 @@ export function bootstrapEnhancer(options: { forceMock?: boolean; customBridge?:
               continue;
             }
             if (
-              /unassigned|reveal|pack|listFUTItem|ut-navigation-container/i.test(cls) ||
+              /store|unassigned|reveal|pack|listFUTItem|ut-navigation-container/i.test(cls) ||
               Boolean(
                 el.querySelector?.(
                   '.ut-store-reveal-modal-list-view, .ut-unassigned-view, .ut-unassigned-items-view'

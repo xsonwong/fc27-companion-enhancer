@@ -11,6 +11,7 @@ import {
   parseEAEligibilityRequirement,
   RealEABridge,
   scanVisiblePackOverlay,
+  shouldSkipPackAnimation,
 } from '../src/bridge/eaBridge.ts';
 import { MockEABridge } from '../src/bridge/mockBridge.ts';
 import {
@@ -2785,6 +2786,95 @@ test('v1.4.2 isEAWebAppReady returns true ONLY when FC 27 UT services and sessio
     true
   );
 });
+
+test('v1.4.3 Pack Animation Skip hooks UTPackAnimationView & Controller idempotently, fires runCallback(), honors OVR threshold, and never stalls if runCallback missing', () => {
+  // 1. Pure decision helper
+  assert.equal(shouldSkipPackAnimation({ rating: 84 }, { skipPackAnimation: false, skipPackAnimationKeepMinOvr: 0 }), false);
+  assert.equal(shouldSkipPackAnimation({ rating: 91 }, { skipPackAnimation: true, skipPackAnimationKeepMinOvr: 0 }), true);
+  assert.equal(shouldSkipPackAnimation({ rating: 84 }, { skipPackAnimation: true, skipPackAnimationKeepMinOvr: 88 }), true);
+  assert.equal(shouldSkipPackAnimation({ rating: 88 }, { skipPackAnimation: true, skipPackAnimationKeepMinOvr: 88 }), false);
+  assert.equal(shouldSkipPackAnimation({ rating: 91 }, { skipPackAnimation: true, skipPackAnimationKeepMinOvr: 88 }), false);
+
+  // 2. Prototype hooks on UTPackAnimationView & UTPackAnimationViewController
+  const origWindow = (globalThis as Record<string, unknown>).window;
+  let viewOrigCalls = 0;
+  let ctrlOrigCalls = 0;
+  let callbackCalls = 0;
+  const cfg = { skipPackAnimation: true, skipPackAnimationKeepMinOvr: 88 };
+
+  class MockPackAnimView {
+    runAnimation(_item?: any) {
+      viewOrigCalls += 1;
+    }
+  }
+  class MockPackAnimCtrl {
+    public presentedItem: any;
+    public runCallback?: () => void;
+    constructor(item: any, withCb = true) {
+      this.presentedItem = item;
+      if (withCb) {
+        this.runCallback = () => {
+          callbackCalls += 1;
+        };
+      }
+    }
+    runAnimation() {
+      ctrlOrigCalls += 1;
+    }
+  }
+
+  (globalThis as Record<string, unknown>).window = {
+    UTPackAnimationView: MockPackAnimView,
+    UTPackAnimationViewController: MockPackAnimCtrl,
+  };
+
+  try {
+    const handlersRef = {
+      current: {
+        onRenderCard: () => {},
+        onSBCPanelReady: () => {},
+        getPackAnimationConfig: () => cfg,
+      },
+    };
+    installEAPrototypeHooks(handlersRef);
+    installEAPrototypeHooks(handlersRef); // idempotent double install
+
+    const view = new MockPackAnimView();
+    // 83 OVR < 88 -> skip view animation & invoke ctrl.runCallback() directly
+    view.runAnimation({ rating: 83 });
+    assert.equal(viewOrigCalls, 0);
+
+    const ctrl83 = new MockPackAnimCtrl({ rating: 83 });
+    ctrl83.runAnimation();
+    assert.equal(ctrlOrigCalls, 0);
+    assert.equal(callbackCalls, 1);
+
+    // 90 OVR >= 88 -> keep walkout animation!
+    view.runAnimation({ rating: 90 });
+    assert.equal(viewOrigCalls, 1);
+    const ctrl90 = new MockPackAnimCtrl({ rating: 90 });
+    ctrl90.runAnimation();
+    assert.equal(ctrlOrigCalls, 1);
+    assert.equal(callbackCalls, 1);
+
+    // Missing runCallback on controller -> safely falls back to original runAnimation so pack flow never stalls
+    const ctrlNoCb = new MockPackAnimCtrl({ rating: 82 }, false);
+    ctrlNoCb.runAnimation();
+    assert.equal(ctrlOrigCalls, 2);
+
+    // Turning skipPackAnimation OFF dynamically restores animation immediately
+    cfg.skipPackAnimation = false;
+    view.runAnimation({ rating: 75 });
+    assert.equal(viewOrigCalls, 2);
+    ctrl83.runAnimation();
+    assert.equal(ctrlOrigCalls, 3);
+    assert.equal(callbackCalls, 1);
+  } finally {
+    if (origWindow === undefined) delete (globalThis as Record<string, unknown>).window;
+    else (globalThis as Record<string, unknown>).window = origWindow;
+  }
+});
+
 
 
 

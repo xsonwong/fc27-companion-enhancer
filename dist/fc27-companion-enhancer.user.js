@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FC 27 Companion Enhancer (SBC 一鍵填陣 / fut.to 卡面增強)
 // @namespace    https://github.com/xsonwong/fc27-companion-enhancer
-// @version      1.4.2
+// @version      1.4.3
 // @description  EA SPORTS FC 27 Web App / Companion 插件：支援傳統 11 人及 FC 27 Streamlined 分數制一鍵 SBC、SBC 性價比「值唔值得做」評級與 FUT.GG/FUTBIN 快速查評、條件模板、卡面價格/Meta 徽章、Holographic/主力防呆鎖定、Fodder 庫存分析及重複卡整理。
 // @author       FC 27 Community
 // @license      MIT
@@ -2326,6 +2326,17 @@
     }
     return results;
   }
+  function shouldSkipPackAnimation(rawItem, config) {
+    if (!config?.skipPackAnimation) return false;
+    const keepMinOvr = Number(config.skipPackAnimationKeepMinOvr ?? 0);
+    if (keepMinOvr > 0 && rawItem && typeof rawItem === "object") {
+      const rating = Number(rawItem.rating ?? rawItem._rating ?? 0);
+      if (Number.isFinite(rating) && rating >= keepMinOvr) {
+        return false;
+      }
+    }
+    return true;
+  }
   function findMethodOwner(rootObj, method) {
     let cur = rootObj;
     let depth = 0;
@@ -3022,6 +3033,35 @@
           return res;
         });
       }
+    }
+    const readPackAnimCfg = () => pw.__FC27E_HOOK_HANDLERS__?.current?.getPackAnimationConfig?.() ?? pw.__FC27_ENHANCER__?.settings;
+    if (pw.UTPackAnimationView?.prototype) {
+      hookOnce(
+        pw.UTPackAnimationView.prototype,
+        "runAnimation",
+        (orig) => function(...args) {
+          if (shouldSkipPackAnimation(args[0], readPackAnimCfg())) {
+            return;
+          }
+          return orig.apply(this, args);
+        }
+      );
+    }
+    if (pw.UTPackAnimationViewController?.prototype) {
+      hookOnce(
+        pw.UTPackAnimationViewController.prototype,
+        "runAnimation",
+        (orig) => function(...args) {
+          const item = this?.presentedItem ?? this?._presentedItem ?? args[0];
+          if (shouldSkipPackAnimation(item, readPackAnimCfg()) && typeof this?.runCallback === "function") {
+            try {
+              return this.runCallback();
+            } catch {
+            }
+          }
+          return orig.apply(this, args);
+        }
+      );
     }
     const packEntityProtos = [pw.UTStorePackEntity?.prototype, pw.UTPackEntity?.prototype].filter(Boolean);
     for (const proto of packEntityProtos) {
@@ -6929,7 +6969,7 @@
   }
 
   // src/types.ts
-  var PLUGIN_VERSION = "1.4.2";
+  var PLUGIN_VERSION = "1.4.3";
   var REPO_HOMEPAGE_URL = "https://github.com/xsonwong/fc27-companion-enhancer";
   var USERSCRIPT_DOWNLOAD_URL = "https://raw.githubusercontent.com/xsonwong/fc27-companion-enhancer/main/dist/fc27-companion-enhancer.user.js";
   var DEFAULT_SETTINGS = {
@@ -6950,6 +6990,8 @@
     autoRefreshPool: true,
     preferStorageAndDuplicates: true,
     preferTransferList: true,
+    skipPackAnimation: true,
+    skipPackAnimationKeepMinOvr: 0,
     solverMaxIterations: 5e3,
     solverRestarts: 4,
     rateLimitMinDelayMs: 380,
@@ -10969,6 +11011,13 @@
           <button type="button" class="fc27e-btn fc27e-btn-sm" data-el="btn-tl-to-club" title="\u5C07\u8F49\u6703\u540D\u55AE\u4E2D\u672A\u639B\u724C\u4E14\u7403\u6703\u672A\u6709\u540C\u5361\u5605\u7403\u54E1\u79FB\u5165\u7403\u6703\uFF0C\u7ACB\u5373\u91CB\u653E\u8F49\u6703\u540D\u55AE\u4F4D">\u{1F4E5} \u8F49\u6703\u7121\u91CD\u8907\u5165\u7403\u6703</button>
           ${this.deps.actionQueue.isRunning() ? `<button type="button" class="fc27e-btn fc27e-btn-danger fc27e-btn-sm" data-el="btn-abort">\u505C\u6B62</button>` : ""}
         </div>
+        <div style="border-top:1px solid rgba(148,163,184,0.16);margin-top:8px;padding-top:6px;">
+          <label class="fc27e-toggle-row"><span>\u26A1 \u8DF3\u904E\u958B\u5305\u52D5\u756B\uFF08\u5373\u6642\u76F4\u5165\u958B\u5305\u7D50\u679C\uFF0C\u907F\u514D\u5361\u9813\uFF09</span><input type="checkbox" data-s="skipPackAnimation" ${s.skipPackAnimation ? "checked" : ""} /></label>
+          <div class="fc27e-toggle-row">
+            <span style="font-size:11px;color:#94a3b8;">\u4FDD\u7559\u9AD8\u5206 Walkout \u52D5\u756B\u9580\u6ABB\uFF08OVR\uFF0C0 = \u5168\u90E8\u8DF3\u904E\uFF09</span>
+            <input type="number" class="fc27e-input" style="width:74px;" data-s="skipPackAnimationKeepMinOvr" value="${s.skipPackAnimationKeepMinOvr}" min="0" max="99" />
+          </div>
+        </div>
         <div class="fc27e-queue-status" style="font-size:11px;color:#38bdf8;">${this.statusText}</div>
       </div>
       <div class="fc27e-card">
@@ -11106,7 +11155,11 @@
       body.querySelectorAll("[data-s]").forEach((input) => {
         input.addEventListener("change", () => {
           const key = input.dataset.s;
-          if (key === "rateLimitMaxPerMinute" || key === "rateLimitMinDelayMs" || key === "rateLimitMaxDelayMs") {
+          if (key === "skipPackAnimationKeepMinOvr") {
+            const val = Math.max(0, Math.min(99, Math.round(Number(input.value) || 0)));
+            this.deps.settings.skipPackAnimationKeepMinOvr = val;
+            input.value = String(val);
+          } else if (key === "rateLimitMaxPerMinute" || key === "rateLimitMinDelayMs" || key === "rateLimitMaxDelayMs") {
             this.deps.settings[key] = Math.max(0, Number(input.value) || 0);
           } else {
             const checked = input.checked;
@@ -12177,6 +12230,12 @@
       if (typeof parsed.preferTransferList === "boolean") {
         merged.preferTransferList = parsed.preferTransferList;
       }
+      if (typeof parsed.skipPackAnimation === "boolean") {
+        merged.skipPackAnimation = parsed.skipPackAnimation;
+      }
+      if (typeof parsed.skipPackAnimationKeepMinOvr === "number" && Number.isFinite(parsed.skipPackAnimationKeepMinOvr)) {
+        merged.skipPackAnimationKeepMinOvr = Math.max(0, Math.min(99, Math.round(parsed.skipPackAnimationKeepMinOvr)));
+      }
       if (typeof parsed.rateLimitMinDelayMs === "number") {
         merged.rateLimitMinDelayMs = parsed.rateLimitMinDelayMs;
       }
@@ -12267,7 +12326,11 @@
           onSBCPanelReady: (containerEl) => ui.injectInlineSBCBar(containerEl),
           onPackResultsReady: (containerEl, stats) => ui.injectInlinePackBar(containerEl, stats),
           onRenderSBCTile: (rootEl, setSummary) => ui.decorateSBCTile(rootEl, setSummary),
-          onPoolMutated: (ev) => ui.handlePoolMutated(ev)
+          onPoolMutated: (ev) => ui.handlePoolMutated(ev),
+          getPackAnimationConfig: () => ({
+            skipPackAnimation: settings.skipPackAnimation,
+            skipPackAnimationKeepMinOvr: settings.skipPackAnimationKeepMinOvr
+          })
         }
       };
       installEAPrototypeHooks(handlersRef);
@@ -12284,7 +12347,7 @@
           ui.setConnectionStatus(isEAWebAppReady(pw) ? "live" : "disconnected");
         }
         const allReady = Boolean(
-          pw.services?.SBC && pw.services?.Item && pw.UTSBCSetTileView?.prototype && pw.UTUnassignedItemsView?.prototype && pw.UTStoreRevealModalListView?.prototype && (pw.services?.Store || pw.UTStorePackEntity?.prototype)
+          pw.services?.SBC && pw.services?.Item && pw.UTSBCSetTileView?.prototype && pw.UTUnassignedItemsView?.prototype && pw.UTStoreRevealModalListView?.prototype && pw.UTPackAnimationView?.prototype && pw.UTPackAnimationViewController?.prototype && (pw.services?.Store || pw.UTStorePackEntity?.prototype)
         );
         if (allReady || attempts >= 10) {
           if (hookRetryTimer) clearInterval(hookRetryTimer);
@@ -12313,7 +12376,7 @@
               if (cls.includes("fc27e-") || el.id === "fc27e-drawer" || el.id === "fc27e-fab") {
                 continue;
               }
-              if (/unassigned|reveal|pack|listFUTItem|ut-navigation-container/i.test(cls) || Boolean(
+              if (/store|unassigned|reveal|pack|listFUTItem|ut-navigation-container/i.test(cls) || Boolean(
                 el.querySelector?.(
                   ".ut-store-reveal-modal-list-view, .ut-unassigned-view, .ut-unassigned-items-view"
                 )

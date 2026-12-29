@@ -427,6 +427,16 @@ test('Built min bundle mounts idempotently in jsdom and runs SBC solve, Streamli
   assert.ok(autoRefreshCheckbox && autoRefreshCheckbox.checked === true);
   const preferTlCheckbox = win.document.querySelector('[data-s="preferTransferList"]') as HTMLInputElement;
   assert.ok(preferTlCheckbox && preferTlCheckbox.checked === true, 'preferTransferList must default to checked');
+  const skipAnimCheckbox = win.document.querySelector('[data-s="skipPackAnimation"]') as HTMLInputElement;
+  assert.ok(skipAnimCheckbox && skipAnimCheckbox.checked === true, 'skipPackAnimation must default to checked');
+  const keepOvrInput = win.document.querySelector('[data-s="skipPackAnimationKeepMinOvr"]') as HTMLInputElement;
+  assert.ok(keepOvrInput && keepOvrInput.value === '0');
+  keepOvrInput.value = '88';
+  keepOvrInput.dispatchEvent(new win.Event('change'));
+  assert.equal(api.settings.skipPackAnimationKeepMinOvr, 88);
+  keepOvrInput.value = '0';
+  keepOvrInput.dispatchEvent(new win.Event('change'));
+  assert.equal(api.settings.skipPackAnimationKeepMinOvr, 0);
   assert.ok(win.document.querySelector('[data-el="btn-tl-to-club"]'), 'Expected 1-click Transfer List to Club button');
   const showBadgesCheckbox = win.document.querySelector('[data-s="showCardBadges"]') as HTMLInputElement;
   assert.ok(showBadgesCheckbox && showBadgesCheckbox.checked === true);

@@ -2644,6 +2644,29 @@ export interface CardHookHandlers {
   ) => void;
   onRenderSBCTile?: (rootEl: HTMLElement, setSummary: SBCSetSummary) => void;
   onPoolMutated?: (event: PoolMutationEvent) => void;
+  getPackAnimationConfig?: () => {
+    skipPackAnimation: boolean;
+    skipPackAnimationKeepMinOvr: number;
+  };
+}
+
+/**
+ * Decides whether to skip EA's heavy WebGL/Canvas pack opening animation for the given pull.
+ * When `skipPackAnimationKeepMinOvr > 0`, cards rated >= threshold still play the walkout animation.
+ */
+export function shouldSkipPackAnimation(
+  rawItem: any,
+  config: { skipPackAnimation?: boolean; skipPackAnimationKeepMinOvr?: number } | null | undefined
+): boolean {
+  if (!config?.skipPackAnimation) return false;
+  const keepMinOvr = Number(config.skipPackAnimationKeepMinOvr ?? 0);
+  if (keepMinOvr > 0 && rawItem && typeof rawItem === 'object') {
+    const rating = Number(rawItem.rating ?? rawItem._rating ?? 0);
+    if (Number.isFinite(rating) && rating >= keepMinOvr) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function findMethodOwner(rootObj: any, method: string): any | null {
@@ -3516,7 +3539,48 @@ export function installEAPrototypeHooks(handlersRef: { current: CardHookHandlers
     }
   }
 
-  // 3. Pack Open / Purchase / Player Pick hooks
+  // 3. Pack Animation Skip (idempotent; calls EA's own runCallback() so pack reveal never stalls)
+  const readPackAnimCfg = () =>
+    pw.__FC27E_HOOK_HANDLERS__?.current?.getPackAnimationConfig?.() ??
+    pw.__FC27_ENHANCER__?.settings;
+
+  if (pw.UTPackAnimationView?.prototype) {
+    hookOnce(
+      pw.UTPackAnimationView.prototype,
+      'runAnimation',
+      (orig) =>
+        function (this: any, ...args: any[]) {
+          if (shouldSkipPackAnimation(args[0], readPackAnimCfg())) {
+            return;
+          }
+          return orig.apply(this, args);
+        }
+    );
+  }
+
+  if (pw.UTPackAnimationViewController?.prototype) {
+    hookOnce(
+      pw.UTPackAnimationViewController.prototype,
+      'runAnimation',
+      (orig) =>
+        function (this: any, ...args: any[]) {
+          const item = this?.presentedItem ?? this?._presentedItem ?? args[0];
+          if (
+            shouldSkipPackAnimation(item, readPackAnimCfg()) &&
+            typeof this?.runCallback === 'function'
+          ) {
+            try {
+              return this.runCallback();
+            } catch {
+              // Fall back to original animation if callback fails so pack flow never hangs
+            }
+          }
+          return orig.apply(this, args);
+        }
+    );
+  }
+
+  // 3b. Pack Open / Purchase / Player Pick hooks
   const packEntityProtos = [pw.UTStorePackEntity?.prototype, pw.UTPackEntity?.prototype].filter(Boolean);
   for (const proto of packEntityProtos) {
     const methods = new Set<string>([
