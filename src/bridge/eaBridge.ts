@@ -278,6 +278,45 @@ function detectSourceTag(
 }
 
 /**
+ * Returns true ONLY when genuinely connected to a logged-in EA FC 27 Ultimate Team Web App session
+ * (core UT services loaded, login overlay not active, and UTAS session or UT tab bar ready).
+ */
+export function isEAWebAppReady(pw: any = getPageWindow()): boolean {
+  if (!pw || !pw.services?.Club) return false;
+  const hasCoreServices = Boolean(pw.services.Item || pw.services.SBC || pw.services.User);
+  if (!hasCoreServices) return false;
+
+  if (typeof document !== 'undefined') {
+    const loginEl = document.querySelector('.ut-login, .ut-login-content');
+    if (loginEl) {
+      const style = typeof getComputedStyle === 'function' ? getComputedStyle(loginEl) : null;
+      if (!style || (style.display !== 'none' && style.visibility !== 'hidden')) {
+        return false;
+      }
+    }
+  }
+
+  const auth = pw.services.Authentication;
+  if (auth && typeof auth === 'object') {
+    const hasSessionUrl = Boolean(auth.utasSession?.url || auth.session?.url);
+    const hasActiveFn =
+      typeof auth.hasActiveSession === 'function' ? Boolean(auth.hasActiveSession()) : false;
+    const hasTabBar =
+      typeof document !== 'undefined' && Boolean(document.querySelector('.ut-tab-bar'));
+    if (
+      ('utasSession' in auth || typeof auth.hasActiveSession === 'function') &&
+      !hasSessionUrl &&
+      !hasActiveFn &&
+      !hasTabBar
+    ) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+/**
  * Returns true ONLY for idle (unlisted or expired-unsold) Transfer List items.
  * Strictly excludes active market listings and sold/bid items so they are NEVER touched by SBCs.
  */

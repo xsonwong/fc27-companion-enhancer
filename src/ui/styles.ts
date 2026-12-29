@@ -244,7 +244,22 @@ export const PLUGIN_CSS = `
   width: 8px;
   height: 8px;
   border-radius: 50%;
+  background: #f59e0b;
+  box-shadow: 0 0 7px rgba(245, 158, 11, 0.75);
+  transition: background 0.18s ease, box-shadow 0.18s ease;
+}
+#fc27e-fab.is-live .fc27e-fab-dot {
   background: #10b981;
+  box-shadow: 0 0 7px rgba(16, 185, 129, 0.75);
+}
+#fc27e-fab.is-sandbox,
+#fc27e-fab.is-disconnected {
+  border-color: rgba(245, 158, 11, 0.65);
+}
+#fc27e-fab.is-sandbox .fc27e-fab-dot,
+#fc27e-fab.is-disconnected .fc27e-fab-dot {
+  background: #f59e0b;
+  box-shadow: 0 0 7px rgba(245, 158, 11, 0.75);
 }
 
 /* ─── Slide-over Drawer ────────────────────────────────────────────────────── */

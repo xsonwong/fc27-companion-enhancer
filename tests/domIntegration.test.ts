@@ -31,6 +31,13 @@ test('Built min bundle mounts idempotently in jsdom and runs SBC solve, Streamli
   const api = win.__FC27_ENHANCER__;
   assert.ok(api);
   assert.equal(api.bridge.isMock, true);
+  const fabEl = win.document.getElementById('fc27e-fab') as HTMLButtonElement;
+  assert.equal(fabEl.dataset.connectionStatus, 'sandbox', 'Sandbox mode FAB must report sandbox status');
+  assert.equal(fabEl.classList.contains('is-sandbox'), true, 'Sandbox mode FAB must use orange .is-sandbox style');
+  assert.equal(fabEl.classList.contains('is-live'), false, 'Sandbox mode FAB must NEVER show green .is-live');
+  const styleText = win.document.getElementById('fc27e-styles')?.textContent ?? '';
+  assert.ok(styleText.includes('#fc27e-fab.is-live .fc27e-fab-dot') && styleText.includes('#10b981'));
+  assert.ok(styleText.includes('#fc27e-fab.is-sandbox .fc27e-fab-dot') && styleText.includes('#f59e0b'));
 
   // Card decoration + explicit UT/TRD badge check + lock toggle
   const cardHost = win.document.getElementById('card-host')!;
@@ -534,3 +541,75 @@ test('Built min bundle mounts idempotently in jsdom and runs SBC solve, Streamli
   assert.equal(sbcTileEl.querySelector('.fc27e-sbc-tile-badge'), null, 'unmount must remove SBC Hub tile badges');
   dom.window.close();
 });
+
+test('FAB indicator dot stays orange on EA login screen and turns green ONLY when truly connected to live FC 27 UT', async () => {
+  const bundleCode = await readFile(minBundlePath, 'utf8');
+  const dom = new JSDOM(
+    `<!DOCTYPE html><html><head></head><body><div class="ut-login">Login Screen</div></body></html>`,
+    {
+      runScripts: 'dangerously',
+      url: 'https://www.ea.com/ea-sports-fc/ultimate-team/web-app/',
+    }
+  );
+  const win = dom.window as unknown as Window & typeof globalThis & Record<string, any>;
+  try {
+    if (win.document.readyState === 'loading') {
+      await new Promise<void>((r) =>
+        win.document.addEventListener('DOMContentLoaded', () => r(), { once: true })
+      );
+    }
+    // Disable external R2/EasySBC auto-fetch in test localStorage so live boot stays 100% offline
+    win.localStorage.setItem(
+      'fc27_enhancer_settings_v1',
+      JSON.stringify({ autoFetchPrices: false, autoFetchMetaRatings: false })
+    );
+
+    // 1. Login screen visible + empty utasSession -> MUST stay orange Sandbox standby (NOT green!)
+    win.services = {
+      Club: {},
+      Item: {},
+      Authentication: { utasSession: { url: null } },
+    };
+    win.eval(bundleCode);
+
+    const standbyApi = win.__FC27_ENHANCER__;
+    assert.ok(standbyApi);
+    assert.equal(standbyApi.bridge.isMock, true, 'Must stay in Sandbox standby while .ut-login is mounted');
+    const standbyFab = win.document.getElementById('fc27e-fab') as HTMLButtonElement;
+    assert.equal(standbyFab.dataset.connectionStatus, 'sandbox');
+    assert.equal(standbyFab.classList.contains('is-sandbox'), true);
+    assert.equal(standbyFab.classList.contains('is-live'), false);
+
+    // 2. Simulate user finishing FC 27 UT login (.ut-login gone, utasSession.url populated, .ut-tab-bar mounted)
+    win.document.querySelector('.ut-login')?.remove();
+    const tabBar = win.document.createElement('div');
+    tabBar.className = 'ut-tab-bar';
+    win.document.body.appendChild(tabBar);
+    win.services.Authentication.utasSession.url = 'https://utas.mob.v4.fut.ea.com';
+
+    const liveApi = standbyApi.reload();
+    assert.equal(liveApi.bridge.isMock, false, 'Must switch to RealEABridge once FC 27 UT session is live');
+    const liveFab = win.document.getElementById('fc27e-fab') as HTMLButtonElement;
+    assert.equal(liveFab.dataset.connectionStatus, 'live');
+    assert.equal(liveFab.classList.contains('is-live'), true, 'Live FC 27 connection must show green .is-live dot');
+    assert.equal(liveFab.classList.contains('is-sandbox'), false);
+
+    liveApi.ui.openDrawer('sbc');
+    await new Promise((r) => setTimeout(r, 20));
+    const liveBadge = win.document.querySelector('.fc27e-mode-badge') as HTMLElement;
+    assert.equal(liveBadge?.textContent?.trim(), 'LIVE EA');
+    assert.equal(liveBadge?.classList.contains('is-mock'), false);
+
+    // 3. Simulate session disconnect -> dot drops off green back to orange (.is-disconnected)
+    liveApi.ui.setConnectionStatus('disconnected');
+    assert.equal(liveFab.dataset.connectionStatus, 'disconnected');
+    assert.equal(liveFab.classList.contains('is-disconnected'), true);
+    assert.equal(liveFab.classList.contains('is-live'), false);
+    assert.equal(liveBadge?.textContent?.trim(), '未連線');
+    assert.equal(liveBadge?.classList.contains('is-mock'), true);
+  } finally {
+    win.__FC27_ENHANCER__?.unmount();
+    dom.window.close();
+  }
+});
+

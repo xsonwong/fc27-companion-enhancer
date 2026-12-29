@@ -1,5 +1,6 @@
 import {
   installEAPrototypeHooks,
+  isEAWebAppReady,
   RealEABridge,
   scanVisiblePackOverlay,
 } from './bridge/eaBridge';
@@ -11,6 +12,7 @@ import {
   DEFAULT_SETTINGS,
   PLUGIN_VERSION,
   type CompanionBridge,
+  type ConnectionStatus,
   type PluginSettings,
 } from './types';
 import { AppUI } from './ui/appUI';
@@ -113,9 +115,16 @@ export function bootstrapEnhancer(options: { forceMock?: boolean; customBridge?:
     maxPerMinute: settings.rateLimitMaxPerMinute,
   });
 
-  const useMock = Boolean(options.forceMock || pw.__FC27_FORCE_MOCK__ || !pw.services?.Club);
+  const explicitMock = Boolean(options.forceMock || pw.__FC27_FORCE_MOCK__);
+  const eaReadyAtBoot = isEAWebAppReady(pw);
+  const useMock = Boolean(explicitMock || (!options.customBridge && !eaReadyAtBoot));
   const bridge: CompanionBridge =
     options.customBridge ?? (useMock ? new MockEABridge() : new RealEABridge());
+  const initialConnectionStatus: ConnectionStatus = bridge.isMock
+    ? 'sandbox'
+    : options.customBridge || eaReadyAtBoot
+    ? 'live'
+    : 'disconnected';
 
   void priceService.init().then(() => {
     if (!bridge.isMock && settings.autoFetchPrices) {
@@ -132,6 +141,7 @@ export function bootstrapEnhancer(options: { forceMock?: boolean; customBridge?:
     templateStore,
     actionQueue,
     settings,
+    initialConnectionStatus,
     onHotReload: () => {
       const next = bootstrapEnhancer(options);
       next.ui.openDrawer();
@@ -148,8 +158,26 @@ export function bootstrapEnhancer(options: { forceMock?: boolean; customBridge?:
   ui.mount();
 
   let hookRetryTimer: ReturnType<typeof setInterval> | null = null;
+  let eaWaitTimer: ReturnType<typeof setInterval> | null = null;
+  let liveHealthTimer: ReturnType<typeof setInterval> | null = null;
   let domScanTimer: ReturnType<typeof setTimeout> | null = null;
   let domObserver: MutationObserver | null = null;
+
+  if (bridge.isMock && !explicitMock && !options.customBridge) {
+    // Loaded on EA page before login/boot finished: stay orange in Sandbox standby until FC 27 UT is genuinely ready, then auto-upgrade to LIVE green!
+    eaWaitTimer = setInterval(() => {
+      if (isEAWebAppReady(pw)) {
+        if (eaWaitTimer) {
+          clearInterval(eaWaitTimer);
+          eaWaitTimer = null;
+        }
+        const wasOpen = ui.isDrawerOpen();
+        const upgraded = bootstrapEnhancer(options);
+        if (wasOpen) upgraded.ui.openDrawer();
+        upgraded.ui.showToast('🟢 已連線至 FC 27 Web App（已自動切換為 LIVE 模式）', 'success');
+      }
+    }, 1500);
+  }
 
   if (!bridge.isMock) {
     const handlersRef = {
@@ -168,11 +196,20 @@ export function bootstrapEnhancer(options: { forceMock?: boolean; customBridge?:
     };
     installEAPrototypeHooks(handlersRef);
 
+    if (!options.customBridge) {
+      liveHealthTimer = setInterval(() => {
+        ui.setConnectionStatus(isEAWebAppReady(pw) ? 'live' : 'disconnected');
+      }, 4000);
+    }
+
     // Re-apply idempotent hooks briefly in case Store/Pack/SBC views finish lazy-loading
     let attempts = 0;
     hookRetryTimer = setInterval(() => {
       attempts += 1;
       installEAPrototypeHooks(handlersRef);
+      if (!options.customBridge) {
+        ui.setConnectionStatus(isEAWebAppReady(pw) ? 'live' : 'disconnected');
+      }
       const allReady = Boolean(
         pw.services?.SBC &&
           pw.services?.Item &&
@@ -247,6 +284,14 @@ export function bootstrapEnhancer(options: { forceMock?: boolean; customBridge?:
       if (hookRetryTimer) {
         clearInterval(hookRetryTimer);
         hookRetryTimer = null;
+      }
+      if (eaWaitTimer) {
+        clearInterval(eaWaitTimer);
+        eaWaitTimer = null;
+      }
+      if (liveHealthTimer) {
+        clearInterval(liveHealthTimer);
+        liveHealthTimer = null;
       }
       if (domScanTimer) {
         clearTimeout(domScanTimer);

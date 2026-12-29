@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   extractEAAwards,
   installEAPrototypeHooks,
+  isEAWebAppReady,
   isIdleTransferListRawItem,
   mergeInventoryWithTransferList,
   normalizeEAItem,
@@ -2752,6 +2753,39 @@ test('v1.4.1 Transfer List SBC priority: filters active/sold listings, merges & 
     else (globalThis as Record<string, unknown>).window = origWindow;
   }
 });
+
+test('v1.4.2 isEAWebAppReady returns true ONLY when FC 27 UT services and session are actually connected', () => {
+  assert.equal(isEAWebAppReady({}), false);
+  assert.equal(isEAWebAppReady({ services: { Club: {} } }), false, 'Club alone without Item/SBC/User is not ready');
+  assert.equal(
+    isEAWebAppReady({
+      services: {
+        Club: {},
+        Item: {},
+        Authentication: { utasSession: { url: null } },
+      },
+    }),
+    false,
+    'Active Authentication service with empty utasSession.url must NOT report connected'
+  );
+  assert.equal(
+    isEAWebAppReady({
+      services: {
+        Club: {},
+        Item: {},
+        Authentication: { utasSession: { url: 'https://utas.mob.v4.fut.ea.com' } },
+      },
+    }),
+    true
+  );
+  assert.equal(
+    isEAWebAppReady({
+      services: { Club: {}, SBC: {} },
+    }),
+    true
+  );
+});
+
 
 
 

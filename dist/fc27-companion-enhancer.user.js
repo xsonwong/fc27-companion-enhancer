@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FC 27 Companion Enhancer (SBC 一鍵填陣 / fut.to 卡面增強)
 // @namespace    https://github.com/xsonwong/fc27-companion-enhancer
-// @version      1.4.1
+// @version      1.4.2
 // @description  EA SPORTS FC 27 Web App / Companion 插件：支援傳統 11 人及 FC 27 Streamlined 分數制一鍵 SBC、SBC 性價比「值唔值得做」評級與 FUT.GG/FUTBIN 快速查評、條件模板、卡面價格/Meta 徽章、Holographic/主力防呆鎖定、Fodder 庫存分析及重複卡整理。
 // @author       FC 27 Community
 // @license      MIT
@@ -579,6 +579,30 @@
     if (sourceStr.includes("OBJ")) return "OBJ";
     if (sourceStr.includes("SEASON") || sourceStr === "SP") return "SP";
     return opts.isTradeable ? "TRD" : "UT";
+  }
+  function isEAWebAppReady(pw = getPageWindow()) {
+    if (!pw || !pw.services?.Club) return false;
+    const hasCoreServices = Boolean(pw.services.Item || pw.services.SBC || pw.services.User);
+    if (!hasCoreServices) return false;
+    if (typeof document !== "undefined") {
+      const loginEl = document.querySelector(".ut-login, .ut-login-content");
+      if (loginEl) {
+        const style = typeof getComputedStyle === "function" ? getComputedStyle(loginEl) : null;
+        if (!style || style.display !== "none" && style.visibility !== "hidden") {
+          return false;
+        }
+      }
+    }
+    const auth = pw.services.Authentication;
+    if (auth && typeof auth === "object") {
+      const hasSessionUrl = Boolean(auth.utasSession?.url || auth.session?.url);
+      const hasActiveFn = typeof auth.hasActiveSession === "function" ? Boolean(auth.hasActiveSession()) : false;
+      const hasTabBar = typeof document !== "undefined" && Boolean(document.querySelector(".ut-tab-bar"));
+      if (("utasSession" in auth || typeof auth.hasActiveSession === "function") && !hasSessionUrl && !hasActiveFn && !hasTabBar) {
+        return false;
+      }
+    }
+    return true;
   }
   function isIdleTransferListRawItem(raw) {
     if (!raw) return false;
@@ -6905,7 +6929,7 @@
   }
 
   // src/types.ts
-  var PLUGIN_VERSION = "1.4.1";
+  var PLUGIN_VERSION = "1.4.2";
   var REPO_HOMEPAGE_URL = "https://github.com/xsonwong/fc27-companion-enhancer";
   var USERSCRIPT_DOWNLOAD_URL = "https://raw.githubusercontent.com/xsonwong/fc27-companion-enhancer/main/dist/fc27-companion-enhancer.user.js";
   var DEFAULT_SETTINGS = {
@@ -8321,6 +8345,7 @@
       __publicField(this, "liveFadeTimer", null);
       __publicField(this, "autoRefreshTimer", null);
       __publicField(this, "autoRefreshTimings");
+      __publicField(this, "connectionStatus");
       __publicField(this, "mounted", false);
       __publicField(this, "activeTab", "sbc");
       __publicField(this, "isOpen", false);
@@ -8382,6 +8407,36 @@
         ...DEFAULT_AUTO_REFRESH_TIMINGS,
         ...deps.autoRefreshTimings ?? {}
       };
+      this.connectionStatus = deps.initialConnectionStatus ?? (deps.bridge.isMock ? "sandbox" : "live");
+    }
+    getConnectionStatus() {
+      return this.connectionStatus;
+    }
+    setConnectionStatus(status) {
+      if (this.connectionStatus === status && this.fab?.dataset.connectionStatus === status) {
+        return;
+      }
+      this.connectionStatus = status;
+      this.applyConnectionStatusDom();
+    }
+    isDrawerOpen() {
+      return this.isOpen;
+    }
+    applyConnectionStatusDom() {
+      const status = this.connectionStatus;
+      if (this.fab) {
+        this.fab.classList.remove("is-live", "is-sandbox", "is-disconnected");
+        this.fab.classList.add(`is-${status}`);
+        this.fab.dataset.connectionStatus = status;
+        this.fab.title = status === "live" ? "FC 27 Companion Enhancer \xB7 \u{1F7E2} \u5DF2\u9023\u7DDA\u81F3 FC 27 Web App\uFF08LIVE EA\uFF09" : status === "sandbox" ? "FC 27 Companion Enhancer \xB7 \u{1F7E0} Sandbox \u6A21\u64EC\u6A21\u5F0F\uFF08\u672A\u9023\u7DDA\u81F3 FC 27\uFF09" : "FC 27 Companion Enhancer \xB7 \u{1F7E0} \u672A\u9023\u7DDA\u81F3 FC 27\uFF08\u7B49\u5F85\u767B\u5165\u6216\u91CD\u9023\uFF09";
+      }
+      if (this.drawer) {
+        const modeBadge = this.drawer.querySelector(".fc27e-mode-badge");
+        if (modeBadge) {
+          modeBadge.classList.toggle("is-mock", status !== "live");
+          modeBadge.textContent = status === "live" ? "LIVE EA" : status === "sandbox" ? "SANDBOX" : "\u672A\u9023\u7DDA";
+        }
+      }
     }
     setAutoRefreshTimings(timings) {
       this.autoRefreshTimings = { ...this.autoRefreshTimings, ...timings };
@@ -8414,6 +8469,7 @@
       this.attachDragAndClick(fab);
       document.body.appendChild(fab);
       this.fab = fab;
+      this.applyConnectionStatusDom();
       const drawer = document.createElement("div");
       drawer.id = "fc27e-drawer";
       drawer.setAttribute("role", "dialog");
@@ -10056,7 +10112,8 @@
     }
     async renderDrawer() {
       if (!this.drawer) return;
-      const isMock = this.deps.bridge.isMock;
+      const status = this.connectionStatus;
+      const modeLabel = status === "live" ? "LIVE EA" : status === "sandbox" ? "SANDBOX" : "\u672A\u9023\u7DDA";
       const tabs = [
         { id: "sbc", label: "\u4E00\u9375 SBC" },
         { id: "templates", label: "\u689D\u4EF6\u6A21\u677F" },
@@ -10069,7 +10126,7 @@
         <div class="fc27e-brand">
           <span>\u26A1 FC27 Enhancer</span>
           <span class="fc27e-version-tag" data-el="plugin-version">v${PLUGIN_VERSION}</span>
-          <span class="fc27e-mode-badge ${isMock ? "is-mock" : ""}">${isMock ? "SANDBOX" : "LIVE EA"}</span>
+          <span class="fc27e-mode-badge ${status !== "live" ? "is-mock" : ""}">${modeLabel}</span>
         </div>
         <div class="fc27e-row">
           <button type="button" class="fc27e-btn fc27e-btn-sm" data-action="reload" title="\u71B1\u91CD\u8F09\u63D2\u4EF6">\u21BB \u91CD\u8F09</button>
@@ -11314,7 +11371,22 @@
   width: 8px;
   height: 8px;
   border-radius: 50%;
+  background: #f59e0b;
+  box-shadow: 0 0 7px rgba(245, 158, 11, 0.75);
+  transition: background 0.18s ease, box-shadow 0.18s ease;
+}
+#fc27e-fab.is-live .fc27e-fab-dot {
   background: #10b981;
+  box-shadow: 0 0 7px rgba(16, 185, 129, 0.75);
+}
+#fc27e-fab.is-sandbox,
+#fc27e-fab.is-disconnected {
+  border-color: rgba(245, 158, 11, 0.65);
+}
+#fc27e-fab.is-sandbox .fc27e-fab-dot,
+#fc27e-fab.is-disconnected .fc27e-fab-dot {
+  background: #f59e0b;
+  box-shadow: 0 0 7px rgba(245, 158, 11, 0.75);
 }
 
 /* \u2500\u2500\u2500 Slide-over Drawer \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500 */
@@ -12137,8 +12209,11 @@
       maxDelayMs: settings.rateLimitMaxDelayMs,
       maxPerMinute: settings.rateLimitMaxPerMinute
     });
-    const useMock = Boolean(options.forceMock || pw.__FC27_FORCE_MOCK__ || !pw.services?.Club);
+    const explicitMock = Boolean(options.forceMock || pw.__FC27_FORCE_MOCK__);
+    const eaReadyAtBoot = isEAWebAppReady(pw);
+    const useMock = Boolean(explicitMock || !options.customBridge && !eaReadyAtBoot);
     const bridge = options.customBridge ?? (useMock ? new MockEABridge() : new RealEABridge());
+    const initialConnectionStatus = bridge.isMock ? "sandbox" : options.customBridge || eaReadyAtBoot ? "live" : "disconnected";
     void priceService.init().then(() => {
       if (!bridge.isMock && settings.autoFetchPrices) {
         void priceService.syncFromFutggR2(false);
@@ -12153,6 +12228,7 @@
       templateStore,
       actionQueue,
       settings,
+      initialConnectionStatus,
       onHotReload: () => {
         const next = bootstrapEnhancer(options);
         next.ui.openDrawer();
@@ -12166,8 +12242,24 @@
     });
     ui.mount();
     let hookRetryTimer = null;
+    let eaWaitTimer = null;
+    let liveHealthTimer = null;
     let domScanTimer = null;
     let domObserver = null;
+    if (bridge.isMock && !explicitMock && !options.customBridge) {
+      eaWaitTimer = setInterval(() => {
+        if (isEAWebAppReady(pw)) {
+          if (eaWaitTimer) {
+            clearInterval(eaWaitTimer);
+            eaWaitTimer = null;
+          }
+          const wasOpen = ui.isDrawerOpen();
+          const upgraded = bootstrapEnhancer(options);
+          if (wasOpen) upgraded.ui.openDrawer();
+          upgraded.ui.showToast("\u{1F7E2} \u5DF2\u9023\u7DDA\u81F3 FC 27 Web App\uFF08\u5DF2\u81EA\u52D5\u5207\u63DB\u70BA LIVE \u6A21\u5F0F\uFF09", "success");
+        }
+      }, 1500);
+    }
     if (!bridge.isMock) {
       const handlersRef = {
         current: {
@@ -12179,10 +12271,18 @@
         }
       };
       installEAPrototypeHooks(handlersRef);
+      if (!options.customBridge) {
+        liveHealthTimer = setInterval(() => {
+          ui.setConnectionStatus(isEAWebAppReady(pw) ? "live" : "disconnected");
+        }, 4e3);
+      }
       let attempts = 0;
       hookRetryTimer = setInterval(() => {
         attempts += 1;
         installEAPrototypeHooks(handlersRef);
+        if (!options.customBridge) {
+          ui.setConnectionStatus(isEAWebAppReady(pw) ? "live" : "disconnected");
+        }
         const allReady = Boolean(
           pw.services?.SBC && pw.services?.Item && pw.UTSBCSetTileView?.prototype && pw.UTUnassignedItemsView?.prototype && pw.UTStoreRevealModalListView?.prototype && (pw.services?.Store || pw.UTStorePackEntity?.prototype)
         );
@@ -12241,6 +12341,14 @@
         if (hookRetryTimer) {
           clearInterval(hookRetryTimer);
           hookRetryTimer = null;
+        }
+        if (eaWaitTimer) {
+          clearInterval(eaWaitTimer);
+          eaWaitTimer = null;
+        }
+        if (liveHealthTimer) {
+          clearInterval(liveHealthTimer);
+          liveHealthTimer = null;
         }
         if (domScanTimer) {
           clearTimeout(domScanTimer);

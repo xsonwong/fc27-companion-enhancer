@@ -40,6 +40,7 @@ import {
   REPO_HOMEPAGE_URL,
   USERSCRIPT_DOWNLOAD_URL,
   type CompanionBridge,
+  type ConnectionStatus,
   type InventoryProgress,
   type NormalizedPlayerItem,
   type PluginSettings,
@@ -105,6 +106,7 @@ export interface AppUIDeps {
   templateStore: TemplateStore;
   actionQueue: ActionQueue;
   settings: PluginSettings;
+  initialConnectionStatus?: ConnectionStatus;
   autoRefreshTimings?: Partial<AutoRefreshTimings>;
   onHotReload?: () => void;
   onStateChange?: () => void;
@@ -118,6 +120,7 @@ export class AppUI {
   private liveFadeTimer: ReturnType<typeof setTimeout> | null = null;
   private autoRefreshTimer: ReturnType<typeof setTimeout> | null = null;
   private autoRefreshTimings: AutoRefreshTimings;
+  private connectionStatus: ConnectionStatus;
   private mounted = false;
   private activeTab: DrawerTab = 'sbc';
   private isOpen = false;
@@ -164,6 +167,47 @@ export class AppUI {
       ...DEFAULT_AUTO_REFRESH_TIMINGS,
       ...(deps.autoRefreshTimings ?? {}),
     };
+    this.connectionStatus =
+      deps.initialConnectionStatus ?? (deps.bridge.isMock ? 'sandbox' : 'live');
+  }
+
+  public getConnectionStatus(): ConnectionStatus {
+    return this.connectionStatus;
+  }
+
+  public setConnectionStatus(status: ConnectionStatus): void {
+    if (this.connectionStatus === status && this.fab?.dataset.connectionStatus === status) {
+      return;
+    }
+    this.connectionStatus = status;
+    this.applyConnectionStatusDom();
+  }
+
+  public isDrawerOpen(): boolean {
+    return this.isOpen;
+  }
+
+  private applyConnectionStatusDom(): void {
+    const status = this.connectionStatus;
+    if (this.fab) {
+      this.fab.classList.remove('is-live', 'is-sandbox', 'is-disconnected');
+      this.fab.classList.add(`is-${status}`);
+      this.fab.dataset.connectionStatus = status;
+      this.fab.title =
+        status === 'live'
+          ? 'FC 27 Companion Enhancer · 🟢 已連線至 FC 27 Web App（LIVE EA）'
+          : status === 'sandbox'
+          ? 'FC 27 Companion Enhancer · 🟠 Sandbox 模擬模式（未連線至 FC 27）'
+          : 'FC 27 Companion Enhancer · 🟠 未連線至 FC 27（等待登入或重連）';
+    }
+    if (this.drawer) {
+      const modeBadge = this.drawer.querySelector('.fc27e-mode-badge') as HTMLElement | null;
+      if (modeBadge) {
+        modeBadge.classList.toggle('is-mock', status !== 'live');
+        modeBadge.textContent =
+          status === 'live' ? 'LIVE EA' : status === 'sandbox' ? 'SANDBOX' : '未連線';
+      }
+    }
   }
 
   public setAutoRefreshTimings(timings: Partial<AutoRefreshTimings>): void {
@@ -207,6 +251,7 @@ export class AppUI {
     this.attachDragAndClick(fab);
     document.body.appendChild(fab);
     this.fab = fab;
+    this.applyConnectionStatusDom();
 
     const drawer = document.createElement('div');
     drawer.id = 'fc27e-drawer';
@@ -2217,7 +2262,9 @@ export class AppUI {
 
   private async renderDrawer(): Promise<void> {
     if (!this.drawer) return;
-    const isMock = this.deps.bridge.isMock;
+    const status = this.connectionStatus;
+    const modeLabel =
+      status === 'live' ? 'LIVE EA' : status === 'sandbox' ? 'SANDBOX' : '未連線';
 
     const tabs: { id: DrawerTab; label: string }[] = [
       { id: 'sbc', label: '一鍵 SBC' },
@@ -2232,7 +2279,7 @@ export class AppUI {
         <div class="fc27e-brand">
           <span>⚡ FC27 Enhancer</span>
           <span class="fc27e-version-tag" data-el="plugin-version">v${PLUGIN_VERSION}</span>
-          <span class="fc27e-mode-badge ${isMock ? 'is-mock' : ''}">${isMock ? 'SANDBOX' : 'LIVE EA'}</span>
+          <span class="fc27e-mode-badge ${status !== 'live' ? 'is-mock' : ''}">${modeLabel}</span>
         </div>
         <div class="fc27e-row">
           <button type="button" class="fc27e-btn fc27e-btn-sm" data-action="reload" title="熱重載插件">↻ 重載</button>
