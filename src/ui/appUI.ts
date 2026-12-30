@@ -272,27 +272,13 @@ export class AppUI {
         this.deps.priceService.applyPricesToItems(this.lastSolvePool);
       }
       this.redecorateVisibleCards();
-      if (this.isOpen && this.activeTab === 'pack') {
-        const activeEl = document.activeElement as HTMLElement | null;
-        const editingInput =
-          activeEl && (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA');
-        if (!editingInput) {
-          void this.renderDrawer();
-        }
-      }
+      this.updateExternalDataStatsDom();
     });
 
     this.unsubscribeMeta =
       this.deps.metaRatingService?.onUpdate((definitionId) => {
         this.redecorateCardsByDefId(definitionId);
-        if (this.isOpen && this.activeTab === 'pack') {
-          const activeEl = document.activeElement as HTMLElement | null;
-          const editingInput =
-            activeEl && (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA');
-          if (!editingInput) {
-            void this.renderDrawer();
-          }
-        }
+        this.updateExternalDataStatsDom();
       }) ?? null;
 
     this.keyHandler = (e: KeyboardEvent) => {
@@ -554,6 +540,7 @@ export class AppUI {
   }
 
   private handleInventoryProgress = (p: InventoryProgress): void => {
+    if (p.fromCache) return;
     const percentMap: Record<InventoryProgress['phase'], number | null> = {
       storage: 15,
       unassigned: 28,
@@ -594,8 +581,17 @@ export class AppUI {
       this.deps.bridge.hasWarmInventoryCache?.() || this.lastSolvePool.length > 0
     );
 
+    const syncLocalPoolFromSnapshot = (): boolean => {
+      const snap = this.deps.bridge.getCachedInventorySnapshot?.();
+      if (!snap) return false;
+      this.deps.priceService.applyPricesToItems(snap);
+      this.lastSolvePool = snap.slice();
+      this.lastPoolCount = snap.length;
+      return true;
+    };
+
     // Fast-path A: Known removed IDs (SBC submit / discard / list) when cache is already warm ->
-    // patch locally in 0ms without re-scanning Club, Storage, or Unassigned!
+    // patch locally in 0ms without re-scanning Club, Storage, Transfer, or Unassigned!
     if (
       (event.reason === 'sbc_submit' || event.reason === 'item_discard') &&
       event.removedIds &&
@@ -605,11 +601,13 @@ export class AppUI {
       const permanent = event.permanent !== false;
       const idSet = new Set(event.removedIds.filter((n) => Number.isFinite(n) && n > 0));
       this.deps.bridge.removeItemsFromCache?.(Array.from(idSet), permanent);
-      if (this.lastSolvePool.length > 0) {
-        this.lastSolvePool = this.lastSolvePool.filter((p) => !idSet.has(p.id));
-        this.lastPoolCount = this.lastSolvePool.length;
-      } else if (this.lastPoolCount !== null) {
-        this.lastPoolCount = Math.max(0, this.lastPoolCount - idSet.size);
+      if (!syncLocalPoolFromSnapshot()) {
+        if (this.lastSolvePool.length > 0) {
+          this.lastSolvePool = this.lastSolvePool.filter((p) => !idSet.has(p.id));
+          this.lastPoolCount = this.lastSolvePool.length;
+        } else if (this.lastPoolCount !== null) {
+          this.lastPoolCount = Math.max(0, this.lastPoolCount - idSet.size);
+        }
       }
       this.lastPoolRefreshAt = Date.now();
       this.poolStale = false;
@@ -654,7 +652,7 @@ export class AppUI {
       isWarm
     ) {
       this.deps.bridge.applyLocalMoveToCache?.(event.movedItems, event.moveDestination);
-      if (this.lastSolvePool.length > 0) {
+      if (!syncLocalPoolFromSnapshot() && this.lastSolvePool.length > 0) {
         const movedIds = new Set(event.movedItems.map((it) => it.id));
         const kept = this.lastSolvePool.filter((p) => !movedIds.has(p.id));
         if (event.moveDestination === 'club') {
@@ -664,6 +662,7 @@ export class AppUI {
               ...it,
               isStorage: false,
               isUnassigned: false,
+              isTransferList: false,
               isDuplicate: false,
             })),
           ];
@@ -674,6 +673,7 @@ export class AppUI {
               ...it,
               isStorage: true,
               isUnassigned: false,
+              isTransferList: false,
               isTradeable: false,
               sourceTag: 'STO' as const,
             })),
@@ -708,40 +708,54 @@ export class AppUI {
       return;
     }
 
-    // Scoped invalidation: pack_open only touches Unassigned; storage/transfer moves never nuke Club!
+    // Fast-path C: Pack open / objective claim / item redeem ONLY affects Unassigned ->
+    // silently mark Unassigned dirty without firing ANY background network scan or loading toast!
+    if (event.reason === 'pack_open') {
+      this.deps.bridge.invalidateCache?.(['unassigned']);
+      if (this.isOpen && this.activeTab === 'pack') {
+        const activeEl = document.activeElement as HTMLElement | null;
+        const editingInput =
+          activeEl && (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA');
+        if (!editingInput) {
+          void this.renderDrawer();
+        }
+      }
+      return;
+    }
+
+    // Safe scoped lazy invalidation: NEVER trigger unrequested background 45-page Club scans!
     if (event.removedIds && event.removedIds.length > 0) {
       this.deps.bridge.removeItemsFromCache?.(event.removedIds, event.permanent !== false);
     }
 
-    let scopesToInvalidate: Array<'club' | 'storage' | 'unassigned'>;
-    if (event.reason === 'pack_open') {
-      scopesToInvalidate = ['unassigned'];
+    let scopesToInvalidate: Array<'club' | 'storage' | 'unassigned' | 'transfer'>;
+    if (event.reason === 'sbc_submit') {
+      // Rare fallback when submitted player IDs couldn't be read pre-submit: mark stale lazily for next Solve
+      scopesToInvalidate = ['club', 'storage'];
     } else if (event.reason === 'item_move' && event.moveDestination === 'storage') {
       scopesToInvalidate = ['unassigned', 'storage'];
-    } else if (event.reason === 'item_move' && event.moveDestination === 'transfer') {
-      scopesToInvalidate = ['unassigned'];
+    } else if (event.reason === 'item_move' || event.reason === 'item_discard') {
+      // Never nuke all 45 pages of Club on an unrecognized move/discard shape; only mark lightweight scopes dirty
+      scopesToInvalidate = ['unassigned', 'transfer'];
     } else {
-      scopesToInvalidate = ['club', 'storage', 'unassigned'];
+      scopesToInvalidate = ['unassigned'];
     }
 
     this.deps.bridge.invalidateCache?.(scopesToInvalidate);
     if (scopesToInvalidate.includes('club') || scopesToInvalidate.includes('storage')) {
       this.poolStale = true;
       this.lastSolvePool = [];
+    } else {
+      syncLocalPoolFromSnapshot();
     }
 
-    if (event.reason === 'sbc_submit' && this.isOpen && this.activeTab === 'sbc') {
-      void this.renderDrawer();
-    }
-
-    // If user hasn't warmed the Club cache yet, don't start an unrequested 40-page Club scan in the background
-    if (!isWarm && event.reason !== 'pack_open') {
-      if (!this.busy && event.reason === 'sbc_submit') {
+    if (event.reason === 'sbc_submit') {
+      if (!this.busy) {
         const removedCount = event.removedIds?.length ?? 0;
         const msg =
           removedCount > 0
             ? `✅ SBC 已提交（已記錄消耗 ${removedCount} 張卡，待下次求解時同步）`
-            : '✅ SBC 已提交（待下次求解時讀取最新卡池）';
+            : '✅ SBC 已提交（已標記卡池待同步，下次求解時自動更新）';
         this.setLiveStatus({
           active: false,
           stage: 'done',
@@ -750,38 +764,10 @@ export class AppUI {
           resetTimer: true,
         });
       }
-      return;
-    }
-
-    if (!this.deps.settings.autoRefreshPool) {
-      const shortLabel = event.label.replace(/，正在自動刷新卡池\.\.\.$/, '');
-      if (!this.busy) {
-        this.setLiveStatus({
-          active: false,
-          stage: 'done',
-          message: `${shortLabel}，已標記局部更新（下次使用時自動讀取）`,
-          percent: 100,
-          resetTimer: true,
-        });
+      if (this.isOpen && this.activeTab === 'sbc') {
+        void this.renderDrawer();
       }
-      return;
     }
-
-    if (!this.busy) {
-      const lightLabel =
-        event.reason === 'pack_open'
-          ? '開包完成，正在更新未分配區（保留球會快取）...'
-          : event.label;
-      this.setLiveStatus({
-        active: true,
-        stage: 'pool',
-        message: lightLabel,
-        percent: null,
-        resetTimer: true,
-      });
-    }
-
-    this.scheduleAutoRefresh(event);
   }
 
   private scheduleAutoRefresh(event: PoolMutationEvent): void {
@@ -940,6 +926,68 @@ export class AppUI {
     const items = await this.deps.bridge.getAllInventory(onProgress, forceRefresh);
     this.deps.priceService.applyPricesToItems(items);
     return items;
+  }
+
+  /**
+   * Zero-network inventory getter for non-destructive tabs (Locks / Fodder):
+   * immediately reuses warm local Club+Storage snapshot (or lastSolvePool) without hitting EA.
+   * Only scans EA if cache is cold or explicitly marked stale.
+   */
+  private async getWarmOrFetchInventory(
+    onProgress?: (progress: InventoryProgress) => void
+  ): Promise<NormalizedPlayerItem[]> {
+    if (!this.poolStale) {
+      const snap = this.deps.bridge.getCachedInventorySnapshot?.();
+      if (snap) {
+        this.deps.priceService.applyPricesToItems(snap);
+        this.lastSolvePool = snap.slice();
+        this.lastPoolCount = snap.length;
+        return snap;
+      }
+      if (this.lastSolvePool.length > 0) {
+        this.deps.priceService.applyPricesToItems(this.lastSolvePool);
+        return this.lastSolvePool.slice();
+      }
+    }
+    const items = await this.fetchEnrichedInventory(onProgress, false);
+    this.lastPoolCount = items.length;
+    this.lastPoolRefreshAt = Date.now();
+    this.poolStale = false;
+    this.lastSolvePool = items.slice();
+    return items;
+  }
+
+  private formatExternalDataStatsHtml(): string {
+    const r2Stats = this.deps.priceService.getR2Stats();
+    const metaStats = this.deps.metaRatingService?.getStats() ?? {
+      cachedCount: 0,
+      negativeCount: 0,
+      pendingCount: 0,
+      draining: false,
+    };
+    const r2AgeMin =
+      r2Stats.updatedAt > 0
+        ? Math.max(0, Math.round((Date.now() - r2Stats.updatedAt) / 60_000))
+        : null;
+    const r2StatusText = r2Stats.syncing
+      ? '同步中...'
+      : r2Stats.loadedCount > 0
+      ? `已載入 ${r2Stats.loadedCount.toLocaleString()} 張（${
+          r2Stats.platform === 'pc' ? 'PC' : 'PS5/Console'
+        }${r2AgeMin !== null ? ` · ${r2AgeMin === 0 ? '剛剛' : `${r2AgeMin} 分鐘前`}` : ''}）`
+      : '尚未同步（使用本地肥料估值）';
+    const metaStatusText = `已快取 ${metaStats.cachedCount.toLocaleString()} 張（7 日有效${
+      metaStats.pendingCount > 0 ? ` · 抓取中 ${metaStats.pendingCount}` : ''
+    }）`;
+    return `<div>💰 FUT.GG 市價：<strong>${r2StatusText}</strong></div><div>🏅 EasySBC 評分：<strong>${metaStatusText}</strong></div>`;
+  }
+
+  private updateExternalDataStatsDom(): void {
+    if (!this.isOpen || this.activeTab !== 'pack' || !this.drawer) return;
+    const el = this.drawer.querySelector('[data-el="ext-data-stats"]') as HTMLElement | null;
+    if (el) {
+      el.innerHTML = this.formatExternalDataStatsHtml();
+    }
   }
 
   public decorateCard(rootEl: HTMLElement, item: NormalizedPlayerItem): void {
@@ -1202,26 +1250,21 @@ export class AppUI {
       return null;
     }
 
-    const externalPitchCleared =
-      challenge.kind === 'traditional' &&
-      this.solvedChallengeId === challenge.id &&
-      Boolean(this.lastTradResult?.squad.some(Boolean)) &&
-      challenge.existingPlayers.every((p) => p === null);
-    const mustForceFull = externalPitchCleared;
-    const isWarm = Boolean(this.deps.bridge.hasWarmInventoryCache?.());
-    const usedWarmCache = isWarm && !mustForceFull && !this.poolStale;
+    const isCoreWarm = Boolean(this.deps.bridge.hasWarmInventoryCache?.()) && !this.poolStale;
+    const isAllWarm =
+      Boolean(this.deps.bridge.hasAllInventoryScopesWarm?.()) && !this.poolStale;
 
     this.cancelPendingAutoRefresh();
     this.busy = true;
     this.setLiveStatus({
       active: true,
-      stage: 'pool',
-      message: mustForceFull
-        ? '偵測到陣容已被清空，正在強制重新讀取最新球會與倉庫...'
-        : usedWarmCache
+      stage: isAllWarm ? 'solve' : 'pool',
+      message: isAllWarm
         ? '⚡ 使用本地快取（免重讀卡池），準備計算 SBC 方案...'
-        : '正在讀取球會、SBC 倉庫及未分配卡池...',
-      percent: 5,
+        : isCoreWarm
+        ? '⚡ 沿用球會與倉庫快取，僅快速同步未分配／轉會區...'
+        : '正在讀取球會、SBC 倉庫及轉會名單...',
+      percent: isAllWarm ? 10 : 5,
       resetTimer: true,
     });
 
@@ -1229,8 +1272,9 @@ export class AppUI {
       const activeIds = await this.deps.bridge.getActiveSquadPlayerIds();
       const inventory = await this.fetchEnrichedInventory(
         this.handleInventoryProgress,
-        mustForceFull
+        false
       );
+      const usedWarmCache = isCoreWarm;
       this.lastPoolCount = inventory.length;
       this.lastPoolRefreshAt = Date.now();
       this.poolStale = false;
@@ -1579,7 +1623,16 @@ export class AppUI {
         await this.deps.bridge.syncMainView?.({
           movedDestinations: ['transfer', 'club'],
           movedIds,
+          skipUnassignedFallback: true,
         });
+        const snap = this.deps.bridge.getCachedInventorySnapshot?.();
+        if (snap) {
+          this.deps.priceService.applyPricesToItems(snap);
+          this.lastSolvePool = snap.slice();
+          this.lastPoolCount = snap.length;
+          this.lastPoolRefreshAt = Date.now();
+          this.poolStale = false;
+        }
       }
 
       const msg =
@@ -2127,12 +2180,12 @@ export class AppUI {
             if (statusEl) statusEl.textContent = this.statusText;
           },
           async (batch) => {
-            // moveItem/moveItemsBatch already patched Club/Storage caches locally; only refresh Unassigned!
-            this.deps.bridge.invalidateCache?.(['unassigned']);
+            // moveItem/moveItemsBatch already patched Unassigned/Club/Storage/Transfer caches locally!
             liveSyncedBatches += 1;
             await this.deps.bridge.syncMainView?.({
               movedDestinations: [batch.destination],
               movedIds: batch.movedIds,
+              skipUnassignedFallback: true,
             });
           }
         );
@@ -2151,11 +2204,11 @@ export class AppUI {
           nonPlayerMoved = nonRes.movedCount ?? 0;
           nonPlayerIds = nonRes.movedIds ?? [];
           if (nonPlayerMoved > 0) {
-            this.deps.bridge.invalidateCache?.(['unassigned']);
             liveSyncedBatches += 1;
             await this.deps.bridge.syncMainView?.({
               movedDestinations: ['club'],
               movedIds: nonPlayerIds,
+              skipUnassignedFallback: true,
             });
           }
         } catch {
@@ -2183,8 +2236,6 @@ export class AppUI {
       }
 
       if (grandMoved > 0) {
-        this.deps.bridge.invalidateCache?.(['unassigned']);
-
         if (liveSyncedBatches === 0) {
           const movedDestinations: Array<'club' | 'storage' | 'transfer'> = [];
           if (summary.movedToStorage > 0) movedDestinations.push('storage');
@@ -2200,15 +2251,17 @@ export class AppUI {
           await this.deps.bridge.syncMainView?.({
             movedDestinations,
             movedIds: [...summary.movedIds, ...nonPlayerIds],
+            skipUnassignedFallback: true,
           });
         }
 
-        // Only update local counts from warm patched cache (0 Club pages, 0 Storage pages!)
-        if (this.deps.settings.autoRefreshPool && this.deps.bridge.hasWarmInventoryCache?.()) {
-          const refreshed = await this.fetchEnrichedInventory(undefined, false);
-          this.lastPoolCount = refreshed.length;
+        // Update local counts purely from warm patched cache (0 network requests!)
+        const snap = this.deps.bridge.getCachedInventorySnapshot?.();
+        if (snap) {
+          this.deps.priceService.applyPricesToItems(snap);
+          this.lastPoolCount = snap.length;
           this.lastPoolRefreshAt = Date.now();
-          this.lastSolvePool = refreshed.slice();
+          this.lastSolvePool = snap.slice();
           this.poolStale = false;
         }
 
@@ -3056,11 +3109,11 @@ export class AppUI {
   }
 
   private async renderLocksTab(body: HTMLDivElement): Promise<void> {
-    if (!body.querySelector('[data-el="lock-search"]') && !this.deps.bridge.hasWarmInventoryCache?.()) {
+    if (!body.querySelector('[data-el="lock-search"]') && !this.deps.bridge.hasWarmInventoryCache?.() && this.lastSolvePool.length === 0) {
       body.innerHTML = `<div class="fc27e-card"><div class="fc27e-live-status-main"><span class="fc27e-spinner"></span><span>正在讀取球會與倉庫卡池...</span></div></div>`;
     }
     const [inventory, activeIds] = await Promise.all([
-      this.fetchEnrichedInventory(this.handleInventoryProgress),
+      this.getWarmOrFetchInventory(this.handleInventoryProgress),
       this.deps.bridge.getActiveSquadPlayerIds(),
     ]);
     const p = this.deps.settings.protection;
@@ -3091,6 +3144,10 @@ export class AppUI {
 
     const listEl = body.querySelector('[data-el="lock-list"]') as HTMLDivElement;
     const renderLockList = () => {
+      const titleEl = body.querySelector('[data-el="lock-count-title"]');
+      if (titleEl) {
+        titleEl.textContent = `手動鎖定名單 (${this.deps.lockManager.getStats().itemCount})`;
+      }
       const query = this.lockSearch.trim().toLowerCase();
       const filtered = inventory
         .filter(
@@ -3170,7 +3227,7 @@ export class AppUI {
           this.deps.settings.protection[key] = (input as HTMLInputElement).checked;
         }
         this.persistSettings();
-        void this.renderDrawer();
+        renderLockList();
       });
     });
     body.querySelector('[data-el="clear-locks"]')?.addEventListener('click', () => {
@@ -3185,11 +3242,11 @@ export class AppUI {
   }
 
   private async renderFodderTab(body: HTMLDivElement): Promise<void> {
-    if (!this.deps.bridge.hasWarmInventoryCache?.()) {
+    if (!this.deps.bridge.hasWarmInventoryCache?.() && this.lastSolvePool.length === 0) {
       body.innerHTML = `<div class="fc27e-card"><div class="fc27e-live-status-main"><span class="fc27e-spinner"></span><span>正在讀取卡池並統計各 OVR 肥料庫存...</span></div></div>`;
     }
     const [inventory, activeIds] = await Promise.all([
-      this.fetchEnrichedInventory(this.handleInventoryProgress),
+      this.getWarmOrFetchInventory(this.handleInventoryProgress),
       this.deps.bridge.getActiveSquadPlayerIds(),
     ]);
 
@@ -3307,42 +3364,48 @@ export class AppUI {
   }
 
   private async renderPackAndSettingsTab(body: HTMLDivElement): Promise<void> {
-    const [unassigned, cap, transferIdle] = await Promise.all([
-      this.deps.bridge.getUnassignedPlayers(undefined, true),
-      this.deps.bridge.getStorageCapacity(),
-      this.deps.bridge.getTransferPlayers(false).catch(() => [] as NormalizedPlayerItem[]),
-    ]);
-    const s = this.deps.settings;
-    const r2Stats = this.deps.priceService.getR2Stats();
-    const metaStats = this.deps.metaRatingService?.getStats() ?? {
-      cachedCount: 0,
-      negativeCount: 0,
-      pendingCount: 0,
-      draining: false,
+    // Strictly zero-network render: read cached counts from memory so opening Settings never triggers EA scans!
+    const counts = this.deps.bridge.getCachedScopeCounts?.() ?? {
+      club: null,
+      storage: null,
+      storageMax: 100,
+      unassigned: null,
+      unassignedDuplicates: null,
+      transferIdle: null,
+      clubAgeMs: null,
     };
-    const r2AgeMin =
-      r2Stats.updatedAt > 0
-        ? Math.max(0, Math.round((Date.now() - r2Stats.updatedAt) / 60_000))
-        : null;
-    const r2StatusText = r2Stats.syncing
-      ? '同步中...'
-      : r2Stats.loadedCount > 0
-      ? `已載入 ${r2Stats.loadedCount.toLocaleString()} 張（${
-          r2Stats.platform === 'pc' ? 'PC' : 'PS5/Console'
-        }${r2AgeMin !== null ? ` · ${r2AgeMin === 0 ? '剛剛' : `${r2AgeMin} 分鐘前`}` : ''}）`
-      : '尚未同步（使用本地肥料估值）';
-    const metaStatusText = `已快取 ${metaStats.cachedCount.toLocaleString()} 張（7 日有效${
-      metaStats.pendingCount > 0 ? ` · 抓取中 ${metaStats.pendingCount}` : ''
-    }）`;
+    const s = this.deps.settings;
+    const storageChip =
+      counts.storage !== null ? `倉庫 ${counts.storage}/${counts.storageMax}` : '倉庫 待讀取';
+    const unassignedText =
+      counts.unassigned !== null
+        ? `未分配球員：<strong>${counts.unassigned}</strong> 張（重複卡 ${counts.unassignedDuplicates ?? 0} 張）`
+        : '未分配球員：<strong>待讀取</strong>（按整理時自動讀取）';
+    const transferText =
+      counts.transferIdle !== null
+        ? `轉會名單未掛牌：<strong>${counts.transferIdle}</strong> 張`
+        : '轉會名單：待讀取';
+    const clubAgeMin =
+      counts.clubAgeMs !== null ? Math.max(0, Math.round(counts.clubAgeMs / 60_000)) : null;
+    const clubCacheText =
+      counts.club !== null
+        ? `球會快取：<strong>${counts.club}</strong> 張（${
+            clubAgeMin === 0 ? '剛剛' : `${clubAgeMin} 分鐘前`
+          }，3 小時內免重讀）`
+        : '球會快取：尚未掃描（首次求解 SBC 時自動讀取）';
 
     body.innerHTML = `
       <div class="fc27e-card">
         <div class="fc27e-card-title">
           <span>開包重複卡 & 轉會名單整理</span>
-          <span class="fc27e-chip">倉庫 ${cap.used}/${cap.max}</span>
+          <span class="fc27e-chip">${storageChip}</span>
         </div>
-        <div style="font-size:12px;color:#cbd5e1;margin-bottom:8px;">
-          未分配球員：<strong>${unassigned.length}</strong> 張（重複卡 ${unassigned.filter((i) => i.isDuplicate).length} 張）· 轉會名單未掛牌：<strong>${transferIdle.length}</strong> 張
+        <div style="font-size:12px;color:#cbd5e1;margin-bottom:4px;">
+          ${unassignedText} · ${transferText}
+        </div>
+        <div style="font-size:11px;color:#94a3b8;margin-bottom:8px;display:flex;justify-content:space-between;align-items:center;gap:6px;">
+          <span>${clubCacheText}</span>
+          <button type="button" class="fc27e-btn fc27e-btn-sm" data-el="btn-refresh-pool-pack" title="手動完整重新讀取球會、SBC 倉庫、轉會名單與未分配">↻ 刷新卡池</button>
         </div>
         <div class="fc27e-row" style="margin-bottom:6px;">
           <button type="button" class="fc27e-btn fc27e-btn-primary" data-el="btn-dup-storage">📦 重複卡送入 SBC 倉庫</button>
@@ -3372,8 +3435,7 @@ export class AppUI {
           <button type="button" class="fc27e-seg-btn ${s.pricePlatform === 'pc' ? 'is-active' : ''}" data-price-platform="pc">💻 PC</button>
         </div>
         <div style="font-size:11px;color:#cbd5e1;line-height:1.5;margin-bottom:8px;" data-el="ext-data-stats">
-          <div>💰 FUT.GG 市價：<strong>${r2StatusText}</strong></div>
-          <div>🏅 EasySBC 評分：<strong>${metaStatusText}</strong></div>
+          ${this.formatExternalDataStatsHtml()}
         </div>
         <div class="fc27e-row">
           <button type="button" class="fc27e-btn fc27e-btn-primary fc27e-btn-sm" data-el="btn-sync-r2">💰 立即刷新 FUT.GG 市價</button>
@@ -3384,7 +3446,7 @@ export class AppUI {
         <div class="fc27e-card-title"><span>顯示與安全設定（防 Softban）</span></div>
         <label class="fc27e-toggle-row"><span>SBC 最優解優先使用轉會名單閒置球員（釋放名單位）</span><input type="checkbox" data-s="preferTransferList" ${s.preferTransferList ? 'checked' : ''} /></label>
         <label class="fc27e-toggle-row"><span>優先消耗重複卡與 SBC 倉庫</span><input type="checkbox" data-s="preferStorageAndDuplicates" ${s.preferStorageAndDuplicates ? 'checked' : ''} /></label>
-        <label class="fc27e-toggle-row"><span>SBC／開包／搬卡後自動增量同步（免重讀球會）</span><input type="checkbox" data-s="autoRefreshPool" ${s.autoRefreshPool ? 'checked' : ''} /></label>
+        <label class="fc27e-toggle-row"><span>SBC／搬卡／棄置時即時同步本地快取（免背景重掃球會）</span><input type="checkbox" data-s="autoRefreshPool" ${s.autoRefreshPool ? 'checked' : ''} /></label>
         <label class="fc27e-toggle-row"><span>顯示卡面徽章 / 價格及 SBC 評級標籤</span><input type="checkbox" data-s="showCardBadges" ${s.showCardBadges ? 'checked' : ''} /></label>
         <label class="fc27e-toggle-row"><span>啟用鍵盤快捷鍵（Alt+S / T / D / P）</span><input type="checkbox" data-s="enableKeyboardShortcuts" ${s.enableKeyboardShortcuts ? 'checked' : ''} /></label>
         <div class="fc27e-toggle-row">
@@ -3422,6 +3484,9 @@ export class AppUI {
       </div>
     `;
 
+    body.querySelector('[data-el="btn-refresh-pool-pack"]')?.addEventListener('click', () => {
+      void this.handleManualRefreshPool();
+    });
     body.querySelector('[data-el="btn-dup-storage"]')?.addEventListener('click', () => {
       void this.handleOrganizeUnassigned('duplicates_to_storage');
     });

@@ -2875,6 +2875,135 @@ test('v1.4.3 Pack Animation Skip hooks UTPackAnimationView & Controller idempote
   }
 });
 
+test('v1.4.4 Zero-network snapshots, redeem/swapDuplicate Club safety, SBC reward ID protection, and skipUnassignedFallback', async () => {
+  const origWindow = (globalThis as Record<string, unknown>).window;
+  let clubCalls = 0;
+  let storageCalls = 0;
+  let unassignedCalls = 0;
+  let transferCalls = 0;
+
+  const makeObs = (res: any) => ({
+    observe(_tok: any, cb: (sender: any, response: any) => void) {
+      cb(null, res);
+    },
+    unobserve() {},
+  });
+
+  const clubRaw = [
+    { id: 101, definitionId: 9101, rating: 85, tradable: false, isPlayer: () => true, _staticData: { name: 'Club Old Copy' } },
+    { id: 102, definitionId: 9102, rating: 84, tradable: true, isPlayer: () => true, _staticData: { name: 'Club Keeper' } },
+  ];
+  const storageRaw = [
+    { id: 201, definitionId: 9201, rating: 86, tradable: false, isPlayer: () => true, _staticData: { name: 'Storage 86' } },
+  ];
+  const unassignedRaw = [
+    { id: 301, definitionId: 9101, rating: 85, tradable: true, isDuplicate: () => true, isPlayer: () => true, _staticData: { name: 'Club New Swapped Copy' } },
+  ];
+  const transferRaw = [
+    { id: 401, definitionId: 9401, rating: 83, tradable: true, isPlayer: () => true, _staticData: { name: 'TL Idle 83' } },
+  ];
+
+  const fakeWin: any = {
+    ItemPile: { TRANSFER: 5, PURCHASED: 6, CLUB: 7, STORAGE: 11 },
+    UTSearchCriteriaDTO: class {},
+    services: {
+      Club: {
+        search: () => {
+          clubCalls += 1;
+          return makeObs({ success: true, response: { items: clubRaw, retrievedAll: true } });
+        },
+      },
+      Item: {
+        searchStorageItems: () => {
+          storageCalls += 1;
+          return makeObs({ success: true, response: { items: storageRaw, retrievedAll: true } });
+        },
+        requestUnassignedItems: () => {
+          unassignedCalls += 1;
+          return makeObs({ success: true, response: { items: unassignedRaw } });
+        },
+        requestTransferItems: () => {
+          transferCalls += 1;
+          return makeObs({ success: true, response: { items: transferRaw } });
+        },
+        move: () => makeObs({ success: true }),
+        swapDuplicateWithClub: () => makeObs({ success: true }),
+        redeem: () => makeObs({ success: true }),
+        discard: () => makeObs({ success: true }),
+        list: () => makeObs({ success: true }),
+      },
+      SBC: {
+        submitChallenge: () => makeObs({ success: true }),
+      },
+    },
+  };
+
+  (globalThis as Record<string, unknown>).window = fakeWin;
+  try {
+    const events: PoolMutationEvent[] = [];
+    installEAPrototypeHooks({
+      current: {
+        onRenderCard: () => {},
+        onSBCPanelReady: () => {},
+        onPoolMutated: (ev) => events.push(ev),
+      },
+    });
+
+    const bridge = new RealEABridge();
+    // Before first scan: snapshot is null and scope counts are null (0 network calls!)
+    assert.equal(bridge.getCachedInventorySnapshot(), null);
+    assert.equal(bridge.getCachedScopeCounts().club, null);
+    assert.equal(clubCalls, 0);
+
+    // Warm once
+    await bridge.getAllInventory();
+    assert.equal(clubCalls, 1);
+    assert.equal(storageCalls, 1);
+    assert.equal(unassignedCalls, 1);
+    assert.equal(transferCalls, 1);
+    assert.equal(bridge.hasAllInventoryScopesWarm(), true);
+
+    // Pack open invalidates ONLY unassigned -> getCachedInventorySnapshot & getCachedScopeCounts still work with 0 network calls!
+    bridge.invalidateCache(['unassigned']);
+    assert.equal(bridge.hasWarmInventoryCache(), true);
+    assert.equal(bridge.hasAllInventoryScopesWarm(), false);
+    const snap = bridge.getCachedInventorySnapshot();
+    assert.ok(snap && snap.length === 4); // 2 club + 1 storage + 1 transfer
+    const counts = bridge.getCachedScopeCounts();
+    assert.equal(counts.club, 2);
+    assert.equal(counts.storage, 1);
+    assert.equal(counts.unassigned, null);
+    assert.equal(counts.transferIdle, 1);
+    assert.equal(clubCalls, 1);
+    assert.equal(unassignedCalls, 1);
+
+    // services.Item.redeem emits pack_open (NOT item_move that nukes Club!)
+    fakeWin.services.Item.redeem({ id: 9999, type: 'coins' });
+    const redeemEv = events.at(-1);
+    assert.equal(redeemEv?.reason, 'pack_open');
+
+    // services.Item.swapDuplicateWithClub emits item_move with moveDestination='club' and dedupes Club by definitionId locally!
+    fakeWin.services.Item.swapDuplicateWithClub(unassignedRaw[0]);
+    const swapEv = events.at(-1);
+    assert.equal(swapEv?.reason, 'item_move');
+    assert.equal(swapEv?.moveDestination, 'club');
+    assert.equal(swapEv?.movedItems?.[0]?.id, 301);
+    bridge.applyLocalMoveToCache(swapEv!.movedItems!, 'club');
+    const afterSwap = bridge.getCachedInventorySnapshot()!;
+    assert.equal(afterSwap.some((p) => p.id === 301 && !p.isUnassigned), true, 'New swapped copy must enter Club');
+    assert.equal(afterSwap.some((p) => p.id === 101), false, 'Old duplicate Club copy with same definitionId must be replaced');
+    assert.equal(clubCalls, 1, 'swapDuplicateWithClub must use 0 extra Club rescans');
+
+    // syncMainView with skipUnassignedFallback: true must NOT hit requestUnassignedItems()
+    const beforeSyncUnassigned = unassignedCalls;
+    await bridge.syncMainView({ movedDestinations: ['transfer', 'club'], movedIds: [401], skipUnassignedFallback: true });
+    assert.equal(unassignedCalls, beforeSyncUnassigned, 'skipUnassignedFallback must prevent extra requestUnassignedItems calls');
+  } finally {
+    if (origWindow === undefined) delete (globalThis as Record<string, unknown>).window;
+    else (globalThis as Record<string, unknown>).window = origWindow;
+  }
+});
+
 
 
 

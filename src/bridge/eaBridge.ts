@@ -1,6 +1,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { normalizePositionCode } from '../core/eaMath';
 import type {
+  CachedScopeCounts,
   CardQuality,
   CardSourceTag,
   CompanionBridge,
@@ -21,10 +22,10 @@ import type {
 import { getPageWindow } from '../utils/env';
 
 const BATCH_SIZE = 91;
-const CLUB_CACHE_TTL_MS = 30 * 60_000; // 30-minute Club cache (incrementally patched on mutations)
-const STORAGE_CACHE_TTL_MS = 15 * 60_000; // 15-minute SBC Storage cache
-const UNASSIGNED_CACHE_TTL_MS = 3 * 60_000; // 3-minute Unassigned cache (invalidated immediately on pack open/move)
-const TRANSFER_CACHE_TTL_MS = 3 * 60_000; // 3-minute Transfer List cache (patched on moves/listings)
+const CLUB_CACHE_TTL_MS = 180 * 60_000; // 3-hour Club session cache (incrementally patched on SBC/moves/discards)
+const STORAGE_CACHE_TTL_MS = 180 * 60_000; // 3-hour SBC Storage session cache (incrementally patched)
+const UNASSIGNED_CACHE_TTL_MS = 30 * 60_000; // 30-minute Unassigned cache (silently invalidated on pack open, patched on moves)
+const TRANSFER_CACHE_TTL_MS = 20 * 60_000; // 20-minute Transfer List cache (patched on moves/listings/SBC)
 const STOP_STATUS_CODES = new Set([401, 426, 429, 458, 512, 521]);
 
 const sleep = (ms: number) =>
@@ -931,6 +932,67 @@ export class RealEABridge implements CompanionBridge {
     );
   }
 
+  public hasAllInventoryScopesWarm(): boolean {
+    const now = Date.now();
+    return Boolean(
+      this.clubCache &&
+        now - this.clubCache.fetchedAt < CLUB_CACHE_TTL_MS &&
+        this.storageCache &&
+        now - this.storageCache.fetchedAt < STORAGE_CACHE_TTL_MS &&
+        this.unassignedCache &&
+        now - this.unassignedCache.fetchedAt < UNASSIGNED_CACHE_TTL_MS &&
+        this.transferCache &&
+        now - this.transferCache.fetchedAt < TRANSFER_CACHE_TTL_MS
+    );
+  }
+
+  /**
+   * Returns a merged inventory snapshot purely from warm in-memory caches (0 network calls).
+   * Available whenever Club & Storage caches are warm, even if Unassigned or Transfer was invalidated.
+   */
+  public getCachedInventorySnapshot(): NormalizedPlayerItem[] | null {
+    if (!this.hasWarmInventoryCache() || !this.clubCache || !this.storageCache) {
+      return null;
+    }
+    const now = Date.now();
+    const unassignedItems =
+      this.unassignedCache && now - this.unassignedCache.fetchedAt < UNASSIGNED_CACHE_TTL_MS
+        ? this.unassignedCache.items
+        : [];
+    const transferItems =
+      this.transferCache && now - this.transferCache.fetchedAt < TRANSFER_CACHE_TTL_MS
+        ? this.transferCache.items
+        : [];
+    return mergeInventoryWithTransferList(
+      this.storageCache.items,
+      unassignedItems,
+      this.clubCache.items,
+      transferItems,
+      this.consumedItemIds
+    );
+  }
+
+  public getCachedScopeCounts(): CachedScopeCounts {
+    const now = Date.now();
+    const liveCount = (cache: { items: NormalizedPlayerItem[]; fetchedAt: number } | null, ttl: number) => {
+      if (!cache || now - cache.fetchedAt >= ttl) return null;
+      return cache.items.filter((p) => !this.consumedItemIds.has(p.id));
+    };
+    const club = liveCount(this.clubCache, CLUB_CACHE_TTL_MS);
+    const storage = liveCount(this.storageCache, STORAGE_CACHE_TTL_MS);
+    const unassigned = liveCount(this.unassignedCache, UNASSIGNED_CACHE_TTL_MS);
+    const transfer = liveCount(this.transferCache, TRANSFER_CACHE_TTL_MS);
+    return {
+      club: club ? club.length : null,
+      storage: storage ? storage.length : null,
+      storageMax: 100,
+      unassigned: unassigned ? unassigned.length : null,
+      unassignedDuplicates: unassigned ? unassigned.filter((i) => i.isDuplicate).length : null,
+      transferIdle: transfer ? transfer.length : null,
+      clubAgeMs: club && this.clubCache ? Math.max(0, now - this.clubCache.fetchedAt) : null,
+    };
+  }
+
   public invalidateCache(scopes?: InventoryCacheScope[]): void {
     const target = scopes && scopes.length > 0 ? new Set(scopes) : null;
     const all = !target;
@@ -1014,11 +1076,18 @@ export class RealEABridge implements CompanionBridge {
       this.unassignedCache = {
         ...this.unassignedCache,
         items: this.unassignedCache.items.filter((p) => !idSet.has(p.id)),
+        fetchedAt: Date.now(),
       };
     }
     if (this.clubCache) {
-      const remaining = this.clubCache.items.filter((p) => !idSet.has(p.id));
       if (destination === 'club') {
+        // EA Club holds at most 1 non-loan copy per definitionId (covers swapDuplicateWithClub cleanly)
+        const incomingNonLoanDefs = new Set(
+          valid.filter((it) => it.loans < 0 && it.definitionId > 0).map((it) => it.definitionId)
+        );
+        const remaining = this.clubCache.items.filter(
+          (p) => !idSet.has(p.id) && !(p.loans < 0 && incomingNonLoanDefs.has(p.definitionId))
+        );
         const movedToClub = valid.map<NormalizedPlayerItem>((it) => ({
           ...it,
           isStorage: false,
@@ -1037,6 +1106,7 @@ export class RealEABridge implements CompanionBridge {
           fetchedAt: Date.now(),
         };
       } else {
+        const remaining = this.clubCache.items.filter((p) => !idSet.has(p.id));
         this.clubCache = { ...this.clubCache, items: remaining };
       }
     }
@@ -1672,7 +1742,13 @@ export class RealEABridge implements CompanionBridge {
     while (formation.length < 11) formation.push('CM');
 
     const existingPlayers = rawPlayers.map((slot) => {
-      const it = safeCall(slot, 'getItem') ?? slot?._item ?? slot?.item;
+      const it =
+        safeCall(slot, 'getItem') ??
+        slot?._item ??
+        slot?.item ??
+        (slot && Number(slot.id ?? 0) > 0 && Number(slot.definitionId ?? slot.resourceId ?? 0) > 0
+          ? slot
+          : null);
       return it && Number(it.id ?? 0) > 0 ? normalizeEAItem(it) : null;
     });
     while (existingPlayers.length < 11) existingPlayers.push(null);
@@ -1840,6 +1916,7 @@ export class RealEABridge implements CompanionBridge {
         void this.syncMainView({
           movedDestinations: ['transfer', 'club'],
           movedIds: tlMove.movedIds,
+          skipUnassignedFallback: true,
         });
       }
       return {
@@ -1895,6 +1972,7 @@ export class RealEABridge implements CompanionBridge {
           void this.syncMainView({
             movedDestinations: ['transfer', 'club'],
             movedIds: tlMove.movedIds,
+            skipUnassignedFallback: true,
           });
         }
         return {
@@ -1919,6 +1997,7 @@ export class RealEABridge implements CompanionBridge {
           await this.syncMainView({
             movedDestinations: tlMove.movedCount > 0 ? ['transfer', 'storage', 'club'] : ['storage', 'club'],
             movedIds: itemIds,
+            skipUnassignedFallback: true,
           });
           const newScore = Number(res?.response?.currentScore ?? challenge.currentScore);
           return {
@@ -2204,6 +2283,7 @@ export class RealEABridge implements CompanionBridge {
       movedDestinations?: Array<'club' | 'storage' | 'transfer'>;
       movedIds?: number[];
       sbcRefresh?: boolean;
+      skipUnassignedFallback?: boolean;
     } = {}
   ): Promise<void> {
     const pw = getPageWindow();
@@ -2349,7 +2429,7 @@ export class RealEABridge implements CompanionBridge {
     }
 
     // Refresh EA's background unassigned pile + Home hub unassigned tile count when not on Unassigned screen
-    if (!refreshedUnassigned && pw.services?.Item?.requestUnassignedItems) {
+    if (!options.skipUnassignedFallback && !refreshedUnassigned && pw.services?.Item?.requestUnassignedItems) {
       try {
         const res = await observeAsPromise(pw.services.Item.requestUnassignedItems());
         const remaining = Array.isArray(res?.response?.items) ? res.response.items.length : null;
@@ -3513,6 +3593,8 @@ export function installEAPrototypeHooks(handlersRef: { current: CardHookHandlers
             if (first.id !== undefined || first.challengeId !== undefined) {
               challengeId = String(first.id ?? first.challengeId);
             }
+          } else if (typeof first === 'number' || (typeof first === 'string' && first.trim())) {
+            challengeId = String(first).trim();
           }
           clearPendingSBCSubmit(pw);
           const directIds = extractSubmittedPlayerIds(args);
@@ -3595,9 +3677,14 @@ export function installEAPrototypeHooks(handlersRef: { current: CardHookHandlers
         const res = orig.apply(this, args);
         attachSuccessObserver(res, () => {
           try {
+            pw.__FC27E_LAST_PROTO_MUTATION__ = {
+              reason: 'pack_open',
+              at: Date.now(),
+              ids: new Set(),
+            };
             pw.__FC27E_HOOK_HANDLERS__?.current?.onPoolMutated?.({
               reason: 'pack_open',
-              label: '開包完成，正在自動刷新卡池...',
+              label: '開包完成，已標記未分配區更新',
             });
           } catch {
             // ignore
@@ -3626,9 +3713,14 @@ export function installEAPrototypeHooks(handlersRef: { current: CardHookHandlers
         const res = orig.apply(this, args);
         attachSuccessObserver(res, () => {
           try {
+            pw.__FC27E_LAST_PROTO_MUTATION__ = {
+              reason: 'pack_open',
+              at: Date.now(),
+              ids: new Set(),
+            };
             pw.__FC27E_HOOK_HANDLERS__?.current?.onPoolMutated?.({
               reason: 'pack_open',
-              label: '開包完成，正在自動刷新卡池...',
+              label: '開包完成，已標記未分配區更新',
             });
           } catch {
             // ignore
@@ -3647,9 +3739,14 @@ export function installEAPrototypeHooks(handlersRef: { current: CardHookHandlers
         const res = orig.apply(this, args);
         attachSuccessObserver(res, () => {
           try {
+            pw.__FC27E_LAST_PROTO_MUTATION__ = {
+              reason: 'pack_open',
+              at: Date.now(),
+              ids: new Set(),
+            };
             pw.__FC27E_HOOK_HANDLERS__?.current?.onPoolMutated?.({
               reason: 'pack_open',
-              label: '獎勵已領取，正在自動刷新卡池...',
+              label: '獎勵已領取，已標記未分配區更新',
             });
           } catch {
             // ignore
@@ -3672,9 +3769,14 @@ export function installEAPrototypeHooks(handlersRef: { current: CardHookHandlers
         const res = orig.apply(this, args);
         attachSuccessObserver(res, () => {
           try {
+            pw.__FC27E_LAST_PROTO_MUTATION__ = {
+              reason: 'pack_open',
+              at: Date.now(),
+              ids: new Set(),
+            };
             pw.__FC27E_HOOK_HANDLERS__?.current?.onPoolMutated?.({
               reason: 'pack_open',
-              label: '開包／選卡完成，正在自動刷新卡池...',
+              label: '開包／選卡完成，已標記未分配區更新',
             });
           } catch {
             // ignore
@@ -3685,7 +3787,7 @@ export function installEAPrototypeHooks(handlersRef: { current: CardHookHandlers
     }
 
     const resolvePileDest = (rawPile: unknown): 'club' | 'storage' | 'transfer' | undefined => {
-      const ItemPile = pw.ItemPile ?? { CLUB: 7, TRANSFER: 5, STORAGE: 11 };
+      const ItemPile = pw.ItemPile ?? pw.enums?.ItemPile ?? { CLUB: 7, TRANSFER: 5, STORAGE: 11 };
       const num = Number(rawPile);
       if (Number.isFinite(num)) {
         if (num === (ItemPile.STORAGE ?? 11)) return 'storage';
@@ -3696,7 +3798,7 @@ export function installEAPrototypeHooks(handlersRef: { current: CardHookHandlers
         const low = rawPile.toLowerCase();
         if (low.includes('storage')) return 'storage';
         if (low.includes('club')) return 'club';
-        if (low.includes('transfer')) return 'transfer';
+        if (low.includes('transfer') || low.includes('trade')) return 'transfer';
       }
       return undefined;
     };
@@ -3727,12 +3829,12 @@ export function installEAPrototypeHooks(handlersRef: { current: CardHookHandlers
       return moved;
     };
 
-    for (const method of ['move', 'swapDuplicateWithClub', 'redeem']) {
+    for (const method of ['move', 'swapDuplicateWithClub']) {
       hookOnce(target, method, (orig) => function (this: any, ...args: any[]) {
         const isInternal = (Number(pw.__FC27E_INTERNAL_MOVE_DEPTH__) || 0) > 0;
         const hasPlayer = containsAnyPlayerOrUnknown(args[0]);
         const moveDestination =
-          method === 'move' ? resolvePileDest(args[1]) : undefined;
+          method === 'swapDuplicateWithClub' ? 'club' : resolvePileDest(args[1]);
         let movedItems: NormalizedPlayerItem[] = [];
         let removedIds: number[] = [];
         try {
@@ -3754,7 +3856,7 @@ export function installEAPrototypeHooks(handlersRef: { current: CardHookHandlers
                 movedItems: movedItems.length > 0 ? movedItems : undefined,
                 moveDestination,
                 permanent: false,
-                label: '卡片移動完成，正在同步卡池...',
+                label: '卡片移動完成，正在同步本地快取...',
               });
             } catch {
               // ignore
@@ -3764,6 +3866,27 @@ export function installEAPrototypeHooks(handlersRef: { current: CardHookHandlers
         return res;
       });
     }
+
+    // Redeeming coins / free packs / draft tokens only touches Unassigned — NEVER nukes Club!
+    hookOnce(target, 'redeem', (orig) => function (this: any, ...args: any[]) {
+      const res = orig.apply(this, args);
+      attachSuccessObserver(res, () => {
+        try {
+          pw.__FC27E_LAST_PROTO_MUTATION__ = {
+            reason: 'pack_open',
+            at: Date.now(),
+            ids: new Set(),
+          };
+          pw.__FC27E_HOOK_HANDLERS__?.current?.onPoolMutated?.({
+            reason: 'pack_open',
+            label: '道具已兌換，已標記未分配區更新',
+          });
+        } catch {
+          // ignore
+        }
+      });
+      return res;
+    });
 
     for (const method of ['discard', 'list']) {
       hookOnce(target, method, (orig) => function (this: any, ...args: any[]) {
@@ -3778,14 +3901,19 @@ export function installEAPrototypeHooks(handlersRef: { current: CardHookHandlers
         if (hasPlayer) {
           attachSuccessObserver(res, () => {
             try {
+              pw.__FC27E_LAST_PROTO_MUTATION__ = {
+                reason: 'item_discard',
+                at: Date.now(),
+                ids: new Set(removedIds),
+              };
               pw.__FC27E_HOOK_HANDLERS__?.current?.onPoolMutated?.({
                 reason: 'item_discard',
                 removedIds,
                 permanent: method === 'discard',
                 label:
                   method === 'discard'
-                    ? '卡片已棄置，正在更新卡池...'
-                    : '卡片已上架轉會市場，正在更新卡池...',
+                    ? '卡片已棄置，正在更新本地快取...'
+                    : '卡片已上架轉會市場，正在更新本地快取...',
               });
             } catch {
               // ignore
@@ -3865,11 +3993,10 @@ export function installEAPrototypeHooks(handlersRef: { current: CardHookHandlers
     // 6b. Detect SBC Submit (Traditional PUT /sbs/challenge/{id}, or Streamlined/One-Click submit)
     const sbcMatch = matchSBCSubmitUrl(method, url);
     if (sbcMatch.matched) {
-      const candidateIds = [
-        ...preSubmitIds,
-        ...extractItemIdsFromPayload(reqBody),
-        ...extractItemIdsFromPayload(resText),
-      ];
+      const reqIds = [...preSubmitIds, ...extractItemIdsFromPayload(reqBody)];
+      // Only fall back to resText when request/mounted snapshot had no IDs (never tombstone SBC reward items!)
+      const candidateIds =
+        reqIds.length > 0 ? reqIds : extractItemIdsFromPayload(resText);
       emitSBCSubmitOnce(pw, sbcMatch.challengeId, candidateIds);
       return;
     }
@@ -3887,7 +4014,7 @@ export function installEAPrototypeHooks(handlersRef: { current: CardHookHandlers
       pw.__FC27E_LAST_PROTO_MUTATION__ = { reason: 'pack_open', at: Date.now(), ids: new Set() };
       pw.__FC27E_HOOK_HANDLERS__?.current?.onPoolMutated?.({
         reason: 'pack_open',
-        label: '開包完成，正在自動刷新卡池...',
+        label: '開包完成，已標記未分配區更新',
       });
       return;
     }
@@ -3913,7 +4040,7 @@ export function installEAPrototypeHooks(handlersRef: { current: CardHookHandlers
       pw.__FC27E_HOOK_HANDLERS__?.current?.onPoolMutated?.({
         reason: 'item_discard',
         removedIds,
-        label: '卡片已移除，正在自動刷新卡池...',
+        label: '卡片已移除，正在更新本地快取...',
       });
     }
   };

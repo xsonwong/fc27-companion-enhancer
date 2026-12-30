@@ -508,36 +508,90 @@ test('Built min bundle mounts idempotently in jsdom and runs SBC solve, Streamli
   assert.ok(win.document.getElementById('fc27e-live-status')!.textContent!.includes('免重讀球會'));
   api.bridge.invalidateCache = origInvalidate;
 
-  // Fallback: SBC submit with unknown IDs triggers scoped background refresh when cache is warm
+  // Fallback: SBC submit with unknown IDs lazily marks poolStale=true with ZERO unsolicited background scan
   inventoryFetchCount = 0;
   api.ui.handlePoolMutated({
     reason: 'sbc_submit',
     label: 'SBC 已提交，正在自動刷新卡池...',
   });
   await new Promise((r) => setTimeout(r, 60));
-  assert.equal(inventoryFetchCount, 1);
-  assert.equal(lastForceRefreshArg, false);
+  assert.equal(inventoryFetchCount, 0, 'Unknown-ID SBC submit must defer refresh lazily instead of background scanning');
+  assert.equal(api.ui.getPoolSyncState().poolStale, true);
 
-  // Verify pack_open followed rapidly by unknown item_move coalesces into ONE single non-forced refresh
-  inventoryFetchCount = 0;
-  api.ui.handlePoolMutated({
-    reason: 'pack_open',
-    label: '開包完成，正在自動刷新卡池...',
-  });
-  await new Promise((r) => setTimeout(r, 10));
-  api.ui.handlePoolMutated({
-    reason: 'item_move',
-    label: '卡片移動完成，正在自動刷新卡池...',
-  });
-  await new Promise((r) => setTimeout(r, 70));
+  // Next explicit Solve refreshes once on demand (forceRefresh=false) and clears poolStale
+  await api.ui.handleSolveCurrent('complete');
   assert.equal(inventoryFetchCount, 1);
   assert.equal(lastForceRefreshArg, false);
   assert.equal(api.ui.getPoolSyncState().poolStale, false);
 
-  // Verify typing in Lock tab search filters locally in memory (0 extra getAllInventory calls!)
-  api.ui.openDrawer('locks');
-  await new Promise((r) => setTimeout(r, 30));
+  // Pack open & unknown item_move must trigger ZERO background scans and NEVER mark Club stale!
   inventoryFetchCount = 0;
+  invalidateScopesLog = [];
+  api.bridge.invalidateCache = (scopes?: any) => {
+    invalidateScopesLog.push(scopes ? [...scopes] : undefined);
+    return origInvalidate(scopes);
+  };
+  api.ui.handlePoolMutated({
+    reason: 'pack_open',
+    label: '開包完成，已標記未分配區更新',
+  });
+  api.ui.handlePoolMutated({
+    reason: 'item_move',
+    label: '卡片移動完成，正在同步本地快取...',
+  });
+  await new Promise((r) => setTimeout(r, 70));
+  assert.equal(inventoryFetchCount, 0, 'pack_open & unknown item_move must never fire background pool scans');
+  assert.equal(api.ui.getPoolSyncState().poolStale, false, 'pack_open & unknown item_move must keep Club warm');
+  assert.ok(
+    invalidateScopesLog.every((s) => Array.isArray(s) && !s.includes('club')),
+    'Neither pack_open nor unknown item_move may ever invalidate club cache'
+  );
+  api.bridge.invalidateCache = origInvalidate;
+
+  // Opening Pack/Settings tab + streaming Meta rating updates must trigger ZERO EA network calls!
+  let packUnassignedCalls = 0;
+  let packStorageCapCalls = 0;
+  const origGetUnassignedPack = api.bridge.getUnassignedPlayers.bind(api.bridge);
+  const origGetStorageCap = api.bridge.getStorageCapacity.bind(api.bridge);
+  api.bridge.getUnassignedPlayers = async (onP?: any, force?: boolean) => {
+    packUnassignedCalls += 1;
+    return origGetUnassignedPack(onP, force);
+  };
+  api.bridge.getStorageCapacity = async () => {
+    packStorageCapCalls += 1;
+    return origGetStorageCap();
+  };
+  inventoryFetchCount = 0;
+  api.ui.openDrawer('pack');
+  await new Promise((r) => setTimeout(r, 30));
+  api.metaRatingService.setCachedRating({
+    definitionId: sampleCard.definitionId,
+    score: 88.2,
+    subScore: 82.0,
+    tier: 'A',
+    displayTier: 'A+',
+    bestRole: 'RW Inside Forward',
+    bestChemStyle: 'Hunter',
+    source: 'easysbc',
+    updatedAt: Date.now(),
+  });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(packUnassignedCalls, 0, 'Opening Settings tab & receiving Meta updates must not force-fetch Unassigned');
+  assert.equal(packStorageCapCalls, 0, 'Opening Settings tab must not trigger 10-page Storage scan');
+  assert.equal(inventoryFetchCount, 0);
+  api.bridge.getUnassignedPlayers = origGetUnassignedPack;
+  api.bridge.getStorageCapacity = origGetStorageCap;
+
+  // Switching to Locks / Fodder tabs & toggling protection checkboxes uses warm snapshot (0 getAllInventory calls!)
+  inventoryFetchCount = 0;
+  api.ui.openDrawer('fodder');
+  await new Promise((r) => setTimeout(r, 25));
+  api.ui.openDrawer('locks');
+  await new Promise((r) => setTimeout(r, 25));
+  const evoChk = win.document.querySelector('[data-p="protectEvo"]') as HTMLInputElement;
+  assert.ok(evoChk);
+  evoChk.checked = !evoChk.checked;
+  evoChk.dispatchEvent(new win.Event('change'));
   const lockSearchEl = win.document.querySelector('[data-el="lock-search"]') as HTMLInputElement;
   assert.ok(lockSearchEl);
   lockSearchEl.value = 'Mbap';
@@ -545,7 +599,7 @@ test('Built min bundle mounts idempotently in jsdom and runs SBC solve, Streamli
   lockSearchEl.value = '88';
   lockSearchEl.dispatchEvent(new win.Event('input'));
   await new Promise((r) => setTimeout(r, 20));
-  assert.equal(inventoryFetchCount, 0, 'Typing in lock search must never re-fetch inventory');
+  assert.equal(inventoryFetchCount, 0, 'Fodder/Locks tabs, protection toggles, and search must use warm cache with 0 fetches');
 
   api.unmount();
   assert.equal(sbcTileEl.querySelector('.fc27e-sbc-tile-badge'), null, 'unmount must remove SBC Hub tile badges');

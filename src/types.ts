@@ -1,4 +1,4 @@
-export const PLUGIN_VERSION = '1.4.3';
+export const PLUGIN_VERSION = '1.4.4';
 export type ConnectionStatus = 'live' | 'sandbox' | 'disconnected';
 export const REPO_HOMEPAGE_URL = 'https://github.com/xsonwong/fc27-companion-enhancer';
 export const USERSCRIPT_DOWNLOAD_URL =
@@ -465,6 +465,16 @@ export interface PoolMutationEvent {
   label: string;
 }
 
+export interface CachedScopeCounts {
+  club: number | null;
+  storage: number | null;
+  storageMax: number;
+  unassigned: number | null;
+  unassignedDuplicates: number | null;
+  transferIdle: number | null;
+  clubAgeMs: number | null;
+}
+
 export interface CompanionBridge {
   readonly isMock: boolean;
   getClubPlayers(
@@ -494,6 +504,9 @@ export interface CompanionBridge {
     destination: 'club' | 'storage' | 'transfer'
   ): void;
   hasWarmInventoryCache?(): boolean;
+  hasAllInventoryScopesWarm?(): boolean;
+  getCachedInventorySnapshot?(): NormalizedPlayerItem[] | null;
+  getCachedScopeCounts?(): CachedScopeCounts;
   getActiveSquadPlayerIds(): Promise<Set<number>>;
   getCurrentChallenge(): Promise<SBCChallenge | null>;
   listChallenges?(): Promise<SBCChallenge[]>;
@@ -525,6 +538,7 @@ export interface CompanionBridge {
     movedDestinations?: Array<'club' | 'storage' | 'transfer'>;
     movedIds?: number[];
     sbcRefresh?: boolean;
+    skipUnassignedFallback?: boolean;
   }): Promise<void>;
   notify(message: string, type?: 'info' | 'success' | 'warning' | 'error'): void;
 }

@@ -410,6 +410,31 @@ export class MockEABridge implements CompanionBridge {
     return true;
   }
 
+  public hasAllInventoryScopesWarm(): boolean {
+    return true;
+  }
+
+  public getCachedInventorySnapshot(): NormalizedPlayerItem[] {
+    return mergeInventoryWithTransferList(
+      this.storagePlayers,
+      this.unassignedPlayers,
+      this.clubPlayers,
+      this.transferPlayers
+    );
+  }
+
+  public getCachedScopeCounts(): import('../types').CachedScopeCounts {
+    return {
+      club: this.clubPlayers.length,
+      storage: this.storagePlayers.length,
+      storageMax: this.maxStorage,
+      unassigned: this.unassignedPlayers.length,
+      unassignedDuplicates: this.unassignedPlayers.filter((i) => i.isDuplicate).length,
+      transferIdle: this.transferPlayers.length,
+      clubAgeMs: 0,
+    };
+  }
+
   public removeItemsFromCache(ids: number[], _permanent = true): void {
     if (!ids || ids.length === 0) return;
     const idSet = new Set(ids);
