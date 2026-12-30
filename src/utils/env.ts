@@ -22,7 +22,9 @@ export function getPageWindow(): Window & typeof globalThis & Record<string, any
   } catch {
     // Ignore ReferenceError in bookmarklet or strict browser context.
   }
-  return window as Window & typeof globalThis & Record<string, any>;
+  return (typeof window !== 'undefined' ? window : globalThis) as Window &
+    typeof globalThis &
+    Record<string, any>;
 }
 
 export function injectStyles(id: string, css: string): HTMLStyleElement {

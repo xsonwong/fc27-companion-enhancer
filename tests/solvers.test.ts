@@ -15,18 +15,20 @@ import {
 } from '../src/bridge/eaBridge.ts';
 import { MockEABridge } from '../src/bridge/mockBridge.ts';
 import {
+  calcAfterTaxPrice,
   computeMetaBadge,
   decodeFutggDeltaIds,
   formatCompactPrice,
   formatPlayablePositions,
   getNonCommonRarityBadge,
   getPlayablePositions,
+  getPlayerExternalLinks,
   isNonCommonCard,
   MetaRatingService,
   parseEasySBCPlayerResponse,
   PriceService,
 } from '../src/core/cardEnhancer.ts';
-import { normalizePositionCode } from '../src/core/eaMath.ts';
+import { calcSquadRatingDecimal, normalizePositionCode } from '../src/core/eaMath.ts';
 import {
   analyzeFodderInventory,
   isCommonGoldSilverBronze,
@@ -50,6 +52,7 @@ import {
   solveTraditionalSBCAsync,
   solveTraditionalSBCPlansAsync,
 } from '../src/core/sbcSolverTraditional.ts';
+import { SBCHubPreferencesStore, SoftbanTracker } from '../src/core/sbcTools.ts';
 import {
   estimatePlayerRewardBenchmark,
   evaluateSBCChallengeValue,
@@ -57,7 +60,13 @@ import {
   parseEasySBCSbcSetsResponse,
   SBCCommunityService,
 } from '../src/core/sbcValueAnalyzer.ts';
-import { applyTemplate, PRESET_TEMPLATES } from '../src/core/templateEngine.ts';
+import {
+  applyTemplate,
+  formatTemplateRecipe,
+  parseTemplateRecipe,
+  PRESET_TEMPLATES,
+  TemplateStore,
+} from '../src/core/templateEngine.ts';
 import {
   DEFAULT_SETTINGS,
   type PoolMutationEvent,
@@ -3197,6 +3206,323 @@ test('v1.5.0 EasySBC SBC Community Ratings: parser, 15-min cache, 4-tier languag
   );
   assert.equal(evalWithLowComm.verdict, 'skip');
   assert.ok(evalWithLowComm.flags.some((f) => f.includes('27%')));
+});
+
+test('v2.0.0 calcSquadRatingDecimal computes exact EA decimal rating and points-to-next-OVR gap accurately', () => {
+  const empty = calcSquadRatingDecimal([]);
+  assert.equal(empty.integerRating, 0);
+  assert.equal(empty.decimalRating, 0);
+  assert.equal(empty.filledCount, 0);
+
+  // 9x84 + 2x82: avg = 83.636..., excess = 9 * 0.3636 = 3.2727, adjustedSum = 923.27 -> 83.93 -> integer 83, 1 pt to reach 84!
+  const near84 = calcSquadRatingDecimal([84, 84, 84, 84, 84, 84, 84, 84, 84, 82, 82]);
+  assert.equal(near84.integerRating, 83);
+  assert.ok(near84.decimalRating > 83.8 && near84.decimalRating < 84, `Got ${near84.decimalRating}`);
+  assert.equal(near84.nextRating, 84);
+  assert.equal(near84.pointsToNext, 1);
+  assert.equal(near84.filledCount, 11);
+
+  // Adding +1 OVR to a below-average 82 card shrinks excess so 9x84 + 83 + 82 stays 83,
+  // whereas upgrading one above-average 84 -> 85 (+1 OVR) immediately flips integerRating to 84!
+  const belowAvgUpgrade = calcSquadRatingDecimal([84, 84, 84, 84, 84, 84, 84, 84, 84, 83, 82]);
+  assert.equal(belowAvgUpgrade.integerRating, 83);
+  const exact84 = calcSquadRatingDecimal([85, 84, 84, 84, 84, 84, 84, 84, 84, 82, 82]);
+  assert.equal(exact84.integerRating, 84);
+  assert.ok(exact84.decimalRating >= 84);
+
+  // PaleTools classic 84 recipe: 2x85 + 7x84 + 2x82 -> 84 OVR
+  const recipe84 = calcSquadRatingDecimal([85, 85, 84, 84, 84, 84, 84, 84, 84, 82, 82]);
+  assert.equal(recipe84.integerRating, 84);
+  assert.ok(recipe84.decimalRating >= 84 && recipe84.decimalRating < 85);
+  assert.equal(recipe84.nextRating, 85);
+  assert.ok(recipe84.pointsToNext > 0);
+});
+
+test('v2.0.0 SoftbanTracker tracks 1h/24h rolling submits, dedupes 2s double-fires, escalates risk levels, and resets', () => {
+  const tracker = new SoftbanTracker(false);
+  let notifications = 0;
+  const unsub = tracker.onChange(() => {
+    notifications += 1;
+  });
+
+  const base = 1_700_000_000_000;
+  assert.equal(tracker.recordSubmit('sbc-1', base), true);
+  // Same challenge within 2s must be deduped
+  assert.equal(tracker.recordSubmit('sbc-1', base + 500), false);
+  // Different challenge within 2s is distinct
+  assert.equal(tracker.recordSubmit('sbc-2', base + 700), true);
+  // Same challenge after 2s is counted again
+  assert.equal(tracker.recordSubmit('sbc-1', base + 2500), true);
+
+  let st = tracker.getStatus(base + 3000);
+  assert.equal(st.lastHourCount, 3);
+  assert.equal(st.last24hCount, 3);
+  assert.equal(st.level, 'safe');
+  assert.ok(st.nextResetInMin >= 59);
+
+  // Push to caution (>=65/h)
+  for (let i = 0; i < 62; i++) {
+    tracker.recordSubmit(`batch-c-${i}`, base + 5000 + i * 3000);
+  }
+  st = tracker.getStatus(base + 200_000);
+  assert.equal(st.lastHourCount, 65);
+  assert.equal(st.level, 'caution');
+
+  // Push to danger (>=82/h)
+  for (let i = 0; i < 17; i++) {
+    tracker.recordSubmit(`batch-d-${i}`, base + 250_000 + i * 3000);
+  }
+  st = tracker.getStatus(base + 320_000);
+  assert.equal(st.lastHourCount, 82);
+  assert.equal(st.level, 'danger');
+
+  // 2 hours later: 1h window cleared, 24h still tracks all 82
+  const twoHoursLater = base + 2 * 60 * 60 * 1000;
+  st = tracker.getStatus(twoHoursLater);
+  assert.equal(st.lastHourCount, 0);
+  assert.equal(st.last24hCount, 82);
+  assert.equal(st.level, 'safe');
+
+  // Reset clears everything
+  tracker.reset();
+  st = tracker.getStatus(twoHoursLater);
+  assert.equal(st.lastHourCount, 0);
+  assert.equal(st.last24hCount, 0);
+  assert.ok(notifications >= 80);
+  unsub();
+});
+
+test('v2.0.0 SBCHubPreferencesStore enforces fav/hide exclusivity, unhideAll, and filter/sort state updates', () => {
+  const store = new SBCHubPreferencesStore(false);
+  let changes = 0;
+  store.onChange(() => {
+    changes += 1;
+  });
+
+  assert.equal(store.toggleFavorite('set-1'), true);
+  assert.equal(store.isFavorite('set-1'), true);
+  assert.equal(store.isHidden('set-1'), false);
+
+  // Hiding a favorited set removes it from favorites
+  assert.equal(store.toggleHidden('set-1'), true);
+  assert.equal(store.isHidden('set-1'), true);
+  assert.equal(store.isFavorite('set-1'), false);
+
+  // Favoriting a hidden set unhides it
+  assert.equal(store.toggleFavorite('set-1'), true);
+  assert.equal(store.isHidden('set-1'), false);
+  assert.equal(store.isFavorite('set-1'), true);
+
+  store.toggleHidden('set-2');
+  store.toggleHidden('set-3');
+  assert.deepEqual(store.getCounts(), { favoriteCount: 1, hiddenCount: 2 });
+  assert.equal(store.unhideAll(), 2);
+  assert.deepEqual(store.getCounts(), { favoriteCount: 1, hiddenCount: 0 });
+
+  store.setFilter({ onlyFavorites: true, sortBy: 'community_desc', searchQuery: '84+' });
+  const f = store.getFilter();
+  assert.equal(f.onlyFavorites, true);
+  assert.equal(f.sortBy, 'community_desc');
+  assert.equal(f.searchQuery, '84+');
+  store.resetFilter();
+  assert.equal(store.getFilter().sortBy, 'default');
+  assert.equal(store.getFilter().onlyFavorites, false);
+  assert.ok(changes >= 7);
+});
+
+test('v2.0.0 PaleTools multi-segment recipe parser, executor, rarity filter, and per-SBC TemplateStore bindings', async () => {
+  const segs = parseTemplateRecipe('2x85 + 7x84 + 2x82');
+  assert.equal(segs.length, 3);
+  assert.deepEqual(
+    segs.map((s) => [s.count, s.minRating, s.maxRating]),
+    [
+      [2, 85, 85],
+      [7, 84, 84],
+      [2, 82, 82],
+    ]
+  );
+  assert.equal(formatTemplateRecipe(segs), '2×85 + 7×84 + 2×82');
+
+  const richSegs = parseTemplateRecipe('1x84 TOTW + 2x83-84 Rare + 8x81 Common UT');
+  assert.equal(richSegs.length, 3);
+  assert.equal(richSegs[0].rarityFilter, 'totw');
+  assert.equal(richSegs[1].rarityFilter, 'rare');
+  assert.equal(richSegs[1].minRating, 83);
+  assert.equal(richSegs[1].maxRating, 84);
+  assert.equal(richSegs[2].rarityFilter, 'common');
+  assert.equal(richSegs[2].untradeableOnly, true);
+
+  // Execute multi-segment recipe against MockEABridge pool
+  const bridge = new MockEABridge();
+  const inv = await bridge.getAllInventory();
+  const activeIds = await bridge.getActiveSquadPlayerIds();
+  const challenge = (await bridge.getCurrentChallenge()) as TraditionalSBCChallenge;
+  const locks = new LockManager(false);
+  const settings = freshSettings();
+
+  const customRecipeTpl = {
+    id: 'test-multi-seg',
+    name: 'Test Multi Segment',
+    description: '2x85 + 3x84 + 6x82-84',
+    targetMode: 'traditional' as const,
+    includeScopes: ['storage', 'unassigned', 'club', 'transfer'] as const,
+    untradeableOnly: false,
+    duplicatesFirst: true,
+    ignorePosition: true,
+    sortOrder: 'price_asc' as const,
+    segments: parseTemplateRecipe('2x85 + 3x84 + 6x82-84'),
+    recipeText: '2×85 + 3×84 + 6×82-84',
+    maxCards: 11,
+  };
+  const res = applyTemplate(
+    { ...customRecipeTpl, includeScopes: [...customRecipeTpl.includeScopes] },
+    challenge,
+    inv,
+    locks,
+    settings,
+    activeIds
+  ) as import('../src/types.ts').TraditionalSolveResult;
+
+  const filled = res.squad.filter(Boolean);
+  assert.equal(filled.length, 11, 'Multi-segment template must fill all 11 slots');
+  assert.ok(filled.filter((p) => p!.rating === 85).length >= 2, 'Must include at least 2x 85-rated cards');
+  assert.ok(
+    typeof res.evaluation.decimalRating === 'number' && res.evaluation.decimalRating > 80,
+    'evaluateConstraints must expose decimalRating'
+  );
+  assert.equal(new Set(filled.map((p) => p!.baseId)).size, 11, 'No duplicate baseIds allowed');
+
+  // TemplateStore per-SBC bindings
+  const store = new TemplateStore(false);
+  store.saveTemplate({ ...customRecipeTpl, includeScopes: [...customRecipeTpl.includeScopes] });
+  assert.equal(store.bindToChallenge(challenge, 'test-multi-seg'), true);
+  assert.equal(store.getBoundTemplate(challenge)?.id, 'test-multi-seg');
+
+  // Deleting bound custom template automatically cleans up binding
+  assert.equal(store.deleteTemplate('test-multi-seg'), true);
+  assert.equal(store.getBoundTemplate(challenge), null);
+
+  // Preset binding & explicit unbind
+  assert.equal(store.bindToChallenge(challenge, 'preset-recipe-84'), true);
+  assert.equal(store.getBoundTemplate(challenge)?.id, 'preset-recipe-84');
+  assert.equal(store.unbindChallenge(challenge), true);
+  assert.equal(store.getBoundTemplate(challenge), null);
+});
+
+test('v2.0.0 Extra card metadata, EA 5% tax helper, external links, and idempotent v2.0.0 EA hooks (pitch/hub/detail)', () => {
+  // 1. Metadata extraction & price helpers
+  const raw = {
+    id: 77001,
+    definitionId: 239085,
+    baseId: 239085,
+    rating: 91,
+    preferredPosition: 'ST',
+    possiblePositions: ['ST', 'CF'],
+    tradable: true,
+    skillMoves: 4,
+    weakFootAbilityTypeCode: 4,
+    playStylePlus: ['Finesse Shot+', 'Quick Step+'],
+    playStyles: [1, 2, 3, 4, 5],
+    relistCount: 7,
+    lastSalePrice: 480000,
+    owners: 2,
+    _staticData: { name: 'Erling Haaland', firstName: 'Erling', lastName: 'Haaland' },
+  };
+  const norm = normalizeEAItem(raw, { isTransferList: true });
+  assert.equal(norm.relistCount, 7);
+  assert.equal(norm.boughtFor, 480000);
+  assert.equal(norm.owners, 2);
+  assert.equal(norm.stats.playStylesPlusCount, 2);
+  assert.equal(norm.stats.playStylesCount, 5);
+  assert.deepEqual(norm.playStylePlusNames, ['Finesse Shot+', 'Quick Step+']);
+
+  assert.equal(calcAfterTaxPrice(100000), 95000);
+  assert.equal(calcAfterTaxPrice(2500), 2375);
+  const links = getPlayerExternalLinks(norm);
+  assert.equal(links.easySbcUrl, 'https://www.easysbc.io/players/239085');
+  assert.equal(links.futGgUrl, 'https://www.fut.gg/players/239085/');
+  assert.ok(links.futbinUrl.includes('futbin.com/27/players?search=Erling%20Haaland'));
+
+  // 2. Idempotent v2.0.0 EA prototype hooks: UTSquadPitchView, UTSBCSetTileView hub ready, UTItemDetailsView
+  const origWindow = (globalThis as Record<string, unknown>).window;
+  const squadUpdates: number[][] = [];
+  const hubReadyEls: any[] = [];
+  const detailCallbacks: Array<{ el: any; name: string; relist?: number }> = [];
+
+  const mockHubParent = { className: 'ut-sbc-hub-list' };
+  const mockTileRoot = { parentElement: mockHubParent };
+  const mockDetailRoot = { className: 'DetailPanel' };
+
+  class MockPitchView {
+    setSlots(_slots: any[]) {
+      return true;
+    }
+  }
+  class MockTileView {
+    data = { id: 901, name: 'Test Hub SBC', challengesCount: 1, challengesCompletedCount: 0 };
+    getRootElement() {
+      return mockTileRoot;
+    }
+    render() {
+      return mockTileRoot;
+    }
+  }
+  class MockItemDetailsView {
+    item = raw;
+    getRootElement() {
+      return mockDetailRoot;
+    }
+    render() {
+      return mockDetailRoot;
+    }
+  }
+
+  const fakeWin: Record<string, any> = {
+    UTSquadPitchView: MockPitchView,
+    UTSBCSetTileView: MockTileView,
+    UTItemDetailsView: MockItemDetailsView,
+  };
+  (globalThis as Record<string, unknown>).window = fakeWin;
+  try {
+    const handlersRef = {
+      current: {
+        onRenderCard: () => {},
+        onSBCPanelReady: () => {},
+        onSBCSquadUpdated: (ratings: number[]) => squadUpdates.push(ratings),
+        onSBCHubReady: (el: any) => hubReadyEls.push(el),
+        onPlayerDetailReady: (el: any, item: import('../src/types.ts').NormalizedPlayerItem) =>
+          detailCallbacks.push({ el, name: item.name, relist: item.relistCount }),
+      },
+    };
+
+    // Call twice to prove strict idempotency
+    installEAPrototypeHooks(handlersRef);
+    installEAPrototypeHooks(handlersRef);
+
+    const pitch = new MockPitchView();
+    pitch.setSlots([
+      { item: { rating: 85, isPlayer: () => true } },
+      { item: { rating: 84, isPlayer: () => true } },
+      { item: null },
+    ]);
+    assert.equal(squadUpdates.length, 1, 'onSBCSquadUpdated must fire exactly once');
+    assert.deepEqual(squadUpdates[0], [85, 84, 0]);
+
+    const tile = new MockTileView();
+    tile.render();
+    assert.equal(hubReadyEls.length, 1, 'onSBCHubReady must fire exactly once');
+    assert.equal(hubReadyEls[0], mockHubParent);
+
+    const details = new MockItemDetailsView();
+    details.render();
+    assert.equal(detailCallbacks.length, 1, 'onPlayerDetailReady must fire exactly once');
+    assert.equal(detailCallbacks[0].el, mockDetailRoot);
+    assert.equal(detailCallbacks[0].name, 'Erling Haaland');
+    assert.equal(detailCallbacks[0].relist, 7);
+  } finally {
+    if (origWindow === undefined) delete (globalThis as Record<string, unknown>).window;
+    else (globalThis as Record<string, unknown>).window = origWindow;
+  }
 });
 
 

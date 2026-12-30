@@ -4,10 +4,11 @@ import {
   formatCompactPrice,
   formatPlayablePositions,
   getNonCommonRarityBadge,
+  renderPlayerDetailBar,
   type MetaRatingService,
   type PriceService,
 } from '../core/cardEnhancer';
-import { calcStreamlinedItemScore } from '../core/eaMath';
+import { calcSquadRatingDecimal, calcStreamlinedItemScore } from '../core/eaMath';
 import {
   analyzeFodderInventory,
   type FodderRarityFilter,
@@ -31,13 +32,19 @@ import {
   solveTraditionalSBCAsync,
   solveTraditionalSBCPlansAsync,
 } from '../core/sbcSolverTraditional';
+import { SBCHubPreferencesStore, SoftbanTracker } from '../core/sbcTools';
 import {
   evaluateSBCChallengeValue,
   evaluateSBCSetTileValue,
   extractRewardDefIds,
   type SBCCommunityService,
 } from '../core/sbcValueAnalyzer';
-import { applyTemplate, type TemplateStore } from '../core/templateEngine';
+import {
+  applyTemplate,
+  formatTemplateRecipe,
+  parseTemplateRecipe,
+  type TemplateStore,
+} from '../core/templateEngine';
 import {
   PLUGIN_VERSION,
   REPO_HOMEPAGE_URL,
@@ -49,13 +56,16 @@ import {
   type PluginSettings,
   type PoolMutationEvent,
   type SBCChallenge,
+  type SBCHubSortMode,
   type SBCPlanId,
   type SBCSetSummary,
   type SBCTemplate,
   type SBCValueAssessment,
+  type SquadDecimalRating,
   type StreamlinedSBCChallenge,
   type StreamlinedSBCPlan,
   type StreamlinedSolveResult,
+  type TemplateRarityFilter,
   type TraditionalSBCChallenge,
   type TraditionalSBCPlan,
   type TraditionalSolveResult,
@@ -107,6 +117,8 @@ export interface AppUIDeps {
   priceService: PriceService;
   metaRatingService?: MetaRatingService;
   sbcCommunityService?: SBCCommunityService;
+  softbanTracker?: SoftbanTracker;
+  sbcHubPrefs?: SBCHubPreferencesStore;
   templateStore: TemplateStore;
   actionQueue: ActionQueue;
   settings: PluginSettings;
@@ -119,6 +131,13 @@ export interface AppUIDeps {
 export class AppUI {
   private fab: HTMLButtonElement | null = null;
   private drawer: HTMLDivElement | null = null;
+  private nativeNavBtn: HTMLButtonElement | null = null;
+  private nativeNavClickHandler: ((e: Event) => void) | null = null;
+  private isNativeWorkspaceMode = false;
+  private softbanTracker: SoftbanTracker;
+  private sbcHubPrefs: SBCHubPreferencesStore;
+  private liveDecimalRating: SquadDecimalRating | null = null;
+  private inlineBindOpen = false;
   private toastTimer: ReturnType<typeof setTimeout> | null = null;
   private elapsedTimer: ReturnType<typeof setInterval> | null = null;
   private liveFadeTimer: ReturnType<typeof setTimeout> | null = null;
@@ -154,8 +173,16 @@ export class AppUI {
   private unsubscribePrices: (() => void) | null = null;
   private unsubscribeMeta: (() => void) | null = null;
   private unsubscribeSbcCommunity: (() => void) | null = null;
+  private unsubscribeSoftban: (() => void) | null = null;
+  private unsubscribeSbcHub: (() => void) | null = null;
+  private unsubscribeTemplates: (() => void) | null = null;
   private decoratedCards = new WeakMap<HTMLElement, NormalizedPlayerItem>();
   private decoratedSbcTiles = new WeakMap<HTMLElement, SBCSetSummary>();
+  private decoratedSbcTileMeta = new WeakMap<
+    HTMLElement,
+    { summary: SBCSetSummary; assessment: SBCValueAssessment }
+  >();
+  private decoratedDetailPanels = new WeakMap<HTMLElement, NormalizedPlayerItem>();
   private fodderRarityFilter: FodderRarityFilter = 'standard_gsb';
   private lockSearch = '';
   private liveStatus: LiveStatusState = {
@@ -174,6 +201,8 @@ export class AppUI {
     };
     this.connectionStatus =
       deps.initialConnectionStatus ?? (deps.bridge.isMock ? 'sandbox' : 'live');
+    this.softbanTracker = deps.softbanTracker ?? new SoftbanTracker(false);
+    this.sbcHubPrefs = deps.sbcHubPrefs ?? new SBCHubPreferencesStore(false);
   }
 
   public getConnectionStatus(): ConnectionStatus {
@@ -192,6 +221,10 @@ export class AppUI {
     return this.isOpen;
   }
 
+  public isNativeWorkspaceOpen(): boolean {
+    return this.isOpen && this.isNativeWorkspaceMode;
+  }
+
   private applyConnectionStatusDom(): void {
     const status = this.connectionStatus;
     if (this.fab) {
@@ -205,6 +238,10 @@ export class AppUI {
           ? 'FC 27 Companion Enhancer · 🟠 Sandbox 模擬模式（未連線至 FC 27）'
           : 'FC 27 Companion Enhancer · 🟠 未連線至 FC 27（等待登入或重連）';
     }
+    if (this.nativeNavBtn) {
+      this.nativeNavBtn.classList.toggle('is-live', status === 'live');
+      this.nativeNavBtn.dataset.connectionStatus = status;
+    }
     if (this.drawer) {
       const modeBadge = this.drawer.querySelector('.fc27e-mode-badge') as HTMLElement | null;
       if (modeBadge) {
@@ -213,6 +250,58 @@ export class AppUI {
           status === 'live' ? 'LIVE EA' : status === 'sandbox' ? 'SANDBOX' : '未連線';
       }
     }
+  }
+
+  /**
+   * Idempotently mounts or removes the FUT.to-style native left navigation item inside EA's `.ut-tab-bar`.
+   * When mounted, the floating FAB automatically shrinks into a subtle backup pill.
+   */
+  public syncNativeNav(): void {
+    if (typeof document === 'undefined' || !this.mounted) return;
+    const tabBar = document.querySelector('nav.ut-tab-bar, .ut-tab-bar') as HTMLElement | null;
+
+    if (!this.deps.settings.enableNativeNav || !tabBar) {
+      document.querySelectorAll('.fc27e-nav-btn').forEach((el) => el.remove());
+      this.nativeNavBtn = null;
+      this.fab?.classList.remove('is-backup');
+      if (this.isNativeWorkspaceMode) {
+        this.isNativeWorkspaceMode = false;
+        this.drawer?.classList.remove('is-native-workspace');
+      }
+      return;
+    }
+
+    let navBtn = tabBar.querySelector('.fc27e-nav-btn') as HTMLButtonElement | null;
+    if (!navBtn) {
+      navBtn = document.createElement('button');
+      navBtn.type = 'button';
+      navBtn.className = 'ut-tab-bar-item fc27e-nav-btn';
+      navBtn.dataset.el = 'fc27e-native-nav';
+      navBtn.title = 'FC 27 Companion Enhancer（FUT.to 原生工作台）';
+      navBtn.innerHTML = `<span class="fc27e-nav-icon">⚡<span class="fc27e-nav-dot"></span></span><span>FC27</span>`;
+      navBtn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (this.isOpen && this.isNativeWorkspaceMode) {
+          this.closeDrawer();
+        } else {
+          this.openDrawer(undefined, true);
+        }
+      });
+      tabBar.appendChild(navBtn);
+    }
+
+    this.nativeNavBtn = navBtn;
+    navBtn.classList.toggle('is-active', this.isOpen && this.isNativeWorkspaceMode);
+    this.fab?.classList.add('is-backup');
+
+    if (this.drawer) {
+      const rect = tabBar.getBoundingClientRect?.();
+      const offset = rect && rect.width >= 48 && rect.width <= 160 ? Math.round(rect.width) : 76;
+      this.drawer.style.setProperty('--fc27e-nav-offset', `${offset}px`);
+    }
+
+    this.applyConnectionStatusDom();
   }
 
   public setAutoRefreshTimings(timings: Partial<AutoRefreshTimings>): void {
@@ -265,6 +354,19 @@ export class AppUI {
     document.body.appendChild(drawer);
     this.drawer = drawer;
 
+    this.syncNativeNav();
+
+    // Clicking any native EA left-nav item automatically exits FUT.to full-workspace mode
+    this.nativeNavClickHandler = (e: Event) => {
+      if (!this.isOpen || !this.isNativeWorkspaceMode) return;
+      const target = e.target as HTMLElement | null;
+      const navItem = target?.closest?.('.ut-tab-bar-item') as HTMLElement | null;
+      if (navItem && !navItem.classList.contains('fc27e-nav-btn')) {
+        this.closeDrawer();
+      }
+    };
+    document.addEventListener('click', this.nativeNavClickHandler, true);
+
     this.unsubscribeLock = this.deps.lockManager.onChange(() => {
       this.redecorateVisibleCards();
       if (this.isOpen && (this.activeTab === 'locks' || this.activeTab === 'sbc')) {
@@ -289,7 +391,9 @@ export class AppUI {
     this.unsubscribeSbcCommunity =
       this.deps.sbcCommunityService?.onUpdate(() => {
         this.redecorateVisibleCards();
+        this.applySBCHubFilters();
         this.updateExternalDataStatsDom();
+        void this.syncInlineSBCBarDom();
         if (this.isOpen && this.activeTab === 'sbc') {
           const activeEl = document.activeElement as HTMLElement | null;
           const editingInput =
@@ -299,6 +403,26 @@ export class AppUI {
           }
         }
       }) ?? null;
+
+    this.unsubscribeSoftban = this.softbanTracker.onChange(() => {
+      this.syncSoftbanDom();
+      const st = this.softbanTracker.getStatus();
+      if (st.level === 'danger') {
+        this.showToast(
+          `⚠️ Softban 風險警告：過去 1 小時已提交 ${st.lastHourCount} 次 SBC（24h: ${st.last24hCount}），建議暫停幾分鐘！`,
+          'warning'
+        );
+      }
+    });
+
+    this.unsubscribeSbcHub = this.sbcHubPrefs.onChange(() => {
+      this.applySBCHubFilters();
+      this.syncSBCHubToolbarDom();
+    });
+
+    this.unsubscribeTemplates = this.deps.templateStore.onChange(() => {
+      void this.syncInlineSBCBarDom();
+    });
 
     this.keyHandler = (e: KeyboardEvent) => {
       if (!this.deps.settings.enableKeyboardShortcuts) return;
@@ -316,8 +440,7 @@ export class AppUI {
         void this.handleSolveCurrent('complete');
       } else if (key === 't') {
         e.preventDefault();
-        const first = this.deps.templateStore.getAll()[0];
-        if (first) void this.handleApplyTemplate(first);
+        void this.handleApplyBoundOrDefaultTemplate();
       } else if (key === 'd') {
         e.preventDefault();
         void this.handleOrganizeUnassigned('duplicates_to_storage');
@@ -356,13 +479,24 @@ export class AppUI {
     this.autoRefreshTimer = null;
     document.getElementById('fc27e-fab')?.remove();
     document.getElementById('fc27e-drawer')?.remove();
+    document.querySelectorAll('.fc27e-nav-btn').forEach((el) => el.remove());
     document.querySelectorAll('.fc27e-toast').forEach((el) => el.remove());
     document.querySelectorAll('.fc27e-inline-sbc-bar').forEach((el) => el.remove());
     document.querySelectorAll('.fc27e-inline-pack-bar').forEach((el) => el.remove());
     document.querySelectorAll('.fc27e-sbc-tile-badge').forEach((el) => el.remove());
+    document.querySelectorAll('.fc27e-sbc-hub-toolbar').forEach((el) => el.remove());
+    document.querySelectorAll('.fc27e-detail-bar').forEach((el) => el.remove());
+    document.querySelectorAll('.fc27e-sbc-tile-host').forEach((el) => {
+      el.classList.remove('fc27e-tile-hidden', 'fc27e-tile-fav', 'fc27e-tile-is-hidden-marked');
+      (el as HTMLElement).style.order = '';
+    });
     if (this.keyHandler) {
       window.removeEventListener('keydown', this.keyHandler);
       this.keyHandler = null;
+    }
+    if (this.nativeNavClickHandler) {
+      document.removeEventListener('click', this.nativeNavClickHandler, true);
+      this.nativeNavClickHandler = null;
     }
     if (this.packBarCaptureHandler) {
       document.removeEventListener('pointerup', this.packBarCaptureHandler, true);
@@ -378,20 +512,33 @@ export class AppUI {
     this.unsubscribeMeta = null;
     this.unsubscribeSbcCommunity?.();
     this.unsubscribeSbcCommunity = null;
+    this.unsubscribeSoftban?.();
+    this.unsubscribeSoftban = null;
+    this.unsubscribeSbcHub?.();
+    this.unsubscribeSbcHub = null;
+    this.unsubscribeTemplates?.();
+    this.unsubscribeTemplates = null;
     this.fab = null;
     this.drawer = null;
+    this.nativeNavBtn = null;
+    this.isNativeWorkspaceMode = false;
   }
 
-  public openDrawer(tab?: DrawerTab): void {
+  public openDrawer(tab?: DrawerTab, nativeWorkspace = false): void {
     if (tab) this.activeTab = tab;
     this.isOpen = true;
+    this.isNativeWorkspaceMode = Boolean(nativeWorkspace && this.nativeNavBtn);
     this.drawer?.classList.add('is-open');
+    this.drawer?.classList.toggle('is-native-workspace', this.isNativeWorkspaceMode);
+    this.nativeNavBtn?.classList.toggle('is-active', this.isNativeWorkspaceMode);
     void this.renderDrawer();
   }
 
   public closeDrawer(): void {
     this.isOpen = false;
-    this.drawer?.classList.remove('is-open');
+    this.isNativeWorkspaceMode = false;
+    this.drawer?.classList.remove('is-open', 'is-native-workspace');
+    this.nativeNavBtn?.classList.remove('is-active');
   }
 
   public toggleDrawer(): void {
@@ -591,11 +738,14 @@ export class AppUI {
     this.openSwapPickerSlot = null;
 
     if (event.reason === 'sbc_submit') {
+      this.softbanTracker.recordSubmit(event.challengeId);
       this.solvedChallengeId = null;
       this.lastTradResult = null;
       this.lastStreamResult = null;
       this.tradPlans = [];
       this.streamPlans = [];
+      this.liveDecimalRating = null;
+      void this.syncInlineSBCBarDom();
     }
 
     const isWarm = Boolean(
@@ -1029,11 +1179,48 @@ export class AppUI {
     }
   }
 
+  private escapeHtml(s: string): string {
+    return String(s)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
   public decorateCard(rootEl: HTMLElement, item: NormalizedPlayerItem): void {
     if (!rootEl) return;
     this.decoratedCards.set(rootEl, item);
     rootEl.dataset.fc27eCard = '1';
     decorateCardElement(rootEl, item, {
+      priceService: this.deps.priceService,
+      metaRatingService: this.deps.metaRatingService,
+      lockManager: this.deps.lockManager,
+      preciousThreshold: this.deps.settings.protection.maxCardPrice,
+      showBadges: this.deps.settings.showCardBadges,
+      showPositions: this.deps.settings.showCardPositions,
+      allowExternalMetaFetch:
+        !this.deps.bridge.isMock && this.deps.settings.autoFetchMetaRatings,
+      onLockToggle: (it, locked) => {
+        this.showToast(
+          locked ? `已鎖定 ${it.name} (${it.rating})` : `已解鎖 ${it.name}`,
+          locked ? 'warning' : 'info'
+        );
+        this.deps.onStateChange?.();
+      },
+    });
+  }
+
+  public decoratePlayerDetail(containerEl: HTMLElement, item: NormalizedPlayerItem): void {
+    if (!containerEl || !item) return;
+    this.decoratedDetailPanels.set(containerEl, item);
+    containerEl.dataset.fc27eDetail = '1';
+
+    if (!this.deps.settings.enablePlayerDetailBar) {
+      containerEl.querySelector(':scope > .fc27e-detail-bar')?.remove();
+      return;
+    }
+
+    renderPlayerDetailBar(containerEl, item, {
       priceService: this.deps.priceService,
       metaRatingService: this.deps.metaRatingService,
       lockManager: this.deps.lockManager,
@@ -1060,17 +1247,19 @@ export class AppUI {
         this.decorateCard(el, item);
       }
     });
+    document.querySelectorAll<HTMLElement>('[data-fc27e-detail="1"]').forEach((el) => {
+      const item = this.decoratedDetailPanels.get(el);
+      if (item && item.definitionId === definitionId) {
+        this.decoratePlayerDetail(el, item);
+      }
+    });
   }
 
   public decorateSBCTile(rootEl: HTMLElement, setSummary: SBCSetSummary): void {
     if (!rootEl) return;
     this.decoratedSbcTiles.set(rootEl, setSummary);
     rootEl.dataset.fc27eSbcTile = '1';
-
-    rootEl.querySelectorAll('.fc27e-sbc-tile-badge').forEach((el) => el.remove());
-    if (!this.deps.settings.showCardBadges) {
-      return;
-    }
+    rootEl.dataset.sbcSetId = String(setSummary.id);
 
     const communityRating =
       this.deps.sbcCommunityService?.lookup({
@@ -1083,7 +1272,17 @@ export class AppUI {
       communityRating,
       platform: this.deps.settings.pricePlatform,
     });
+    this.decoratedSbcTileMeta.set(rootEl, { summary: setSummary, assessment });
     rootEl.classList.add('fc27e-sbc-tile-host');
+
+    rootEl.querySelectorAll('.fc27e-sbc-tile-badge').forEach((el) => el.remove());
+    if (!this.deps.settings.showCardBadges) {
+      this.applySBCHubFilterToTile(rootEl);
+      return;
+    }
+
+    const isFav = this.sbcHubPrefs.isFavorite(setSummary.id);
+    const isHidden = this.sbcHubPrefs.isHidden(setSummary.id);
 
     const badge = document.createElement('div');
     badge.className = `fc27e-sbc-tile-badge is-${assessment.verdict}`;
@@ -1129,6 +1328,42 @@ export class AppUI {
       badge.appendChild(subSpan);
     }
 
+    const favBtn = document.createElement('button');
+    favBtn.type = 'button';
+    favBtn.className = `fc27e-tile-act${isFav ? ' is-fav' : ''}`;
+    favBtn.dataset.tileAct = 'fav';
+    favBtn.title = isFav ? '取消收藏此 SBC' : '收藏此 SBC（置頂／快速篩選）';
+    favBtn.textContent = isFav ? '★' : '☆';
+    favBtn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const nowFav = this.sbcHubPrefs.toggleFavorite(setSummary.id);
+      this.decorateSBCTile(rootEl, setSummary);
+      this.showToast(
+        nowFav ? `⭐ 已收藏 SBC「${setSummary.name}」` : `已取消收藏「${setSummary.name}」`,
+        'info'
+      );
+    });
+    badge.appendChild(favBtn);
+
+    const hideBtn = document.createElement('button');
+    hideBtn.type = 'button';
+    hideBtn.className = 'fc27e-tile-act';
+    hideBtn.dataset.tileAct = 'hide';
+    hideBtn.title = isHidden ? '還原顯示此 SBC' : '隱藏此 SBC（可在頂部工具列還原）';
+    hideBtn.textContent = isHidden ? '👁' : '🙈';
+    hideBtn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const nowHidden = this.sbcHubPrefs.toggleHidden(setSummary.id);
+      this.decorateSBCTile(rootEl, setSummary);
+      this.showToast(
+        nowHidden ? `🙈 已隱藏 SBC「${setSummary.name}」` : `👁 已還原「${setSummary.name}」`,
+        'info'
+      );
+    });
+    badge.appendChild(hideBtn);
+
     const tipLines: string[] = [
       `${setSummary.name} · ${assessment.badgeText} (${assessment.score}/100)`,
       `獎勵：${assessment.rewardSummary}${
@@ -1164,6 +1399,7 @@ export class AppUI {
     badge.title = tipLines.join('\n');
 
     rootEl.appendChild(badge);
+    this.applySBCHubFilterToTile(rootEl);
   }
 
   public redecorateVisibleCards(): void {
@@ -1174,24 +1410,543 @@ export class AppUI {
         this.decorateCard(el, item);
       }
     });
+    document.querySelectorAll<HTMLElement>('[data-fc27e-detail="1"]').forEach((el) => {
+      const item = this.decoratedDetailPanels.get(el);
+      if (item) {
+        this.decoratePlayerDetail(el, item);
+      }
+    });
     document.querySelectorAll<HTMLElement>('[data-fc27e-sbc-tile="1"]').forEach((el) => {
       const summary = this.decoratedSbcTiles.get(el);
       if (summary) {
         this.decorateSBCTile(el, summary);
       }
     });
+    this.applySBCHubFilters();
+  }
+
+  private getSoftbanPillInfo(): {
+    text: string;
+    className: string;
+    title: string;
+    level: 'safe' | 'caution' | 'danger';
+  } {
+    const st = this.softbanTracker.getStatus();
+    const icon = st.level === 'danger' ? '🚨' : st.level === 'caution' ? '⚠️' : '🛡️';
+    const text = `${icon} SBC ${st.lastHourCount}/${st.hourlyLimit}h · ${st.last24hCount}/24h`;
+    const resetHint =
+      st.nextResetInMin > 0 ? `\n最快 ${st.nextResetInMin} 分鐘後釋放最早 1 次 1h 額度` : '';
+    const levelLabel =
+      st.level === 'danger'
+        ? '高風險（接近 EA Softban 上限，建議暫停幾分鐘）'
+        : st.level === 'caution'
+        ? '注意（接近 1 小時高頻區）'
+        : '安全';
+    const title = `PaleTools 防 Softban 計數器（本地記錄）\n過去 1 小時：${st.lastHourCount} / ${st.hourlyLimit} 次\n過去 24 小時：${st.last24hCount} / ${st.dailyLimit} 次\n狀態：${levelLabel}${resetHint}`;
+    return {
+      text,
+      className: `fc27e-softban-pill is-${st.level}`,
+      title,
+      level: st.level,
+    };
+  }
+
+  private renderSoftbanPillHtml(): string {
+    const info = this.getSoftbanPillInfo();
+    return `<span class="${info.className}" data-el="softban-pill" data-softban-level="${info.level}" title="${this.escapeHtml(info.title)}">${this.escapeHtml(info.text)}</span>`;
+  }
+
+  private syncSoftbanDom(): void {
+    if (typeof document === 'undefined') return;
+    const info = this.getSoftbanPillInfo();
+    document.querySelectorAll<HTMLElement>('[data-el="softban-pill"]').forEach((el) => {
+      el.className = info.className;
+      el.dataset.softbanLevel = info.level;
+      el.title = info.title;
+      el.textContent = info.text;
+    });
+  }
+
+  public injectSBCHubToolbar(containerEl: HTMLElement): void {
+    if (!containerEl) return;
+    if (!this.deps.settings.enableSbcHubToolbar) {
+      containerEl.querySelectorAll('.fc27e-sbc-hub-toolbar').forEach((el) => el.remove());
+      return;
+    }
+
+    const existing = containerEl.querySelector('.fc27e-sbc-hub-toolbar') as HTMLElement | null;
+    if (existing) {
+      this.syncSBCHubToolbarDom();
+      this.applySBCHubFilters();
+      return;
+    }
+
+    const bar = document.createElement('div');
+    bar.className = 'fc27e-sbc-hub-toolbar';
+    bar.style.order = '-9999';
+    bar.innerHTML = `
+      <input type="search" class="fc27e-hub-search" data-hub="search" placeholder="🔍 搜尋 SBC 名稱 / 獎勵..." />
+      <button type="button" class="fc27e-hub-chip" data-hub-toggle="onlyFavorites">⭐ 收藏</button>
+      <button type="button" class="fc27e-hub-chip" data-hub-toggle="onlyRepeatable">♻️ 可重複</button>
+      <button type="button" class="fc27e-hub-chip" data-hub-toggle="onlyHighCommunity">👍 好評 ≥75%</button>
+      <button type="button" class="fc27e-hub-chip" data-hub-toggle="onlyWorthDoing">🔥 必做/值得</button>
+      <button type="button" class="fc27e-hub-chip" data-hub-toggle="showHidden">🙈 已隱藏</button>
+      <select class="fc27e-hub-sort" data-hub="sort" aria-label="SBC 排序">
+        <option value="default">排序：預設（收藏置頂）</option>
+        <option value="community_desc">排序：社群好評高→低</option>
+        <option value="score_desc">排序：性價比評分高→低</option>
+        <option value="cost_asc">排序：預估成本低→高</option>
+        <option value="name_asc">排序：名稱 A→Z</option>
+      </select>
+      <button type="button" class="fc27e-btn fc27e-btn-sm" data-hub="unhide-all" style="display:none;">👁 全部還原</button>
+      ${this.renderSoftbanPillHtml()}
+      <span style="margin-left:auto;color:#94a3b8;font-size:10px;" data-hub="count"></span>
+    `;
+
+    for (const evName of ['mousedown', 'pointerdown', 'click', 'keydown']) {
+      bar.addEventListener(evName, (e) => e.stopPropagation());
+    }
+
+    const searchInput = bar.querySelector('[data-hub="search"]') as HTMLInputElement | null;
+    searchInput?.addEventListener('input', () => {
+      this.sbcHubPrefs.setFilter({ searchQuery: searchInput.value });
+    });
+
+    bar.querySelectorAll<HTMLButtonElement>('[data-hub-toggle]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const key = btn.dataset.hubToggle as
+          | 'onlyFavorites'
+          | 'onlyRepeatable'
+          | 'onlyHighCommunity'
+          | 'onlyWorthDoing'
+          | 'showHidden';
+        const cur = this.sbcHubPrefs.getFilter();
+        this.sbcHubPrefs.setFilter({ [key]: !cur[key] });
+      });
+    });
+
+    const sortSel = bar.querySelector('[data-hub="sort"]') as HTMLSelectElement | null;
+    sortSel?.addEventListener('change', () => {
+      this.sbcHubPrefs.setFilter({ sortBy: sortSel.value as SBCHubSortMode });
+    });
+
+    bar.querySelector('[data-hub="unhide-all"]')?.addEventListener('click', () => {
+      const restored = this.sbcHubPrefs.unhideAll();
+      if (restored > 0) {
+        this.redecorateVisibleCards();
+        this.showToast(`👁 已還原 ${restored} 個已隱藏 SBC`, 'info');
+      }
+    });
+
+    containerEl.prepend(bar);
+    this.syncSBCHubToolbarDom();
+    this.applySBCHubFilters();
+  }
+
+  private syncSBCHubToolbarDom(): void {
+    if (typeof document === 'undefined') return;
+    const f = this.sbcHubPrefs.getFilter();
+    const counts = this.sbcHubPrefs.getCounts();
+
+    document.querySelectorAll<HTMLElement>('.fc27e-sbc-hub-toolbar').forEach((bar) => {
+      const searchEl = bar.querySelector('[data-hub="search"]') as HTMLInputElement | null;
+      if (searchEl && document.activeElement !== searchEl && searchEl.value !== f.searchQuery) {
+        searchEl.value = f.searchQuery;
+      }
+      const toggleLabels: Record<string, { active: boolean; text: string }> = {
+        onlyFavorites: {
+          active: f.onlyFavorites,
+          text: counts.favoriteCount > 0 ? `⭐ 收藏 (${counts.favoriteCount})` : '⭐ 收藏',
+        },
+        onlyRepeatable: { active: f.onlyRepeatable, text: '♻️ 可重複' },
+        onlyHighCommunity: { active: f.onlyHighCommunity, text: '👍 好評 ≥75%' },
+        onlyWorthDoing: { active: f.onlyWorthDoing, text: '🔥 必做/值得' },
+        showHidden: {
+          active: f.showHidden,
+          text: counts.hiddenCount > 0 ? `🙈 已隱藏 (${counts.hiddenCount})` : '🙈 已隱藏',
+        },
+      };
+      bar.querySelectorAll<HTMLButtonElement>('[data-hub-toggle]').forEach((btn) => {
+        const key = btn.dataset.hubToggle ?? '';
+        const info = toggleLabels[key];
+        if (!info) return;
+        btn.classList.toggle('is-active', info.active);
+        btn.textContent = info.text;
+      });
+      const sortEl = bar.querySelector('[data-hub="sort"]') as HTMLSelectElement | null;
+      if (sortEl && sortEl.value !== f.sortBy) {
+        sortEl.value = f.sortBy;
+      }
+      const unhideBtn = bar.querySelector('[data-hub="unhide-all"]') as HTMLButtonElement | null;
+      if (unhideBtn) {
+        unhideBtn.style.display = counts.hiddenCount > 0 ? '' : 'none';
+      }
+    });
+    this.syncSoftbanDom();
+  }
+
+  private applySBCHubFilterToTile(tileEl: HTMLElement): boolean {
+    const meta = this.decoratedSbcTileMeta.get(tileEl);
+    if (!meta) return true;
+    const { summary, assessment } = meta;
+    const f = this.sbcHubPrefs.getFilter();
+    const isFav = this.sbcHubPrefs.isFavorite(summary.id);
+    const isHidden = this.sbcHubPrefs.isHidden(summary.id);
+
+    let visible = true;
+    if (!this.deps.settings.enableSbcHubToolbar) {
+      tileEl.classList.remove('fc27e-tile-hidden', 'fc27e-tile-fav', 'fc27e-tile-is-hidden-marked');
+      tileEl.style.order = '';
+      return true;
+    }
+
+    if (isHidden && !f.showHidden) visible = false;
+    if (visible && f.onlyFavorites && !isFav) visible = false;
+    if (visible && f.onlyRepeatable && !summary.repeatable) visible = false;
+    if (visible && f.onlyHighCommunity) {
+      const comm = assessment.communityRating;
+      if (!comm || comm.totalVotes <= 0 || comm.upvotePct < 75) visible = false;
+    }
+    if (visible && f.onlyWorthDoing) {
+      if (assessment.verdict !== 'must_do' && assessment.verdict !== 'worth_it') visible = false;
+    }
+    if (visible && f.searchQuery.trim()) {
+      const q = f.searchQuery.trim().toLowerCase();
+      const hay = `${summary.name} ${summary.description ?? ''} ${assessment.rewardSummary}`.toLowerCase();
+      if (!hay.includes(q)) visible = false;
+    }
+
+    tileEl.classList.toggle('fc27e-tile-hidden', !visible);
+    tileEl.classList.toggle('fc27e-tile-fav', isFav);
+    tileEl.classList.toggle('fc27e-tile-is-hidden-marked', isHidden && f.showHidden);
+    return visible;
+  }
+
+  public applySBCHubFilters(): void {
+    if (typeof document === 'undefined') return;
+    const tiles = Array.from(document.querySelectorAll<HTMLElement>('[data-fc27e-sbc-tile="1"]'));
+    const f = this.sbcHubPrefs.getFilter();
+    let visibleCount = 0;
+
+    const byParent = new Map<HTMLElement, HTMLElement[]>();
+    for (const tile of tiles) {
+      if (this.applySBCHubFilterToTile(tile)) {
+        visibleCount += 1;
+      }
+      const parent = tile.parentElement;
+      if (parent) {
+        const arr = byParent.get(parent) ?? [];
+        arr.push(tile);
+        byParent.set(parent, arr);
+      }
+    }
+
+    if (this.deps.settings.enableSbcHubToolbar) {
+      for (const [, group] of byParent.entries()) {
+        if (f.sortBy === 'default') {
+          for (const el of group) {
+            const setId = el.dataset.sbcSetId ?? '';
+            el.style.order = this.sbcHubPrefs.isFavorite(setId) ? '-1' : '';
+          }
+          continue;
+        }
+        const sorted = group.slice().sort((a, b) => {
+          const ma = this.decoratedSbcTileMeta.get(a);
+          const mb = this.decoratedSbcTileMeta.get(b);
+          if (!ma || !mb) return 0;
+          if (f.sortBy === 'community_desc') {
+            const pa = ma.assessment.communityRating?.totalVotes
+              ? ma.assessment.communityRating.upvotePct
+              : -1;
+            const pb = mb.assessment.communityRating?.totalVotes
+              ? mb.assessment.communityRating.upvotePct
+              : -1;
+            if (pb !== pa) return pb - pa;
+          } else if (f.sortBy === 'score_desc') {
+            if (mb.assessment.score !== ma.assessment.score) {
+              return mb.assessment.score - ma.assessment.score;
+            }
+          } else if (f.sortBy === 'cost_asc') {
+            const ca = ma.assessment.estimatedMarketCost ?? Number.MAX_SAFE_INTEGER;
+            const cb = mb.assessment.estimatedMarketCost ?? Number.MAX_SAFE_INTEGER;
+            if (ca !== cb) return ca - cb;
+          } else if (f.sortBy === 'name_asc') {
+            const cmp = ma.summary.name.localeCompare(mb.summary.name);
+            if (cmp !== 0) return cmp;
+          }
+          const fa = this.sbcHubPrefs.isFavorite(ma.summary.id) ? 1 : 0;
+          const fb = this.sbcHubPrefs.isFavorite(mb.summary.id) ? 1 : 0;
+          return fb - fa;
+        });
+        sorted.forEach((el, idx) => {
+          el.style.order = String(idx + 1);
+        });
+      }
+    }
+
+    document.querySelectorAll<HTMLElement>('.fc27e-sbc-hub-toolbar [data-hub="count"]').forEach((el) => {
+      el.textContent = tiles.length > 0 ? `顯示 ${visibleCount}/${tiles.length}` : '';
+    });
+  }
+
+  private formatDecimalPillContent(dec: SquadDecimalRating | null): {
+    html: string;
+    title: string;
+  } {
+    if (!dec || dec.filledCount === 0) {
+      return {
+        html: '📊 OVR —',
+        title: '精確小數陣容評分（填入球員後即時計算）',
+      };
+    }
+    const decStr = dec.decimalRating.toFixed(2);
+    const gapHtml =
+      dec.pointsToNext > 0 && dec.nextRating <= 99
+        ? ` <small>· 差 ${dec.pointsToNext} 分升 ${dec.nextRating}</small>`
+        : '';
+    return {
+      html: `📊 ${decStr}${gapHtml}`,
+      title: `EA 官方精確陣容評分：${dec.integerRating}（小數 ${decStr} · 已放 ${dec.filledCount}/11 人${
+        dec.pointsToNext > 0 && dec.nextRating <= 99
+          ? ` · 再加 ${dec.pointsToNext} 評分點升至 ${dec.nextRating}`
+          : ''
+      }）`,
+    };
+  }
+
+  public updateLiveSquadRatings(ratings: number[]): void {
+    this.liveDecimalRating = calcSquadRatingDecimal(ratings);
+    if (typeof document === 'undefined') return;
+    const fmt = this.formatDecimalPillContent(this.liveDecimalRating);
+    document.querySelectorAll<HTMLElement>('[data-el="decimal-pill"]').forEach((el) => {
+      el.style.display = '';
+      el.innerHTML = fmt.html;
+      el.title = fmt.title;
+      el.dataset.decimalRating = this.liveDecimalRating
+        ? this.liveDecimalRating.decimalRating.toFixed(2)
+        : '';
+      el.dataset.pointsToNext = this.liveDecimalRating
+        ? String(this.liveDecimalRating.pointsToNext)
+        : '';
+    });
+  }
+
+  public async handleApplyBoundOrDefaultTemplate(): Promise<void> {
+    const challenge = await this.deps.bridge.getCurrentChallenge();
+    if (!challenge) {
+      this.showToast('請先進入任何 SBC 挑戰頁面', 'warning');
+      return;
+    }
+    const bound = this.deps.templateStore.getBoundTemplate(challenge);
+    if (bound) {
+      await this.handleApplyTemplate(bound);
+      return;
+    }
+    const all = this.deps.templateStore.getAll();
+    const fallback =
+      challenge.kind === 'streamlined'
+        ? all.find((t) => t.targetMode === 'streamlined') ?? all[0]
+        : all.find((t) => t.id === 'preset-dups-storage') ?? all[0];
+    if (fallback) {
+      await this.handleApplyTemplate(fallback);
+    }
+  }
+
+  private async syncInlineSBCBarDom(): Promise<void> {
+    if (typeof document === 'undefined') return;
+    const bars = Array.from(document.querySelectorAll<HTMLElement>('.fc27e-inline-sbc-bar'));
+    if (bars.length === 0) return;
+
+    const challenge = await this.deps.bridge.getCurrentChallenge();
+    const boundTpl = challenge ? this.deps.templateStore.getBoundTemplate(challenge) : null;
+    const allTemplates = this.deps.templateStore.getAll();
+
+    const effectiveDec: SquadDecimalRating | null =
+      challenge?.kind === 'streamlined'
+        ? null
+        : this.liveDecimalRating ??
+          (this.lastTradResult && this.solvedChallengeId === challenge?.id
+            ? calcSquadRatingDecimal(this.lastTradResult.squad.map((p) => p?.rating ?? 0))
+            : null);
+    const decFmt = this.formatDecimalPillContent(effectiveDec);
+
+    let verdictBadgeHtml = '';
+    let verdictClass = 'fc27e-verdict-pill';
+    let verdictTitle = '';
+    if (challenge) {
+      const comm =
+        this.deps.sbcCommunityService?.lookup({
+          setId: challenge.setId,
+          imageId: challenge.setImageId,
+          rewardDefIds: extractRewardDefIds(challenge.awards),
+          setName: challenge.setName,
+          name: challenge.name,
+        }) ?? null;
+      const assessment = evaluateSBCChallengeValue(
+        challenge,
+        {
+          traditional:
+            challenge.kind === 'traditional' && this.solvedChallengeId === challenge.id
+              ? this.lastTradResult
+              : null,
+          streamlined:
+            challenge.kind === 'streamlined' && this.solvedChallengeId === challenge.id
+              ? this.lastStreamResult
+              : null,
+        },
+        { communityRating: comm, platform: this.deps.settings.pricePlatform }
+      );
+      verdictClass = `fc27e-verdict-pill is-${assessment.verdict}`;
+      const commSuffix =
+        comm && comm.totalVotes > 0
+          ? ` · ${comm.upvotePct >= 50 ? '👍' : '👎'}${comm.upvotePct}%`
+          : '';
+      verdictBadgeHtml = `${this.escapeHtml(assessment.badgeText)}${commSuffix}`;
+      verdictTitle = `${assessment.verdictLabel} (${assessment.score}/100)${
+        assessment.estimatedMarketCost
+          ? ` · 預估市價 ~${formatCompactPrice(assessment.estimatedMarketCost)}`
+          : ''
+      }`;
+    }
+
+    const plans =
+      challenge && this.solvedChallengeId === challenge.id
+        ? challenge.kind === 'traditional'
+          ? this.tradPlans.map((p) => ({
+              id: p.id,
+              label: `${p.badge} ${p.name}`,
+              ok: p.result.success,
+              meta: `OVR ${p.result.evaluation.squadRating}`,
+            }))
+          : this.streamPlans.map((p) => ({
+              id: p.id,
+              label: `${p.badge} ${p.name}`,
+              ok: p.result.success,
+              meta: `+${p.result.addedScore}`,
+            }))
+        : [];
+
+    for (const bar of bars) {
+      const decEl = bar.querySelector('[data-el="decimal-pill"]') as HTMLElement | null;
+      if (decEl) {
+        if (challenge?.kind === 'streamlined') {
+          decEl.style.display = 'none';
+        } else {
+          decEl.style.display = '';
+          decEl.innerHTML = decFmt.html;
+          decEl.title = decFmt.title;
+          decEl.dataset.decimalRating = effectiveDec ? effectiveDec.decimalRating.toFixed(2) : '';
+          decEl.dataset.pointsToNext = effectiveDec ? String(effectiveDec.pointsToNext) : '';
+        }
+      }
+
+      const verdictEl = bar.querySelector('[data-el="inline-verdict"]') as HTMLElement | null;
+      if (verdictEl) {
+        if (verdictBadgeHtml) {
+          verdictEl.style.display = '';
+          verdictEl.className = verdictClass;
+          verdictEl.innerHTML = verdictBadgeHtml;
+          verdictEl.title = verdictTitle;
+        } else {
+          verdictEl.style.display = 'none';
+        }
+      }
+
+      const tplBtn = bar.querySelector('[data-act="tpl"]') as HTMLButtonElement | null;
+      if (tplBtn) {
+        if (boundTpl) {
+          const shortName =
+            boundTpl.name.length > 12 ? `${boundTpl.name.slice(0, 12)}…` : boundTpl.name;
+          tplBtn.textContent = `📋 ${shortName}`;
+          tplBtn.title = `已綁定模板「${boundTpl.name}」${
+            boundTpl.recipeText ? ` (${boundTpl.recipeText})` : ''
+          } — 點擊或 Alt+T 立即套用`;
+          tplBtn.dataset.boundTplId = boundTpl.id;
+        } else {
+          tplBtn.textContent = '📋 套用模板';
+          tplBtn.title = '打開模板頁（按 📌 可為呢個 SBC 綁定專屬模板，Alt+T 一鍵套用）';
+          delete tplBtn.dataset.boundTplId;
+        }
+      }
+
+      const bindRow = bar.querySelector('[data-el="inline-bind-row"]') as HTMLElement | null;
+      if (bindRow) {
+        if (this.inlineBindOpen && challenge) {
+          bindRow.style.display = '';
+          bindRow.innerHTML = `
+            <span>📌 綁定模板到此 SBC：</span>
+            <select class="fc27e-hub-sort" data-act="bind-select" style="flex:1;min-width:140px;">
+              <option value="">（未綁定）</option>
+              ${allTemplates
+                .map(
+                  (t) =>
+                    `<option value="${this.escapeHtml(t.id)}" ${
+                      boundTpl?.id === t.id ? 'selected' : ''
+                    }>${this.escapeHtml(t.name)}${
+                      t.recipeText ? ` [${this.escapeHtml(t.recipeText)}]` : ''
+                    }</option>`
+                )
+                .join('')}
+            </select>
+          `;
+        } else {
+          bindRow.style.display = 'none';
+        }
+      }
+
+      const plansRow = bar.querySelector('[data-el="inline-plans"]') as HTMLElement | null;
+      if (plansRow) {
+        if (plans.length > 0) {
+          plansRow.style.display = '';
+          plansRow.innerHTML = plans
+            .map(
+              (p) =>
+                `<button type="button" class="fc27e-inline-plan-chip ${
+                  p.id === this.selectedPlanId ? 'is-selected' : ''
+                }" data-inline-plan="${p.id}" style="${p.ok ? '' : 'opacity:0.55;'}">${this.escapeHtml(
+                  p.label
+                )} · ${this.escapeHtml(p.meta)}</button>`
+            )
+            .join('');
+        } else {
+          plansRow.style.display = 'none';
+          plansRow.innerHTML = '';
+        }
+      }
+    }
+
+    this.syncSoftbanDom();
   }
 
   public injectInlineSBCBar(containerEl: HTMLElement): void {
-    if (!containerEl || containerEl.querySelector('.fc27e-inline-sbc-bar')) return;
+    if (!containerEl) return;
+    if (containerEl.querySelector('.fc27e-inline-sbc-bar')) {
+      void this.syncInlineSBCBarDom();
+      return;
+    }
     const bar = document.createElement('div');
     bar.className = 'fc27e-inline-sbc-bar';
     bar.innerHTML = `
-      <button type="button" class="fc27e-btn fc27e-btn-primary fc27e-btn-sm" data-act="solve">⚡ 智能一鍵填陣</button>
-      <button type="button" class="fc27e-btn fc27e-btn-sm" data-act="dups">💧 只交重複卡</button>
-      <button type="button" class="fc27e-btn fc27e-btn-sm" data-act="tpl">📋 套用模板</button>
-      <button type="button" class="fc27e-btn fc27e-btn-sm" data-act="open">⚙️ 工具箱</button>
-      <span class="fc27e-inline-status"></span>
+      <div class="fc27e-inline-sbc-top">
+        <div class="fc27e-inline-sbc-meta">
+          <span class="fc27e-decimal-pill" data-el="decimal-pill">📊 OVR —</span>
+          <span class="fc27e-verdict-pill" data-el="inline-verdict" style="display:none;"></span>
+        </div>
+        <div class="fc27e-inline-sbc-meta">
+          ${this.renderSoftbanPillHtml()}
+          <span class="fc27e-inline-status"></span>
+        </div>
+      </div>
+      <div class="fc27e-inline-sbc-actions">
+        <button type="button" class="fc27e-btn fc27e-btn-primary fc27e-btn-sm" data-act="solve">⚡ 智能一鍵填陣</button>
+        <button type="button" class="fc27e-btn fc27e-btn-sm" data-act="dups">💧 只交重複卡</button>
+        <button type="button" class="fc27e-btn fc27e-btn-sm" data-act="tpl">📋 套用模板</button>
+        <button type="button" class="fc27e-btn fc27e-btn-sm" data-act="bind-toggle" title="綁定常用模板到呢個 SBC（之後一按或 Alt+T 即用）">📌</button>
+        <button type="button" class="fc27e-btn fc27e-btn-sm" data-act="clear" title="清空目前陣容">🧹</button>
+        <button type="button" class="fc27e-btn fc27e-btn-sm" data-act="open">⚙️ 工具箱</button>
+      </div>
+      <div class="fc27e-inline-bind-row" data-el="inline-bind-row" style="display:none;"></div>
+      <div class="fc27e-inline-plans" data-el="inline-plans" style="display:none;"></div>
     `;
     bar.querySelector('[data-act="solve"]')?.addEventListener('click', () => {
       void this.handleSolveCurrent('complete');
@@ -1199,14 +1954,52 @@ export class AppUI {
     bar.querySelector('[data-act="dups"]')?.addEventListener('click', () => {
       void this.handleSolveCurrent('duplicates_only');
     });
-    bar.querySelector('[data-act="tpl"]')?.addEventListener('click', () => {
-      this.openDrawer('templates');
+    bar.querySelector('[data-act="tpl"]')?.addEventListener('click', async () => {
+      const challenge = await this.deps.bridge.getCurrentChallenge();
+      const bound = challenge ? this.deps.templateStore.getBoundTemplate(challenge) : null;
+      if (bound) {
+        await this.handleApplyTemplate(bound);
+      } else {
+        this.openDrawer('templates');
+      }
+    });
+    bar.querySelector('[data-act="bind-toggle"]')?.addEventListener('click', () => {
+      this.inlineBindOpen = !this.inlineBindOpen;
+      void this.syncInlineSBCBarDom();
+    });
+    bar.querySelector('[data-act="clear"]')?.addEventListener('click', () => {
+      void this.handleClearCurrent();
     });
     bar.querySelector('[data-act="open"]')?.addEventListener('click', () => {
       this.openDrawer('sbc');
     });
+    bar.addEventListener('click', (e) => {
+      const target = e.target as HTMLElement | null;
+      const planBtn = target?.closest?.('[data-inline-plan]') as HTMLElement | null;
+      if (planBtn) {
+        const pid = planBtn.dataset.inlinePlan as SBCPlanId | undefined;
+        if (pid) void this.handleSelectPlan(pid);
+      }
+    });
+    bar.addEventListener('change', async (e) => {
+      const target = e.target as HTMLSelectElement | null;
+      if (target?.dataset.act !== 'bind-select') return;
+      const challenge = await this.deps.bridge.getCurrentChallenge();
+      if (!challenge) return;
+      const tplId = target.value;
+      if (!tplId) {
+        this.deps.templateStore.unbindChallenge(challenge);
+        this.showToast(`已取消「${challenge.name}」嘅模板綁定`, 'info');
+      } else if (this.deps.templateStore.bindToChallenge(challenge, tplId)) {
+        const tpl = this.deps.templateStore.getById(tplId);
+        this.showToast(`📌 已將模板「${tpl?.name ?? tplId}」綁定至「${challenge.name}」`, 'success');
+      }
+      this.inlineBindOpen = false;
+      void this.syncInlineSBCBarDom();
+    });
     containerEl.prepend(bar);
     this.syncLiveStatusDom();
+    void this.syncInlineSBCBarDom();
   }
 
   public injectInlinePackBar(
@@ -1406,6 +2199,7 @@ export class AppUI {
         const res = preferred.result;
         this.lastTradResult = res;
         this.lastStreamResult = null;
+        this.liveDecimalRating = calcSquadRatingDecimal(res.squad.map((p) => p?.rating ?? 0));
 
         this.setLiveStatus({
           active: true,
@@ -1434,6 +2228,7 @@ export class AppUI {
           this.showToast(msg, 'warning');
         }
 
+        void this.syncInlineSBCBarDom();
         this.deps.onStateChange?.();
         if (this.isOpen) await this.renderDrawer();
         return res;
@@ -1459,6 +2254,7 @@ export class AppUI {
         this.tradPlans = [];
         this.lastStreamResult = res;
         this.lastTradResult = null;
+        this.liveDecimalRating = null;
         const msg =
           res.selectedItems.length > 0
             ? `💧 重複卡方案：選中 ${res.selectedItems.length} 張 (+${res.addedScore} 分)`
@@ -1470,6 +2266,7 @@ export class AppUI {
           percent: 100,
         });
         this.showToast(msg, res.selectedItems.length > 0 ? 'info' : 'warning');
+        void this.syncInlineSBCBarDom();
         this.deps.onStateChange?.();
         if (this.isOpen) await this.renderDrawer();
         return res;
@@ -1509,6 +2306,7 @@ export class AppUI {
       const res = preferred.result;
       this.lastStreamResult = res;
       this.lastTradResult = null;
+      this.liveDecimalRating = null;
       const validCount = plans.filter((p) => p.result.success).length;
       const tlFreed = countTransferListSlotsFreed(res.selectedItems);
 
@@ -1524,6 +2322,7 @@ export class AppUI {
         this.setLiveStatus({ active: false, stage: 'warning', message: msg, percent: 100 });
         this.showToast(msg, 'warning');
       }
+      void this.syncInlineSBCBarDom();
       this.deps.onStateChange?.();
       if (this.isOpen) await this.renderDrawer();
       return res;
@@ -1576,6 +2375,7 @@ export class AppUI {
       this.selectedPlanId = plan.id;
       this.lastTradResult = plan.result;
       this.lastStreamResult = null;
+      this.liveDecimalRating = calcSquadRatingDecimal(plan.result.squad.map((p) => p?.rating ?? 0));
       this.slotSwapHistory.clear();
       this.excludedSwapIds.clear();
       this.openSwapPickerSlot = null;
@@ -1613,6 +2413,7 @@ export class AppUI {
           this.syncLiveStatusDom();
         }
       }
+      void this.syncInlineSBCBarDom();
       this.deps.onStateChange?.();
       if (this.isOpen) await this.renderDrawer();
       return;
@@ -1623,6 +2424,7 @@ export class AppUI {
     this.selectedPlanId = plan.id;
     this.lastStreamResult = plan.result;
     this.lastTradResult = null;
+    this.liveDecimalRating = null;
     this.slotSwapHistory.clear();
     this.excludedSwapIds.clear();
     this.openSwapPickerSlot = null;
@@ -1630,6 +2432,7 @@ export class AppUI {
       `已切換至「${plan.badge} ${plan.name}」（${plan.result.selectedItems.length} 張 · +${plan.result.addedScore} 分）`,
       'info'
     );
+    void this.syncInlineSBCBarDom();
     this.deps.onStateChange?.();
     if (this.isOpen) await this.renderDrawer();
   }
@@ -1821,6 +2624,7 @@ export class AppUI {
     );
 
     this.lastTradResult = updatedResult;
+    this.liveDecimalRating = calcSquadRatingDecimal(updatedResult.squad.map((p) => p?.rating ?? 0));
     const planEntry = this.tradPlans.find((p) => p.id === this.selectedPlanId);
     if (planEntry) {
       planEntry.result = updatedResult;
@@ -1848,6 +2652,7 @@ export class AppUI {
         percent: 100,
       });
       this.showToast(msg, saveRes.success ? 'success' : 'warning');
+      void this.syncInlineSBCBarDom();
       this.deps.onStateChange?.();
       if (this.isOpen) await this.renderDrawer();
       return saveRes.success;
@@ -1912,6 +2717,7 @@ export class AppUI {
       }
 
       this.lastTradResult = res;
+      this.liveDecimalRating = calcSquadRatingDecimal(res.squad.map((p) => p?.rating ?? 0));
       const planEntry = this.tradPlans.find((p) => p.id === this.selectedPlanId);
       if (planEntry) {
         planEntry.result = res;
@@ -1931,6 +2737,7 @@ export class AppUI {
         percent: 100,
       });
       this.showToast(msg, saveRes.success ? 'success' : 'warning');
+      void this.syncInlineSBCBarDom();
       this.deps.onStateChange?.();
       if (this.isOpen) await this.renderDrawer();
       return saveRes.success;
@@ -2035,10 +2842,12 @@ export class AppUI {
       this.lastStreamResult = null;
       this.streamPlans = [];
     }
+    this.liveDecimalRating = null;
     this.slotSwapHistory.clear();
     this.excludedSwapIds.clear();
     this.openSwapPickerSlot = null;
     this.showToast('已清空目前 SBC 預選陣容', 'info');
+    void this.syncInlineSBCBarDom();
     this.deps.onStateChange?.();
     if (this.isOpen) await this.renderDrawer();
   }
@@ -2076,6 +2885,7 @@ export class AppUI {
       if (this.deps.bridge.isMock || submitRes.newScore > prevScore) {
         this.handlePoolMutated({
           reason: 'sbc_submit',
+          challengeId: challenge.id,
           removedIds: selectedItems.map((p) => p.id),
           label: `Streamlined SBC 已提交（消耗 ${selectedItems.length} 張卡），正在自動刷新卡池...`,
         });
@@ -2113,6 +2923,7 @@ export class AppUI {
       this.lastPoolCount = inventory.length;
       this.lastPoolRefreshAt = Date.now();
       this.poolStale = false;
+      this.solvedChallengeId = challenge.id;
       this.lastSolvePool = inventory.slice();
       this.lastSolveActiveIds = new Set(activeIds);
       this.selectedPlanId = 'balanced';
@@ -2139,6 +2950,9 @@ export class AppUI {
       if (challenge.kind === 'traditional') {
         this.lastTradResult = res as TraditionalSolveResult;
         this.lastStreamResult = null;
+        this.liveDecimalRating = calcSquadRatingDecimal(
+          this.lastTradResult.squad.map((p) => p?.rating ?? 0)
+        );
         this.setLiveStatus({
           active: true,
           stage: 'save',
@@ -2146,17 +2960,19 @@ export class AppUI {
           percent: 90,
         });
         await this.deps.bridge.saveTraditionalSquad(challenge, this.lastTradResult.squad);
-        const msg = `📋 已套用模板「${template.name}」`;
+        const msg = `📋 已套用模板「${template.name}」· OVR ${this.lastTradResult.evaluation.squadRating} (${this.liveDecimalRating.decimalRating.toFixed(2)})`;
         this.setLiveStatus({ active: false, stage: 'done', message: msg, percent: 100 });
         this.showToast(msg, 'success');
       } else {
         this.lastStreamResult = res as StreamlinedSolveResult;
         this.lastTradResult = null;
+        this.liveDecimalRating = null;
         const msg = `📋 已套用模板「${template.name}」：+${this.lastStreamResult.addedScore} 分`;
         this.setLiveStatus({ active: false, stage: 'done', message: msg, percent: 100 });
         this.showToast(msg, 'success');
       }
       this.activeTab = 'sbc';
+      void this.syncInlineSBCBarDom();
       this.deps.onStateChange?.();
       if (this.isOpen) await this.renderDrawer();
     } catch (err) {
@@ -2458,7 +3274,7 @@ export class AppUI {
         await this.renderSbcTab(body);
         break;
       case 'templates':
-        this.renderTemplatesTab(body);
+        await this.renderTemplatesTab(body);
         break;
       case 'locks':
         await this.renderLocksTab(body);
@@ -2645,6 +3461,28 @@ export class AppUI {
         </div>`;
     };
 
+    const boundTpl = this.deps.templateStore.getBoundTemplate(current);
+    const allTemplates = this.deps.templateStore.getAll();
+    const softbanPillHtml = this.renderSoftbanPillHtml();
+    const boundTplBarHtml = `
+      <div class="fc27e-inline-bind-row" style="margin-top:8px;">
+        <span>📌 綁定模板</span>
+        <select class="fc27e-hub-sort" data-el="sbc-bind-select" style="flex:1;min-width:120px;">
+          <option value="">（未綁定 · Alt+T 用預設）</option>
+          ${allTemplates
+            .map(
+              (t) =>
+                `<option value="${esc(t.id)}" ${boundTpl?.id === t.id ? 'selected' : ''}>${esc(
+                  t.name
+                )}${t.recipeText ? ` [${esc(t.recipeText)}]` : ''}</option>`
+            )
+            .join('')}
+        </select>
+        <button type="button" class="fc27e-btn fc27e-btn-sm" data-el="btn-apply-bound" ${
+          boundTpl ? '' : 'disabled'
+        }>📋 套用</button>
+      </div>`;
+
     if (current.kind === 'traditional') {
       const trad = current as TraditionalSBCChallenge;
       const ev = this.lastTradResult?.evaluation;
@@ -2773,12 +3611,16 @@ export class AppUI {
             .join('')
         : '';
 
+      const tradDecimal = this.lastTradResult
+        ? calcSquadRatingDecimal(this.lastTradResult.squad.map((p) => p?.rating ?? 0))
+        : null;
+
       body.innerHTML = `
         ${selectorHtml}
         <div class="fc27e-card">
           <div class="fc27e-card-title">
             <span>${esc(trad.name)}</span>
-            <span class="fc27e-row" style="gap:4px;">${poolBadgeHtml}<span class="fc27e-chip">${trad.formationName}</span></span>
+            <span class="fc27e-row" style="gap:4px;">${softbanPillHtml}${poolBadgeHtml}<span class="fc27e-chip">${trad.formationName}</span></span>
           </div>
           <div class="fc27e-row" style="margin-bottom:8px;">
             <button type="button" class="fc27e-btn fc27e-btn-primary" data-el="btn-solve">⚡ 多方案一鍵求解</button>
@@ -2807,6 +3649,7 @@ export class AppUI {
                     .join('')
             }
           </div>
+          ${boundTplBarHtml}
         </div>
         ${tradVerdictHtml}
         ${plansHtml}
@@ -2821,8 +3664,22 @@ export class AppUI {
             <span style="font-size:11px;color:#94a3b8;">${this.lastTradResult.elapsedMs}ms</span>
           </div>
           <div style="display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:5px;margin-bottom:8px;">
-            <div class="fc27e-stat" title="EA 官方 11 人公式（磚塊/空位計 0 分，再加高於均分嘅超額）"><div class="fc27e-stat-val">${this.lastTradResult.evaluation.squadRating}</div><div class="fc27e-stat-lbl">${
-              trad.brickIndices.length > 0 ? `評分(含${trad.brickIndices.length}磚)` : '評分'
+            <div class="fc27e-stat" title="EA 官方 11 人精確公式（小數 ${
+              tradDecimal ? tradDecimal.decimalRating.toFixed(2) : '—'
+            }${
+              tradDecimal && tradDecimal.pointsToNext > 0 && tradDecimal.nextRating <= 99
+                ? ` · 再加 ${tradDecimal.pointsToNext} 分升 ${tradDecimal.nextRating}`
+                : ''
+            }）"><div class="fc27e-stat-val">${this.lastTradResult.evaluation.squadRating}</div><div class="fc27e-stat-lbl" data-el="drawer-decimal-rating">${
+              tradDecimal
+                ? `${tradDecimal.decimalRating.toFixed(2)}${
+                    tradDecimal.pointsToNext > 0 && tradDecimal.nextRating <= 99
+                      ? ` · 差${tradDecimal.pointsToNext}升${tradDecimal.nextRating}`
+                      : ''
+                  }`
+                : trad.brickIndices.length > 0
+                ? `評分(含${trad.brickIndices.length}磚)`
+                : '評分'
             }</div></div>
             <div class="fc27e-stat"><div class="fc27e-stat-val">${this.lastTradResult.evaluation.totalChem}</div><div class="fc27e-stat-lbl">化學</div></div>
             <div class="fc27e-stat"><div class="fc27e-stat-val">${formatCompactPrice(this.lastTradResult.totalCoinValue)}</div><div class="fc27e-stat-lbl">預估金幣</div></div>
@@ -2967,7 +3824,7 @@ export class AppUI {
         <div class="fc27e-card">
           <div class="fc27e-card-title">
             <span>${esc(st.name)}</span>
-            <span class="fc27e-row" style="gap:4px;">${poolBadgeHtml}<span class="fc27e-chip is-pass">FC 27 分數制</span></span>
+            <span class="fc27e-row" style="gap:4px;">${softbanPillHtml}${poolBadgeHtml}<span class="fc27e-chip is-pass">FC 27 分數制</span></span>
           </div>
           <div style="display:flex;justify-content:space-between;font-size:11px;margin-bottom:4px;color:#cbd5e1;">
             <span>目前進度：<strong>${st.currentScore}</strong> / ${st.targetScore}</span>
@@ -2982,6 +3839,7 @@ export class AppUI {
             <button type="button" class="fc27e-btn" data-el="btn-clear">🧹 重置</button>
             <button type="button" class="fc27e-btn fc27e-btn-sm" data-el="btn-refresh-pool" title="立即重新讀取球會、倉庫與未分配卡池">↻ 刷新卡池</button>
           </div>
+          ${boundTplBarHtml}
         </div>
         ${streamVerdictHtml}
         ${streamPlansHtml}
@@ -3017,11 +3875,28 @@ export class AppUI {
       this.lastStreamResult = null;
       this.tradPlans = [];
       this.streamPlans = [];
+      this.liveDecimalRating = null;
       this.slotSwapHistory.clear();
       this.excludedSwapIds.clear();
       this.openSwapPickerSlot = null;
+      void this.syncInlineSBCBarDom();
       this.deps.onStateChange?.();
       void this.renderDrawer();
+    });
+    body.querySelector('[data-el="sbc-bind-select"]')?.addEventListener('change', (e) => {
+      const tplId = (e.target as HTMLSelectElement).value;
+      if (!tplId) {
+        this.deps.templateStore.unbindChallenge(current);
+        this.showToast(`已取消「${current.name}」嘅模板綁定`, 'info');
+      } else if (this.deps.templateStore.bindToChallenge(current, tplId)) {
+        const tpl = this.deps.templateStore.getById(tplId);
+        this.showToast(`📌 已將模板「${tpl?.name ?? tplId}」綁定至「${current.name}」`, 'success');
+      }
+      void this.renderDrawer();
+    });
+    body.querySelector('[data-el="btn-apply-bound"]')?.addEventListener('click', () => {
+      const bound = this.deps.templateStore.getBoundTemplate(current);
+      if (bound) void this.handleApplyTemplate(bound);
     });
     body.querySelectorAll('[data-plan-id]').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -3132,40 +4007,77 @@ export class AppUI {
     });
   }
 
-  private renderTemplatesTab(body: HTMLDivElement): void {
+  private async renderTemplatesTab(body: HTMLDivElement): Promise<void> {
     const templates = this.deps.templateStore.getAll();
+    const currentChallenge = await this.deps.bridge.getCurrentChallenge();
+    const boundTpl = currentChallenge
+      ? this.deps.templateStore.getBoundTemplate(currentChallenge)
+      : null;
+    const esc = (s: string) => this.escapeHtml(s);
+
     body.innerHTML = `
       <div class="fc27e-card">
-        <div class="fc27e-card-title"><span>預設與自訂 SBC 模板</span></div>
+        <div class="fc27e-card-title">
+          <span>預設與自訂 SBC 模板</span>
+          ${
+            currentChallenge
+              ? `<span class="fc27e-chip">${
+                  boundTpl ? `📌 已綁定：${esc(boundTpl.name)}` : '未綁定模板'
+                }</span>`
+              : ''
+          }
+        </div>
         ${templates
-          .map(
-            (t) => `
+          .map((t) => {
+            const recipeLabel =
+              t.recipeText || (t.segments && t.segments.length > 0 ? formatTemplateRecipe(t.segments) : '');
+            const isBound = Boolean(boundTpl && boundTpl.id === t.id);
+            return `
           <div class="fc27e-player-row" style="align-items:flex-start;flex-direction:column;gap:5px;margin-bottom:6px;">
             <div style="display:flex;width:100%;justify-content:space-between;align-items:center;gap:6px;">
-              <strong>${t.name}</strong>
-              <span class="fc27e-chip">${t.targetMode === 'streamlined' ? '分數制' : '11 人'}</span>
+              <strong>${esc(t.name)}</strong>
+              <span class="fc27e-row" style="gap:4px;">
+                ${recipeLabel ? `<span class="fc27e-recipe-badge">${esc(recipeLabel)}</span>` : ''}
+                <span class="fc27e-chip">${t.targetMode === 'streamlined' ? '分數制' : '11 人'}</span>
+              </span>
             </div>
-            <div style="font-size:11px;color:#94a3b8;">${t.description}</div>
+            <div style="font-size:11px;color:#94a3b8;">${esc(t.description)}</div>
             <div class="fc27e-row">
-              <button type="button" class="fc27e-btn fc27e-btn-primary fc27e-btn-sm" data-tpl-apply="${t.id}">套用模板</button>
+              <button type="button" class="fc27e-btn fc27e-btn-primary fc27e-btn-sm" data-tpl-apply="${esc(t.id)}">套用模板</button>
+              ${
+                currentChallenge
+                  ? `<button type="button" class="fc27e-btn fc27e-btn-sm ${
+                      isBound ? 'fc27e-btn-success' : ''
+                    }" data-tpl-bind="${esc(t.id)}">${isBound ? '✓ 已綁定（取消）' : '📌 綁定到此 SBC'}</button>`
+                  : ''
+              }
               ${
                 !t.isPreset
-                  ? `<button type="button" class="fc27e-btn fc27e-btn-danger fc27e-btn-sm" data-tpl-del="${t.id}">刪除</button>`
+                  ? `<button type="button" class="fc27e-btn fc27e-btn-danger fc27e-btn-sm" data-tpl-del="${esc(t.id)}">刪除</button>`
                   : ''
               }
             </div>
-          </div>`
-          )
+          </div>`;
+          })
           .join('')}
       </div>
       <div class="fc27e-card">
-        <div class="fc27e-card-title"><span>新增自訂模板</span></div>
+        <div class="fc27e-card-title"><span>新增自訂模板（支援 PaleTools 多段配方）</span></div>
         <div style="display:flex;flex-direction:column;gap:6px;">
-          <input class="fc27e-input" data-el="tpl-name" placeholder="模板名稱，例如：82-84 倉儲清倉" />
+          <input class="fc27e-input" data-el="tpl-name" placeholder="模板名稱，例如：84 隊精準配比 / 82-84 倉儲清倉" />
+          <input class="fc27e-input" data-el="tpl-recipe" placeholder="多段配方（選填），例：2x85 + 7x84 + 2x82 或 1x84 TOTW + 10x82 Rare" />
+          <div style="font-size:10px;color:#94a3b8;">留空則按下方 OVR 區間填陣；填寫配方時會嚴格按分段數量抽取。</div>
           <div class="fc27e-grid-2">
             <input class="fc27e-input" data-el="tpl-min" type="number" min="45" max="99" placeholder="最低 OVR" value="81" />
             <input class="fc27e-input" data-el="tpl-max" type="number" min="45" max="99" placeholder="最高 OVR" value="84" />
           </div>
+          <select class="fc27e-select" data-el="tpl-rarity" aria-label="稀有度篩選">
+            <option value="any">稀有度：不限</option>
+            <option value="common">稀有度：普通 Common</option>
+            <option value="rare">稀有度：稀有 Rare</option>
+            <option value="totw">稀有度：週黑 TOTW</option>
+            <option value="special">稀有度：特殊卡 Special</option>
+          </select>
           <label class="fc27e-toggle-row">
             <span>只用不可交易卡</span>
             <input type="checkbox" data-el="tpl-ut" checked />
@@ -3190,6 +4102,21 @@ export class AppUI {
         if (tpl) void this.handleApplyTemplate(tpl);
       });
     });
+    body.querySelectorAll('[data-tpl-bind]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (!currentChallenge) return;
+        const id = (btn as HTMLElement).dataset.tplBind;
+        if (!id) return;
+        if (boundTpl?.id === id) {
+          this.deps.templateStore.unbindChallenge(currentChallenge);
+          this.showToast(`已取消「${currentChallenge.name}」嘅模板綁定`, 'info');
+        } else if (this.deps.templateStore.bindToChallenge(currentChallenge, id)) {
+          const tpl = this.deps.templateStore.getById(id);
+          this.showToast(`📌 已綁定「${tpl?.name ?? id}」到「${currentChallenge.name}」（Alt+T 即用）`, 'success');
+        }
+        void this.renderDrawer();
+      });
+    });
     body.querySelectorAll('[data-tpl-del]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const id = (btn as HTMLElement).dataset.tplDel;
@@ -3201,26 +4128,41 @@ export class AppUI {
     });
     body.querySelector('[data-el="tpl-create"]')?.addEventListener('click', () => {
       const name = (body.querySelector('[data-el="tpl-name"]') as HTMLInputElement).value.trim();
+      const recipeInput = (body.querySelector('[data-el="tpl-recipe"]') as HTMLInputElement).value.trim();
       const minR = Number((body.querySelector('[data-el="tpl-min"]') as HTMLInputElement).value) || undefined;
       const maxR = Number((body.querySelector('[data-el="tpl-max"]') as HTMLInputElement).value) || undefined;
+      const rarity = ((body.querySelector('[data-el="tpl-rarity"]') as HTMLSelectElement)?.value ||
+        'any') as TemplateRarityFilter;
       const ut = (body.querySelector('[data-el="tpl-ut"]') as HTMLInputElement).checked;
       if (!name) {
         this.showToast('請輸入模板名稱', 'warning');
         return;
       }
+      const segments = recipeInput ? parseTemplateRecipe(recipeInput) : [];
+      if (recipeInput && segments.length === 0) {
+        this.showToast('配方格式無法解析，範例：2x85 + 7x84 + 2x82 或 1x84 TOTW + 10x82', 'warning');
+        return;
+      }
+      const formattedRecipe = segments.length > 0 ? formatTemplateRecipe(segments) : undefined;
+      const rarityNote = rarity !== 'any' ? ` · ${rarity.toUpperCase()}` : '';
       this.deps.templateStore.saveTemplate({
         id: `custom-${Date.now()}`,
         name,
-        description: `自訂 ${minR ?? 45}–${maxR ?? 99} OVR ${ut ? '不可交易' : '全部'} 模板`,
+        description: formattedRecipe
+          ? `多段配方：${formattedRecipe}（${ut ? '不可交易' : '全部'}${rarityNote}）`
+          : `自訂 ${minR ?? 45}–${maxR ?? 99} OVR ${ut ? '不可交易' : '全部'}${rarityNote} 模板`,
         targetMode: 'traditional',
-        includeScopes: ['storage', 'unassigned', 'club'],
-        minRating: minR,
-        maxRating: maxR,
+        includeScopes: ['storage', 'unassigned', 'club', 'transfer'],
+        minRating: segments.length > 0 ? undefined : minR,
+        maxRating: segments.length > 0 ? undefined : maxR,
+        rarityFilter: rarity !== 'any' ? rarity : undefined,
+        segments: segments.length > 0 ? segments : undefined,
+        recipeText: formattedRecipe,
         untradeableOnly: ut,
         duplicatesFirst: true,
         ignorePosition: true,
-        sortOrder: 'rating_asc',
-        maxCards: 11,
+        sortOrder: 'price_asc',
+        maxCards: segments.length > 0 ? segments.reduce((s, seg) => s + seg.count, 0) : 11,
       });
       this.showToast(`已新增模板「${name}」`, 'success');
       void this.renderDrawer();
@@ -3580,7 +4522,17 @@ export class AppUI {
         </div>
       </div>
       <div class="fc27e-card">
-        <div class="fc27e-card-title"><span>顯示與安全設定（防 Softban）</span></div>
+        <div class="fc27e-card-title">
+          <span>顯示與安全設定（FUT.to 原生融合 & 防 Softban）</span>
+          ${this.renderSoftbanPillHtml()}
+        </div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:11px;color:#cbd5e1;margin-bottom:8px;padding-bottom:6px;border-bottom:1px solid rgba(148,163,184,0.16);">
+          <span>🛡️ SBC 提交監測（防 Softban）：過去 1h / 24h 自動計數</span>
+          <button type="button" class="fc27e-btn fc27e-btn-sm" data-el="btn-reset-softban">↻ 重置計數</button>
+        </div>
+        <label class="fc27e-toggle-row"><span>左側 EA 原生導覽欄整合（FUT.to 全頁工作台模式）</span><input type="checkbox" data-s="enableNativeNav" ${s.enableNativeNav ? 'checked' : ''} /></label>
+        <label class="fc27e-toggle-row"><span>SBC 列表原生篩選／排序／收藏／隱藏工具列</span><input type="checkbox" data-s="enableSbcHubToolbar" ${s.enableSbcHubToolbar ? 'checked' : ''} /></label>
+        <label class="fc27e-toggle-row"><span>球員詳情面板數據列（SM/WF、PS+、稅後價、重掛次數、外鏈）</span><input type="checkbox" data-s="enablePlayerDetailBar" ${s.enablePlayerDetailBar ? 'checked' : ''} /></label>
         <label class="fc27e-toggle-row"><span>SBC 最優解優先使用轉會名單閒置球員（釋放名單位）</span><input type="checkbox" data-s="preferTransferList" ${s.preferTransferList ? 'checked' : ''} /></label>
         <label class="fc27e-toggle-row"><span>優先消耗重複卡與 SBC 倉庫</span><input type="checkbox" data-s="preferStorageAndDuplicates" ${s.preferStorageAndDuplicates ? 'checked' : ''} /></label>
         <label class="fc27e-toggle-row"><span>SBC／搬卡／棄置時即時同步本地快取（免背景重掃球會）</span><input type="checkbox" data-s="autoRefreshPool" ${s.autoRefreshPool ? 'checked' : ''} /></label>
@@ -3636,6 +4588,11 @@ export class AppUI {
     });
     body.querySelector('[data-el="btn-abort"]')?.addEventListener('click', () => {
       this.deps.actionQueue.abort();
+    });
+    body.querySelector('[data-el="btn-reset-softban"]')?.addEventListener('click', () => {
+      this.softbanTracker.reset();
+      this.showToast('🛡️ 已重置 SBC Softban 計數器', 'info');
+      void this.renderDrawer();
     });
     body.querySelectorAll<HTMLButtonElement>('[data-price-platform]').forEach((btn) => {
       btn.addEventListener('click', async () => {
@@ -3727,10 +4684,20 @@ export class AppUI {
         } else {
           const checked = (input as HTMLInputElement).checked;
           (this.deps.settings as unknown as Record<string, unknown>)[key] = checked;
+          if (key === 'enableNativeNav') {
+            this.syncNativeNav();
+          }
+          if (key === 'enableSbcHubToolbar') {
+            if (!checked) {
+              document.querySelectorAll('.fc27e-sbc-hub-toolbar').forEach((el) => el.remove());
+            }
+            this.applySBCHubFilters();
+          }
           if (
             key === 'showCardBadges' ||
             key === 'showCardPositions' ||
-            key === 'autoFetchMetaRatings'
+            key === 'autoFetchMetaRatings' ||
+            key === 'enablePlayerDetailBar'
           ) {
             this.redecorateVisibleCards();
           }

@@ -774,3 +774,253 @@ test('FAB indicator dot stays orange on EA login screen and turns green ONLY whe
   }
 });
 
+test('v2.0.0 FUT.to Native UI × PaleTools SBC Suite: native left-nav workspace, inline SBC workbench, SBC Hub toolbar, Player Detail Bar & multi-segment templates', async () => {
+  const bundleCode = await readFile(minBundlePath, 'utf8');
+  const dom = new JSDOM(
+    `<!DOCTYPE html><html><head></head><body>
+      <nav class="ut-tab-bar">
+        <button class="ut-tab-bar-item ut-tab-home">Home</button>
+        <button class="ut-tab-bar-item ut-tab-sbc">SBC</button>
+      </nav>
+      <div id="sbc-panel"></div>
+      <div id="sbc-hub"></div>
+      <div id="player-detail"></div>
+    </body></html>`,
+    {
+      runScripts: 'dangerously',
+      url: 'https://www.ea.com/ea-sports-fc/ultimate-team/web-app/',
+    }
+  );
+
+  const win = dom.window as unknown as Window & typeof globalThis & Record<string, any>;
+  win.__FC27_FORCE_MOCK__ = true;
+  try {
+    if (win.document.readyState === 'loading') {
+      await new Promise<void>((r) =>
+        win.document.addEventListener('DOMContentLoaded', () => r(), { once: true })
+      );
+    }
+
+    win.eval(bundleCode);
+    const api = win.__FC27_ENHANCER__;
+    assert.ok(api);
+    assert.equal(api.version, '2.0.0');
+
+    // 1. Native Left-Nav (.ut-tab-bar) + FUT.to full-workspace mode + backup FAB pill
+    api.ui.syncNativeNav();
+    api.ui.syncNativeNav(); // idempotent
+    const navBtns = win.document.querySelectorAll('.ut-tab-bar .fc27e-nav-btn');
+    assert.equal(navBtns.length, 1, 'Native left-nav button must mount idempotently inside .ut-tab-bar');
+    const fab = win.document.getElementById('fc27e-fab') as HTMLButtonElement;
+    assert.equal(fab.classList.contains('is-backup'), true, 'FAB must shrink to backup pill when native nav is mounted');
+
+    (navBtns[0] as HTMLButtonElement).click();
+    await new Promise((r) => setTimeout(r, 20));
+    const drawer = win.document.getElementById('fc27e-drawer') as HTMLDivElement;
+    assert.equal(drawer.classList.contains('is-open'), true);
+    assert.equal(drawer.classList.contains('is-native-workspace'), true, 'Clicking native nav must open FUT.to full-workspace mode');
+    assert.equal(api.ui.isNativeWorkspaceOpen(), true);
+
+    // Clicking another EA left-nav tab auto-exits full-workspace mode
+    (win.document.querySelector('.ut-tab-home') as HTMLButtonElement).click();
+    assert.equal(api.ui.isDrawerOpen(), false, 'Clicking EA nav tab must auto-close FUT.to workspace');
+    assert.equal(api.ui.isNativeWorkspaceOpen(), false);
+
+    // 2. Upgraded Inline SBC Workbench (Decimal Rating + Softban + Bound Template + Inline Plan Chips)
+    await api.bridge.selectChallenge?.('trad-84-hybrid');
+    const sbcPanel = win.document.getElementById('sbc-panel')!;
+    api.ui.injectInlineSBCBar(sbcPanel);
+    api.ui.injectInlineSBCBar(sbcPanel); // idempotent
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(sbcPanel.querySelectorAll('.fc27e-inline-sbc-bar').length, 1);
+
+    // Live decimal rating update (9x84 + 2x82 -> 83.93 · 差 1 分升 84)
+    api.ui.updateLiveSquadRatings([84, 84, 84, 84, 84, 84, 84, 84, 84, 82, 82]);
+    const decPill = sbcPanel.querySelector('[data-el="decimal-pill"]') as HTMLElement;
+    assert.ok(decPill && decPill.textContent?.includes('83.9') && decPill.textContent?.includes('差 1 分升 84'), `Unexpected decimal pill: ${decPill?.textContent}`);
+
+    // Per-SBC template binding updates inline button label & Alt+T runs bound template
+    const curChallenge = await api.bridge.getCurrentChallenge();
+    api.templateStore.bindToChallenge(curChallenge, 'preset-recipe-84');
+    await new Promise((r) => setTimeout(r, 25));
+    const inlineTplBtn = sbcPanel.querySelector('[data-act="tpl"]') as HTMLButtonElement;
+    assert.equal(inlineTplBtn.dataset.boundTplId, 'preset-recipe-84');
+    assert.ok(inlineTplBtn.textContent?.includes('84 隊標準多段配方'));
+
+    // Solve SBC -> inline plan switcher chips appear + drawer shows exact decimal rating
+    await api.ui.handleSolveCurrent('complete');
+    await new Promise((r) => setTimeout(r, 25));
+    const inlinePlans = sbcPanel.querySelectorAll('[data-inline-plan]');
+    assert.ok(inlinePlans.length >= 5, `Expected inline plan switcher chips, got ${inlinePlans.length}`);
+
+    api.ui.openDrawer('sbc');
+    await new Promise((r) => setTimeout(r, 25));
+    const drawerDecEl = win.document.querySelector('[data-el="drawer-decimal-rating"]') as HTMLElement;
+    assert.ok(drawerDecEl && /\d{2}\.\d{2}/.test(drawerDecEl.textContent || ''), `Expected decimal rating in drawer, got ${drawerDecEl?.textContent}`);
+
+    // Softban tracker increments on sbc_submit and updates pill across inline bar & drawer
+    const softbanBefore = sbcPanel.querySelector('[data-el="softban-pill"]')?.textContent ?? '';
+    assert.ok(softbanBefore.includes('0/90h'), `Expected 0/90h before submit, got ${softbanBefore}`);
+    api.ui.handlePoolMutated({
+      reason: 'sbc_submit',
+      challengeId: 'trad-84-hybrid',
+      removedIds: [],
+      label: 'Test SBC submit',
+    });
+    const softbanAfter = sbcPanel.querySelector('[data-el="softban-pill"]')?.textContent ?? '';
+    assert.ok(softbanAfter.includes('1/90h'), `Expected 1/90h after submit, got ${softbanAfter}`);
+
+    // 3. SBC Hub Native Filter / Sort / Favorite / Hide Toolbar + Tile ⭐/🙈 buttons
+    const sbcHub = win.document.getElementById('sbc-hub')!;
+    const now = Date.now();
+    api.sbcCommunityService.setRatings(
+      [
+        {
+          setId: 'hub-daily',
+          name: 'Daily Gold Upgrade',
+          slug: 'daily-gold',
+          rewardDefIds: [],
+          upVotes: 930,
+          downVotes: 70,
+          totalVotes: 1000,
+          upvotePct: 93,
+          psPrice: 2500,
+          pcPrice: 2600,
+          source: 'easysbc',
+          updatedAt: now,
+        },
+        {
+          setId: 'hub-saka',
+          name: 'POTM Bukayo Saka',
+          slug: 'potm-saka',
+          rewardDefIds: [],
+          upVotes: 880,
+          downVotes: 120,
+          totalVotes: 1000,
+          upvotePct: 88,
+          psPrice: 185000,
+          pcPrice: 192000,
+          source: 'easysbc',
+          updatedAt: now,
+        },
+        {
+          setId: 'hub-trap',
+          name: 'Expensive Trap Pack',
+          slug: 'trap-pack',
+          rewardDefIds: [],
+          upVotes: 25,
+          downVotes: 75,
+          totalVotes: 100,
+          upvotePct: 25,
+          psPrice: 95000,
+          pcPrice: 98000,
+          source: 'easysbc',
+          updatedAt: now,
+        },
+      ],
+      now,
+      false
+    );
+
+    const mkTile = (id: string, name: string, repeatable: boolean) => {
+      const el = win.document.createElement('div');
+      el.className = 'ut-sbc-set-tile-view';
+      sbcHub.appendChild(el);
+      api.ui.decorateSBCTile(el, {
+        id,
+        name,
+        challengesCount: 1,
+        challengesCompletedCount: 0,
+        repeatable,
+        timesCompleted: 0,
+        awards: [{ kind: 'pack', label: name, isTradeable: false, isGroupReward: true }],
+      });
+      return el;
+    };
+
+    const tDaily = mkTile('hub-daily', 'Daily Gold Upgrade', true);
+    const tSaka = mkTile('hub-saka', 'POTM Bukayo Saka', false);
+    const tTrap = mkTile('hub-trap', 'Expensive Trap Pack', false);
+    api.ui.injectSBCHubToolbar(sbcHub);
+    assert.equal(sbcHub.querySelectorAll('.fc27e-sbc-hub-toolbar').length, 1);
+
+    // Click ⭐ on Saka -> favorited, filter onlyFavorites hides the other two
+    (tSaka.querySelector('[data-tile-act="fav"]') as HTMLButtonElement).click();
+    assert.equal(tSaka.classList.contains('fc27e-tile-fav'), true);
+    const favToggle = sbcHub.querySelector('[data-hub-toggle="onlyFavorites"]') as HTMLButtonElement;
+    favToggle.click();
+    assert.equal(tSaka.classList.contains('fc27e-tile-hidden'), false);
+    assert.equal(tDaily.classList.contains('fc27e-tile-hidden'), true);
+    assert.equal(tTrap.classList.contains('fc27e-tile-hidden'), true);
+    favToggle.click(); // reset
+
+    // Click 🙈 on Trap -> immediately hidden; clicking unhide-all restores it
+    (tTrap.querySelector('[data-tile-act="hide"]') as HTMLButtonElement).click();
+    assert.equal(tTrap.classList.contains('fc27e-tile-hidden'), true);
+    const unhideAllBtn = sbcHub.querySelector('[data-hub="unhide-all"]') as HTMLButtonElement;
+    assert.equal(unhideAllBtn.style.display, '');
+    unhideAllBtn.click();
+    assert.equal(tTrap.classList.contains('fc27e-tile-hidden'), false);
+
+    // Sort by community_desc -> 93% (order 1), 88% (order 2), 25% (order 3)
+    const sortSel = sbcHub.querySelector('[data-hub="sort"]') as HTMLSelectElement;
+    sortSel.value = 'community_desc';
+    sortSel.dispatchEvent(new win.Event('change'));
+    assert.equal(tDaily.style.order, '1');
+    assert.equal(tSaka.style.order, '2');
+    assert.equal(tTrap.style.order, '3');
+
+    // Repeatable filter leaves only Daily Gold Upgrade
+    const repToggle = sbcHub.querySelector('[data-hub-toggle="onlyRepeatable"]') as HTMLButtonElement;
+    repToggle.click();
+    assert.equal(tDaily.classList.contains('fc27e-tile-hidden'), false);
+    assert.equal(tSaka.classList.contains('fc27e-tile-hidden'), true);
+    assert.equal(tTrap.classList.contains('fc27e-tile-hidden'), true);
+    repToggle.click();
+
+    // 4. FUT.to Native Player Detail Bar (SM/WF, PS+, price + 5% tax net, relist count, lock button, 3 external links)
+    const detailEl = win.document.getElementById('player-detail')!;
+    const inv = await api.bridge.getAllInventory();
+    const tlPlayer = inv.find((p: any) => typeof p.relistCount === 'number' && p.relistCount > 0)!;
+    assert.ok(tlPlayer, 'Mock bridge must expose a player with relistCount');
+    api.ui.decoratePlayerDetail(detailEl, tlPlayer);
+    const detailBar = detailEl.querySelector('.fc27e-detail-bar') as HTMLElement;
+    assert.ok(detailBar, 'Player Detail Bar must render inside player detail container');
+    assert.ok(detailBar.querySelector('[data-detail="sm-wf"]')?.textContent?.includes('SM'));
+    assert.ok(detailBar.querySelector('[data-detail="ps-plus"]')?.textContent?.includes('PS+'));
+    assert.ok(detailBar.querySelector('[data-detail="price"]')?.textContent?.includes('稅後'));
+    assert.ok(detailBar.querySelector('[data-detail="relist"]')?.textContent?.includes('重掛'));
+    assert.ok(detailBar.querySelector('[data-player-link="easysbc"]'));
+    assert.ok(detailBar.querySelector('[data-player-link="futgg"]'));
+    assert.ok(detailBar.querySelector('[data-player-link="futbin"]'));
+
+    const detailLockBtn = detailBar.querySelector('[data-detail-act="lock"]') as HTMLButtonElement;
+    detailLockBtn.click();
+    assert.equal(api.lockManager.isLocked(tlPlayer), true, 'Detail Bar quick lock button must lock player');
+
+    // 5. Templates Tab: create custom PaleTools multi-segment recipe template
+    api.ui.openDrawer('templates');
+    await new Promise((r) => setTimeout(r, 25));
+    (win.document.querySelector('[data-el="tpl-name"]') as HTMLInputElement).value = '自訂 84 精準配方';
+    (win.document.querySelector('[data-el="tpl-recipe"]') as HTMLInputElement).value = '2x85 + 7x84 + 2x82';
+    (win.document.querySelector('[data-el="tpl-create"]') as HTMLButtonElement).click();
+    await new Promise((r) => setTimeout(r, 25));
+    const savedCustom = api.templateStore.getCustom().find((t: any) => t.name === '自訂 84 精準配方');
+    assert.ok(savedCustom && savedCustom.segments?.length === 3, 'Custom multi-segment template must be saved with 3 segments');
+    assert.ok(
+      win.document.querySelectorAll('.fc27e-recipe-badge').length >= 3,
+      'Templates tab must render recipe badges for preset & custom multi-segment templates'
+    );
+
+    // 6. Clean unmount removes all v2.0.0 DOM injections
+    api.unmount();
+    assert.equal(win.document.querySelector('.fc27e-nav-btn'), null);
+    assert.equal(win.document.querySelector('.fc27e-sbc-hub-toolbar'), null);
+    assert.equal(win.document.querySelector('.fc27e-inline-sbc-bar'), null);
+    assert.equal(win.document.querySelector('.fc27e-detail-bar'), null);
+  } finally {
+    win.__FC27_ENHANCER__?.unmount();
+    dom.window.close();
+  }
+});
+

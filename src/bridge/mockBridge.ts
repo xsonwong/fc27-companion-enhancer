@@ -234,9 +234,17 @@ export class MockEABridge implements CompanionBridge {
     this.unassignedPlayers = unassigned;
     this.transferPlayers = [
       // Duplicate of Club L. Modrić (id 1210) -> submitting Club Modrić unblocks this TL slot
-      makePlayer({ id: 4001, defId: 6210, name: 'L. Modrić', rating: 86, pos: 'CM', teamId: 243, leagueId: 53, nationId: 10, isTradeable: true, isTransferList: true, price: 7500 }),
+      {
+        ...makePlayer({ id: 4001, defId: 6210, name: 'L. Modrić', rating: 86, pos: 'CM', teamId: 243, leagueId: 53, nationId: 10, isTradeable: true, isTransferList: true, price: 7500 }),
+        relistCount: 3,
+        boughtFor: 6800,
+      },
       // Direct idle Transfer List fodder (not in Club) -> auto-moved to Club & placed directly into SBC
-      makePlayer({ id: 4002, defId: 6491, name: 'J. Maddison', rating: 84, pos: 'CAM', altPos: ['CM'], teamId: 18, leagueId: 13, nationId: 14, isTradeable: true, isTransferList: true, price: 1650 }),
+      {
+        ...makePlayer({ id: 4002, defId: 6491, name: 'J. Maddison', rating: 84, pos: 'CAM', altPos: ['CM'], teamId: 18, leagueId: 13, nationId: 14, isTradeable: true, isTransferList: true, price: 1650 }),
+        relistCount: 1,
+        boughtFor: 1400,
+      },
     ];
 
     const trad84: TraditionalSBCChallenge = {

@@ -1,20 +1,43 @@
-import type { ChemistryResult, NormalizedPlayerItem } from '../types';
+import type { ChemistryResult, NormalizedPlayerItem, SquadDecimalRating } from '../types';
+
+/**
+ * Exact EA Sports FC squad rating formula (integer + exact decimal + points needed for next OVR).
+ * Pads the ratings array to length 11 with 0 for empty/brick slots.
+ */
+export function calcSquadRatingDecimal(ratings: number[]): SquadDecimalRating {
+  const padded = new Array<number>(11).fill(0);
+  let filledCount = 0;
+  for (let i = 0; i < Math.min(11, ratings.length); i++) {
+    const r = Number(ratings[i]);
+    if (Number.isFinite(r) && r > 0) {
+      padded[i] = r;
+      filledCount += 1;
+    }
+  }
+  const total = padded.reduce((acc, r) => acc + r, 0);
+  const avg = Math.min(total / 11, 99);
+  const excess = padded.reduce((acc, r) => acc + (r > avg ? r - avg : 0), 0);
+  const numerator = Math.round(total + excess);
+  const integerRating = Math.min(99, Math.max(0, Math.floor(numerator / 11)));
+  const decimalRating = Number(Math.min(99, Math.max(0, (total + excess) / 11)).toFixed(2));
+  const nextRating = Math.min(99, integerRating + 1);
+  const pointsToNext =
+    integerRating >= 99 ? 0 : Math.max(0, nextRating * 11 - numerator);
+  return {
+    integerRating,
+    decimalRating,
+    nextRating,
+    pointsToNext,
+    filledCount,
+  };
+}
 
 /**
  * Exact EA Sports FC squad rating formula.
  * Pads the ratings array to length 11 with 0 for empty/brick slots.
  */
 export function calcSquadRating(ratings: number[]): number {
-  const padded = new Array<number>(11).fill(0);
-  for (let i = 0; i < Math.min(11, ratings.length); i++) {
-    const r = Number(ratings[i]);
-    padded[i] = Number.isFinite(r) && r > 0 ? r : 0;
-  }
-  const total = padded.reduce((acc, r) => acc + r, 0);
-  const avg = Math.min(total / 11, 99);
-  const excess = padded.reduce((acc, r) => acc + (r > avg ? r - avg : 0), 0);
-  const rating = Math.floor(Math.round(total + excess) / 11);
-  return Math.min(99, Math.max(0, rating));
+  return calcSquadRatingDecimal(ratings).integerRating;
 }
 
 const CLUB_THRESHOLDS: readonly [number, number][] = [

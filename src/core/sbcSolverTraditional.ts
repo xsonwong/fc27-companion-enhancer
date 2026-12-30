@@ -18,6 +18,7 @@ import { estimateFodderFloorPrice } from './cardEnhancer';
 import {
   calcChemistry,
   calcSquadRating,
+  calcSquadRatingDecimal,
   calcStreamlinedItemScore,
   isPlayerInPosition,
 } from './eaMath';
@@ -159,7 +160,8 @@ export function evaluateConstraints(
   }
 
   const requiredSlots = requiredFreeSlots.length;
-  const squadRating = calcSquadRating(ratingsForCalc);
+  const ratingDetail = calcSquadRatingDecimal(ratingsForCalc);
+  const squadRating = ratingDetail.integerRating;
   const { totalChem, playerChems } = calcChemistry(squad, formation);
   const details: ConstraintDetail[] = [];
 
@@ -538,6 +540,8 @@ export function evaluateConstraints(
     totalCount: constraints.length,
     feasibilityScore,
     squadRating,
+    decimalRating: ratingDetail.decimalRating,
+    pointsToNextRating: ratingDetail.pointsToNext,
     totalChem,
     playerChems,
     details,

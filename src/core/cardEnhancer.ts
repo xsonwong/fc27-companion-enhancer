@@ -1487,22 +1487,186 @@ export function getNonCommonRarityBadge(
   };
 }
 
+export function calcAfterTaxPrice(price: number): number {
+  if (!Number.isFinite(price) || price <= 0) return 0;
+  return Math.round(price * 0.95);
+}
+
+export function getPlayerExternalLinks(
+  item: Pick<NormalizedPlayerItem, 'definitionId' | 'baseId' | 'name'>
+): { easySbcUrl: string; futGgUrl: string; futbinUrl: string } {
+  const defId = Number(item.definitionId) || 0;
+  const baseId = Number(item.baseId) || defId;
+  const cleanName = String(item.name || '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const q = encodeURIComponent(cleanName || String(defId || ''));
+  return {
+    easySbcUrl:
+      defId > 0
+        ? `https://www.easysbc.io/players/${encodeURIComponent(String(defId))}`
+        : `https://www.easysbc.io/players?search=${q}`,
+    futGgUrl:
+      baseId > 0
+        ? `https://www.fut.gg/players/${encodeURIComponent(String(baseId))}/`
+        : `https://www.fut.gg/players/?search=${q}`,
+    futbinUrl: `https://www.futbin.com/27/players?search=${q}`,
+  };
+}
+
 function buildMetaBadgeTooltip(item: NormalizedPlayerItem, meta: DisplayMetaInfo): string {
   const posText = formatPlayablePositions(item) || (item.preferredPosition || 'CM').toUpperCase();
+  const smWfPs = `SM ${item.stats.skillMoves}★ / WF ${item.stats.weakFoot}★ · PS+ ${item.stats.playStylesPlusCount}${
+    item.stats.playStylesCount ? ` · PS ${item.stats.playStylesCount}` : ''
+  }`;
+  const relistLine =
+    typeof item.relistCount === 'number' && item.relistCount > 0
+      ? `轉會重掛：${item.relistCount} 次`
+      : null;
+
   if (meta.source === 'easysbc' && !meta.isEstimated) {
     const lines = [`EasySBC 權威 Meta 評分：${meta.score.toFixed(1)} (${meta.displayTier})`];
     lines.push(`可打位置：${posText}`);
+    lines.push(smWfPs);
     if (meta.bestRole) lines.push(`最佳位置角色：${meta.bestRole}`);
     if (meta.bestChemStyle) lines.push(`建議化學風格：${meta.bestChemStyle}`);
     if (typeof meta.subScore === 'number') lines.push(`後備（0 Chem）：${meta.subScore.toFixed(1)}`);
+    if (relistLine) lines.push(relistLine);
     lines.push('來源：EasySBC（已本地快取 7 日）');
     return lines.join('\n');
   }
-  return [
+  const lines = [
     `本地估算 Meta：${meta.score} 分 (${meta.tier})`,
-    `可打位置：${posText} · SM ${item.stats.skillMoves}★ / WF ${item.stats.weakFoot}★ · PS+ ${item.stats.playStylesPlusCount}`,
-    '來源：本地加權估算（未命中 EasySBC 快取）',
-  ].join('\n');
+    `可打位置：${posText} · ${smWfPs}`,
+  ];
+  if (relistLine) lines.push(relistLine);
+  lines.push('來源：本地加權估算（未命中 EasySBC 快取）');
+  return lines.join('\n');
+}
+
+/**
+ * Renders a crisp FUT.to-style native inline player info strip inside EA's Player Detail Panel
+ * (SM/WF, PS+, playable positions, EasySBC role/chem, FUT.GG live price + 5% tax net, relist count,
+ * quick Lock button, and 1-click links to EasySBC / FUT.GG / FUTBIN). Keeps card faces minimalist.
+ */
+export function renderPlayerDetailBar(
+  containerEl: HTMLElement,
+  item: NormalizedPlayerItem,
+  ctx: CardDecorateContext
+): void {
+  if (!containerEl || !item) return;
+
+  const esc = (s: string) =>
+    String(s)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+
+  const meta: DisplayMetaInfo = ctx.metaRatingService
+    ? ctx.metaRatingService.getDisplayMeta(item)
+    : (() => {
+        const local = computeMetaBadge(item);
+        return {
+          tier: local.tier,
+          displayTier: local.tier,
+          score: local.score,
+          source: 'local' as const,
+          isEstimated: true,
+        };
+      })();
+
+  if (ctx.metaRatingService && ctx.allowExternalMetaFetch && meta.isEstimated) {
+    ctx.metaRatingService.enqueueFetch(item, true);
+  }
+
+  const locked = ctx.lockManager.isLocked(item);
+  const priceInfo = ctx.priceService.getDisplayPrice(item);
+  const priceText = formatCompactPrice(priceInfo.price, priceInfo.isExtinct);
+  const afterTaxText =
+    item.isTradeable && !priceInfo.isExtinct && priceInfo.price > 0
+      ? formatCompactPrice(calcAfterTaxPrice(priceInfo.price))
+      : null;
+  const posText = formatPlayablePositions(item) || item.preferredPosition || '—';
+  const links = getPlayerExternalLinks(item);
+  const metaBadgeText =
+    meta.source === 'easysbc' && !meta.isEstimated
+      ? `${meta.displayTier} ${meta.score.toFixed(1)}`
+      : `~${meta.tier} ${meta.score}`;
+
+  let bar = containerEl.querySelector(':scope > .fc27e-detail-bar') as HTMLElement | null;
+  if (!bar) {
+    bar = document.createElement('div');
+    bar.className = 'fc27e-detail-bar';
+    containerEl.prepend(bar);
+  }
+  bar.dataset.playerDefId = String(item.definitionId);
+  bar.dataset.playerItemId = String(item.id);
+
+  const chips: string[] = [
+    `<span class="fc27e-detail-chip" data-detail="sm-wf" title="花式技巧 / 逆足">⭐ SM ${item.stats.skillMoves}★ / WF ${item.stats.weakFoot}★</span>`,
+    `<span class="fc27e-detail-chip" data-detail="ps-plus" title="PlayStyle+ 數量${
+      item.playStylePlusNames?.length ? `：${esc(item.playStylePlusNames.join('、'))}` : ''
+    }">⚡ PS+ ${item.stats.playStylesPlusCount}${
+      item.stats.playStylesCount ? ` · PS ${item.stats.playStylesCount}` : ''
+    }</span>`,
+    `<span class="fc27e-detail-chip" data-detail="price" title="FUT.GG 參考價${
+      afterTaxText ? `（扣除 EA 5% 交易稅實袋約 ${afterTaxText}）` : ''
+    }">💰 ${priceInfo.isEstimated ? '~' : ''}${esc(priceText)}${
+      afterTaxText ? ` <small>(稅後 ${esc(afterTaxText)})</small>` : ''
+    }</span>`,
+  ];
+  if (typeof item.relistCount === 'number' && item.relistCount > 0) {
+    chips.push(
+      `<span class="fc27e-detail-chip is-warn" data-detail="relist">🔁 重掛 ${item.relistCount} 次</span>`
+    );
+  }
+  if (typeof item.boughtFor === 'number' && item.boughtFor > 0) {
+    chips.push(
+      `<span class="fc27e-detail-chip" data-detail="bought">🏷️ 買入 ${esc(formatCompactPrice(item.boughtFor))}</span>`
+    );
+  }
+  if (item.isFirstOwner) {
+    chips.push(`<span class="fc27e-detail-chip is-accent" data-detail="first-owner">👑 首任</span>`);
+  }
+
+  const roleChemText = [meta.bestRole, meta.bestChemStyle].filter(Boolean).join(' · ');
+
+  bar.innerHTML = `
+    <div class="fc27e-detail-head">
+      <div class="fc27e-detail-head-main">
+        <span class="fc27e-detail-meta fc27e-meta-${meta.tier.toLowerCase()}${
+          meta.source === 'easysbc' && !meta.isEstimated ? ' is-verified' : ''
+        }" title="${esc(buildMetaBadgeTooltip(item, meta))}">${esc(metaBadgeText)}</span>
+        <span class="fc27e-detail-pos" data-detail="positions" title="可打位置">${esc(posText)}</span>
+        ${
+          roleChemText
+            ? `<span class="fc27e-detail-role" title="EasySBC 最佳角色與化學">${esc(roleChemText)}</span>`
+            : ''
+        }
+      </div>
+      <button type="button" class="fc27e-detail-lock ${locked ? 'is-locked' : ''}" data-detail-act="lock" title="鎖定/解鎖此球員（防 SBC 誤交）">
+        ${locked ? '🔒 已鎖' : '🔓 鎖定'}
+      </button>
+    </div>
+    <div class="fc27e-detail-chips">${chips.join('')}</div>
+    <div class="fc27e-detail-links">
+      <a class="fc27e-detail-link" href="${esc(links.easySbcUrl)}" target="_blank" rel="noopener noreferrer" data-player-link="easysbc">⚡ EasySBC</a>
+      <a class="fc27e-detail-link" href="${esc(links.futGgUrl)}" target="_blank" rel="noopener noreferrer" data-player-link="futgg">🌐 FUT.GG</a>
+      <a class="fc27e-detail-link" href="${esc(links.futbinUrl)}" target="_blank" rel="noopener noreferrer" data-player-link="futbin">📊 FUTBIN</a>
+    </div>
+  `;
+
+  const lockBtn = bar.querySelector('[data-detail-act="lock"]') as HTMLButtonElement | null;
+  if (lockBtn) {
+    lockBtn.onclick = (ev) => {
+      ev.stopPropagation();
+      ev.preventDefault();
+      const nowLocked = ctx.lockManager.toggleLock(item);
+      renderPlayerDetailBar(containerEl, item, ctx);
+      ctx.onLockToggle?.(item, nowLocked);
+    };
+  }
 }
 
 /**

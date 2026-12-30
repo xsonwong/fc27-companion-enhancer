@@ -7,6 +7,7 @@ import {
 import { MockEABridge } from './bridge/mockBridge';
 import { MetaRatingService, PriceService } from './core/cardEnhancer';
 import { LockManager } from './core/protection';
+import { SBCHubPreferencesStore, SoftbanTracker } from './core/sbcTools';
 import { SBCCommunityService } from './core/sbcValueAnalyzer';
 import { TemplateStore } from './core/templateEngine';
 import {
@@ -43,6 +44,15 @@ function loadSettings(): PluginSettings {
     if (typeof parsed.showCardBadges === 'boolean') merged.showCardBadges = parsed.showCardBadges;
     if (typeof parsed.showCardPositions === 'boolean') {
       merged.showCardPositions = parsed.showCardPositions;
+    }
+    if (typeof parsed.enableNativeNav === 'boolean') {
+      merged.enableNativeNav = parsed.enableNativeNav;
+    }
+    if (typeof parsed.enableSbcHubToolbar === 'boolean') {
+      merged.enableSbcHubToolbar = parsed.enableSbcHubToolbar;
+    }
+    if (typeof parsed.enablePlayerDetailBar === 'boolean') {
+      merged.enablePlayerDetailBar = parsed.enablePlayerDetailBar;
     }
     if (typeof parsed.enableKeyboardShortcuts === 'boolean') {
       merged.enableKeyboardShortcuts = parsed.enableKeyboardShortcuts;
@@ -96,6 +106,8 @@ export interface EnhancerInstance {
   priceService: PriceService;
   metaRatingService: MetaRatingService;
   sbcCommunityService: SBCCommunityService;
+  softbanTracker: SoftbanTracker;
+  sbcHubPrefs: SBCHubPreferencesStore;
   templateStore: TemplateStore;
   actionQueue: ActionQueue;
   settings: PluginSettings;
@@ -123,6 +135,8 @@ export function bootstrapEnhancer(options: { forceMock?: boolean; customBridge?:
   const priceService = new PriceService({ platform: settings.pricePlatform });
   const metaRatingService = new MetaRatingService();
   const sbcCommunityService = new SBCCommunityService();
+  const softbanTracker = new SoftbanTracker(true);
+  const sbcHubPrefs = new SBCHubPreferencesStore(true);
   const templateStore = new TemplateStore(true);
   const actionQueue = new ActionQueue({
     minDelayMs: settings.rateLimitMinDelayMs,
@@ -215,6 +229,8 @@ export function bootstrapEnhancer(options: { forceMock?: boolean; customBridge?:
     priceService,
     metaRatingService,
     sbcCommunityService,
+    softbanTracker,
+    sbcHubPrefs,
     templateStore,
     actionQueue,
     settings,
@@ -262,6 +278,12 @@ export function bootstrapEnhancer(options: { forceMock?: boolean; customBridge?:
         onRenderCard: (rootEl: HTMLElement, item: import('./types').NormalizedPlayerItem) =>
           ui.decorateCard(rootEl, item),
         onSBCPanelReady: (containerEl: HTMLElement) => ui.injectInlineSBCBar(containerEl),
+        onSBCSquadUpdated: (ratings: number[]) => ui.updateLiveSquadRatings(ratings),
+        onSBCHubReady: (containerEl: HTMLElement) => ui.injectSBCHubToolbar(containerEl),
+        onPlayerDetailReady: (
+          containerEl: HTMLElement,
+          item: import('./types').NormalizedPlayerItem
+        ) => ui.decoratePlayerDetail(containerEl, item),
         onPackResultsReady: (
           containerEl: HTMLElement,
           stats?: { totalCount?: number; duplicateCount?: number; hasItems: boolean }
@@ -280,6 +302,7 @@ export function bootstrapEnhancer(options: { forceMock?: boolean; customBridge?:
     if (!options.customBridge) {
       liveHealthTimer = setInterval(() => {
         ui.setConnectionStatus(isEAWebAppReady(pw) ? 'live' : 'disconnected');
+        ui.syncNativeNav();
       }, 4000);
     }
 
@@ -288,6 +311,7 @@ export function bootstrapEnhancer(options: { forceMock?: boolean; customBridge?:
     hookRetryTimer = setInterval(() => {
       attempts += 1;
       installEAPrototypeHooks(handlersRef);
+      ui.syncNativeNav();
       if (!options.customBridge) {
         ui.setConnectionStatus(isEAWebAppReady(pw) ? 'live' : 'disconnected');
       }
@@ -307,7 +331,7 @@ export function bootstrapEnhancer(options: { forceMock?: boolean; customBridge?:
       }
     }, 2500);
 
-    // Throttled passive DOM observer: catches lazy-loaded EA Pack Reveal / Unassigned / Store views even hours later
+    // Throttled passive DOM observer: catches lazy-loaded EA Nav / Pack Reveal / Unassigned / Store views even hours later
     if (typeof MutationObserver !== 'undefined' && document.body) {
       const scheduleScan = () => {
         if (domScanTimer) return;
@@ -315,6 +339,7 @@ export function bootstrapEnhancer(options: { forceMock?: boolean; customBridge?:
           domScanTimer = null;
           try {
             installEAPrototypeHooks(handlersRef);
+            ui.syncNativeNav();
             scanVisiblePackOverlay(handlersRef.current);
           } catch {
             // ignore
@@ -336,10 +361,10 @@ export function bootstrapEnhancer(options: { forceMock?: boolean; customBridge?:
               continue;
             }
             if (
-              /store|unassigned|reveal|pack|listFUTItem|ut-navigation-container/i.test(cls) ||
+              /store|unassigned|reveal|pack|listFUTItem|ut-navigation-container|ut-tab-bar/i.test(cls) ||
               Boolean(
                 el.querySelector?.(
-                  '.ut-store-reveal-modal-list-view, .ut-unassigned-view, .ut-unassigned-items-view'
+                  '.ut-tab-bar, .ut-store-reveal-modal-list-view, .ut-unassigned-view, .ut-unassigned-items-view'
                 )
               )
             ) {
@@ -360,6 +385,8 @@ export function bootstrapEnhancer(options: { forceMock?: boolean; customBridge?:
     priceService,
     metaRatingService,
     sbcCommunityService,
+    softbanTracker,
+    sbcHubPrefs,
     templateStore,
     actionQueue,
     settings,

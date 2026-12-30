@@ -599,9 +599,53 @@ export function normalizeEAItem(
     ? meta.attributes.map((a: any) => Number(a ?? 70))
     : [rating, rating, rating, rating, rating, rating];
 
-  const playStylesPlusCount = Array.isArray(raw?.playStylePlus)
-    ? raw.playStylePlus.length
-    : Number(meta?.playStylesPlusCount ?? 0);
+  const rawPlayStylePlus = Array.isArray(raw?.playStylePlus)
+    ? raw.playStylePlus
+    : Array.isArray(raw?.playStylesPlus)
+    ? raw.playStylesPlus
+    : [];
+  const playStylesPlusCount =
+    rawPlayStylePlus.length > 0
+      ? rawPlayStylePlus.length
+      : Number(meta?.playStylesPlusCount ?? 0);
+  const playStylePlusNames = rawPlayStylePlus
+    .map((ps: any) => {
+      if (typeof ps === 'string' && ps.trim()) return ps.trim();
+      if (ps && typeof ps === 'object') {
+        const nm = ps.name ?? ps.label ?? ps.title;
+        if (typeof nm === 'string' && nm.trim()) return nm.trim();
+      }
+      return '';
+    })
+    .filter(Boolean);
+
+  const rawPlayStyles = Array.isArray(raw?.playStyles)
+    ? raw.playStyles
+    : Array.isArray(raw?.traits)
+    ? raw.traits
+    : [];
+  const playStylesCount =
+    rawPlayStyles.length > 0
+      ? rawPlayStyles.length
+      : typeof meta?.playStylesCount === 'number'
+      ? meta.playStylesCount
+      : undefined;
+
+  const rawRelist =
+    raw?.timesListed ??
+    raw?.relistCount ??
+    raw?._auction?.timesListed ??
+    raw?.auction?.timesListed ??
+    raw?.tradeState?.timesListed;
+  const relistCount =
+    typeof rawRelist === 'number' && Number.isFinite(rawRelist) && rawRelist > 0
+      ? Math.round(rawRelist)
+      : undefined;
+
+  const rawBought = Number(raw?.lastSalePrice ?? raw?._lastSalePrice ?? 0);
+  const boughtFor = Number.isFinite(rawBought) && rawBought > 0 ? Math.round(rawBought) : undefined;
+  const rawOwners = Number(raw?.owners ?? 0);
+  const owners = Number.isFinite(rawOwners) && rawOwners > 0 ? Math.round(rawOwners) : undefined;
 
   const sbsScore =
     typeof raw?.sbsScore === 'number'
@@ -639,6 +683,10 @@ export function normalizeEAItem(
     isStorage,
     isUnassigned,
     isTransferList: isTransferList || undefined,
+    relistCount,
+    boughtFor,
+    owners,
+    playStylePlusNames: playStylePlusNames.length > 0 ? playStylePlusNames : undefined,
     isAcademy,
     concept,
     loans,
@@ -656,6 +704,7 @@ export function normalizeEAItem(
       skillMoves: Number(raw?.skillMoves ?? meta?.skillMoves ?? 3),
       weakFoot: Number(raw?.weakFoot ?? meta?.weakFoot ?? 3),
       playStylesPlusCount,
+      playStylesCount,
     },
     rawRef: raw,
   };
@@ -2746,6 +2795,9 @@ function collectLiveUnassignedRawItems(pw: any): any[] {
 export interface CardHookHandlers {
   onRenderCard: (rootEl: HTMLElement, item: NormalizedPlayerItem) => void;
   onSBCPanelReady: (containerEl: HTMLElement) => void;
+  onSBCSquadUpdated?: (ratings: number[]) => void;
+  onSBCHubReady?: (containerEl: HTMLElement) => void;
+  onPlayerDetailReady?: (containerEl: HTMLElement, item: NormalizedPlayerItem) => void;
   onPackResultsReady?: (
     containerEl: HTMLElement,
     stats?: { totalCount?: number; duplicateCount?: number; hasItems: boolean }
@@ -3259,6 +3311,22 @@ export function installEAPrototypeHooks(handlersRef: { current: CardHookHandlers
     hookOnce(pw.UTSquadPitchView.prototype, 'setSlots', (orig) => function (this: any, slots: any, ...rest: any[]) {
       const res = orig.call(this, slots, ...rest);
       try {
+        const ratings: number[] = [];
+        if (Array.isArray(slots)) {
+          for (let i = 0; i < Math.min(11, slots.length); i++) {
+            const slot = slots[i];
+            const item = safeCall(slot, 'getItem') ?? slot?._item ?? slot?.item ?? slot;
+            const ovr = Number(item?.rating ?? 0);
+            const isPlayerItem =
+              item &&
+              typeof item === 'object' &&
+              !item.isBrick &&
+              (typeof item.isPlayer !== 'function' || safeCall(item, 'isPlayer') !== false) &&
+              Number.isFinite(ovr) &&
+              ovr > 0;
+            ratings.push(isPlayerItem ? ovr : 0);
+          }
+        }
         const views = this.getSlotViews?.() ?? [];
         views.forEach((sv: any, idx: number) => {
           const slot = slots?.[idx];
@@ -3273,6 +3341,9 @@ export function installEAPrototypeHooks(handlersRef: { current: CardHookHandlers
             pw.__FC27E_HOOK_HANDLERS__?.current?.onRenderCard(cardEl, normalizeEAItem(item));
           }
         });
+        if (ratings.length > 0) {
+          pw.__FC27E_HOOK_HANDLERS__?.current?.onSBCSquadUpdated?.(ratings);
+        }
       } catch {
         // ignore
       }
@@ -3280,21 +3351,65 @@ export function installEAPrototypeHooks(handlersRef: { current: CardHookHandlers
     });
   }
 
+  const extractRatingsFromSquadObj = (sq: any): number[] => {
+    if (!sq) return [];
+    const players = safeCall(sq, 'getFieldPlayers') ?? sq._players ?? sq.players;
+    if (!Array.isArray(players)) return [];
+    const ratings: number[] = [];
+    for (let i = 0; i < Math.min(11, players.length); i++) {
+      const slot = players[i];
+      const item = safeCall(slot, 'getItem') ?? slot?._item ?? slot?.item ?? slot;
+      const ovr = Number(item?.rating ?? 0);
+      ratings.push(
+        item && Number(item.id ?? 0) > 0 && Number(item.definitionId ?? 0) > 0 && ovr > 0 ? ovr : 0
+      );
+    }
+    return ratings;
+  };
+
   if (pw.UTSBCSquadDetailPanelView?.prototype) {
-    hookOnce(pw.UTSBCSquadDetailPanelView.prototype, 'init', (orig) => function (this: any, ...args: any[]) {
-      const res = orig.call(this, ...args);
-      try {
-        const root = this.getRootElement?.() || this.__root;
-        if (root) {
-          setTimeout(() => {
-            pw.__FC27E_HOOK_HANDLERS__?.current?.onSBCPanelReady(root);
-          }, 50);
+    for (const method of ['init', 'render']) {
+      hookOnce(pw.UTSBCSquadDetailPanelView.prototype, method, (orig) => function (this: any, ...args: any[]) {
+        const res = orig.apply(this, args);
+        try {
+          const root = this.getRootElement?.() || this.__root;
+          if (root) {
+            if (method === 'init') {
+              setTimeout(() => {
+                pw.__FC27E_HOOK_HANDLERS__?.current?.onSBCPanelReady(root);
+              }, 50);
+            } else {
+              pw.__FC27E_HOOK_HANDLERS__?.current?.onSBCPanelReady(root);
+            }
+          }
+          const sq = this._squad ?? this.squad ?? args[0]?.squad ?? args[0];
+          const ratings = extractRatingsFromSquadObj(sq);
+          if (ratings.length > 0) {
+            pw.__FC27E_HOOK_HANDLERS__?.current?.onSBCSquadUpdated?.(ratings);
+          }
+        } catch {
+          // ignore
         }
-      } catch {
-        // ignore
-      }
-      return res;
-    });
+        return res;
+      });
+    }
+  }
+
+  if (pw.UTOneClickSBCWorkAreaView?.prototype) {
+    for (const method of ['init', 'render']) {
+      hookOnce(pw.UTOneClickSBCWorkAreaView.prototype, method, (orig) => function (this: any, ...args: any[]) {
+        const res = orig.apply(this, args);
+        try {
+          const root = this.getRootElement?.() || this.__root;
+          if (root) {
+            pw.__FC27E_HOOK_HANDLERS__?.current?.onSBCPanelReady(root);
+          }
+        } catch {
+          // ignore
+        }
+        return res;
+      });
+    }
   }
 
   for (const CtrlCtor of [pw.UTSBCSquadSplitViewController, pw.UTSBCChallengesViewController]) {
@@ -3321,12 +3436,58 @@ export function installEAPrototypeHooks(handlersRef: { current: CardHookHandlers
         if (root && rawSet && typeof rawSet === 'object') {
           const summary = normalizeEASBCSet(rawSet, pw);
           pw.__FC27E_HOOK_HANDLERS__?.current?.onRenderSBCTile?.(root, summary);
+          const hubRoot =
+            root.closest?.('.ut-sbc-challenges-view, .ut-sbc-hub-view, .ut-sbc-set-list-view, .sbc-set-list') ||
+            root.parentElement;
+          if (hubRoot && (typeof document === 'undefined' || hubRoot !== document.body)) {
+            pw.__FC27E_HOOK_HANDLERS__?.current?.onSBCHubReady?.(hubRoot as HTMLElement);
+          }
         }
       } catch {
         // Never break EA SBC Hub tile rendering
       }
       return res;
     });
+  }
+
+  // 1a-ii. EA Player Detail Panel hooks (UTItemDetailsView / UTPlayerItemDetailsView / DetailPanel)
+  const detailViewProtos = [
+    pw.UTItemDetailsView?.prototype,
+    pw.UTPlayerItemDetailsView?.prototype,
+    pw.UTItemDetailsPanelView?.prototype,
+  ].filter(Boolean);
+  for (const proto of detailViewProtos) {
+    for (const method of ['render', 'renderItem', 'setItem', 'showItemDetails']) {
+      hookOnce(proto, method, (orig) => function (this: any, ...args: any[]) {
+        const res = orig.apply(this, args);
+        try {
+          const root = this.getRootElement?.() || this.__root || this.__detailPanel;
+          const rawItem =
+            args[0]?.item ??
+            args[0]?._item ??
+            (args[0] && Number(args[0].definitionId ?? args[0].id ?? 0) > 0 ? args[0] : null) ??
+            this._item ??
+            this.item ??
+            this.data ??
+            this._data;
+          if (
+            root &&
+            rawItem &&
+            typeof rawItem === 'object' &&
+            Number(rawItem.definitionId ?? rawItem.resourceId ?? 0) > 0 &&
+            (typeof rawItem.isPlayer !== 'function' || safeCall(rawItem, 'isPlayer') !== false)
+          ) {
+            pw.__FC27E_HOOK_HANDLERS__?.current?.onPlayerDetailReady?.(
+              root as HTMLElement,
+              normalizeEAItem(rawItem)
+            );
+          }
+        } catch {
+          // Never break EA item details rendering
+        }
+        return res;
+      });
+    }
   }
 
   // 1b. Pack Results / Unassigned main-screen quick action overlay hooks

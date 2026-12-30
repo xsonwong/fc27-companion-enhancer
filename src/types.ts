@@ -1,4 +1,4 @@
-export const PLUGIN_VERSION = '1.5.0';
+export const PLUGIN_VERSION = '2.0.0';
 export type ConnectionStatus = 'live' | 'sandbox' | 'disconnected';
 export const REPO_HOMEPAGE_URL = 'https://github.com/xsonwong/fc27-companion-enhancer';
 export const USERSCRIPT_DOWNLOAD_URL =
@@ -36,6 +36,7 @@ export interface PlayerStats {
   skillMoves: number;
   weakFoot: number;
   playStylesPlusCount: number;
+  playStylesCount?: number;
 }
 
 export interface NormalizedPlayerItem {
@@ -74,6 +75,14 @@ export interface NormalizedPlayerItem {
   hasTransferListDuplicate?: boolean;
   /** Number of idle copies of this player currently sitting in Transfer List */
   transferListDupCount?: number;
+  /** Number of times this item has been relisted on the Transfer List (when reported by EA) */
+  relistCount?: number;
+  /** Last purchase price in coins (from EA `lastSalePrice`) */
+  boughtFor?: number;
+  /** Number of owners (1 = First Owner) */
+  owners?: number;
+  /** PlayStyle+ display labels if reported by EA */
+  playStylePlusNames?: string[];
   isAcademy?: boolean;
   concept?: boolean;
   loans: number;
@@ -253,6 +262,21 @@ export interface SBCValueAssessment {
   easySbcUrl?: string;
 }
 
+export type TemplateRarityFilter = 'any' | 'common' | 'rare' | 'totw' | 'special';
+
+export interface SBCTemplateSegment {
+  count: number;
+  minRating?: number;
+  maxRating?: number;
+  rarityFilter?: TemplateRarityFilter;
+  allowedQualities?: CardQuality[];
+  untradeableOnly?: boolean;
+  includeScopes?: PlayerSourceScope[];
+  leagueIds?: number[];
+  nationIds?: number[];
+  sortOrder?: 'rating_asc' | 'rating_desc' | 'price_asc' | 'score_efficiency';
+}
+
 export interface SBCTemplate {
   id: string;
   name: string;
@@ -267,11 +291,45 @@ export interface SBCTemplate {
   ignorePosition?: boolean;
   sortOrder: 'rating_asc' | 'rating_desc' | 'price_asc' | 'score_efficiency';
   allowedQualities?: CardQuality[];
+  rarityFilter?: TemplateRarityFilter;
   leagueIds?: number[];
   nationIds?: number[];
   maxCards?: number;
+  /** PaleTools-style multi-segment recipe (e.g. 2x85 + 7x84 + 2x82) */
+  segments?: SBCTemplateSegment[];
+  /** Human-readable shorthand recipe string (e.g. "2x85 + 7x84 + 2x82") */
+  recipeText?: string;
   /** For streamlined templates: stop automatically once remaining score target is hit */
   stopAtTargetScore?: boolean;
+}
+
+export interface SquadDecimalRating {
+  integerRating: number;
+  decimalRating: number;
+  nextRating: number;
+  pointsToNext: number;
+  filledCount: number;
+}
+
+export interface SoftbanStatus {
+  lastHourCount: number;
+  last24hCount: number;
+  hourlyLimit: number;
+  dailyLimit: number;
+  level: 'safe' | 'caution' | 'danger';
+  nextResetInMin: number;
+}
+
+export type SBCHubSortMode = 'default' | 'community_desc' | 'score_desc' | 'cost_asc' | 'name_asc';
+
+export interface SBCHubFilterState {
+  searchQuery: string;
+  onlyFavorites: boolean;
+  onlyRepeatable: boolean;
+  onlyHighCommunity: boolean;
+  onlyWorthDoing: boolean;
+  showHidden: boolean;
+  sortBy: SBCHubSortMode;
 }
 
 export interface ProtectionSettings {
@@ -288,6 +346,9 @@ export interface PluginSettings {
   protection: ProtectionSettings;
   showCardBadges: boolean;
   showCardPositions: boolean;
+  enableNativeNav: boolean;
+  enableSbcHubToolbar: boolean;
+  enablePlayerDetailBar: boolean;
   enableKeyboardShortcuts: boolean;
   autoFetchPrices: boolean;
   autoFetchMetaRatings: boolean;
@@ -318,6 +379,9 @@ export const DEFAULT_SETTINGS: PluginSettings = {
   },
   showCardBadges: true,
   showCardPositions: true,
+  enableNativeNav: true,
+  enableSbcHubToolbar: true,
+  enablePlayerDetailBar: true,
   enableKeyboardShortcuts: true,
   autoFetchPrices: true,
   autoFetchMetaRatings: true,
@@ -354,6 +418,8 @@ export interface ConstraintEvaluation {
   totalCount: number;
   feasibilityScore: number;
   squadRating: number;
+  decimalRating?: number;
+  pointsToNextRating?: number;
   totalChem: number;
   playerChems: number[];
   details: ConstraintDetail[];
@@ -485,6 +551,8 @@ export type PoolMutationReason =
 
 export interface PoolMutationEvent {
   reason: PoolMutationReason;
+  /** Optional SBC challenge ID for SoftbanTracker deduplication */
+  challengeId?: string;
   removedIds?: number[];
   /** True when cards are permanently destroyed (SBC submit / quick sell); false for reversible actions like transfer listing */
   permanent?: boolean;

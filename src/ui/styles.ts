@@ -1128,4 +1128,438 @@ export const PLUGIN_CSS = `
   background: linear-gradient(90deg, #059669, #34d399);
   transition: width 0.25s ease;
 }
+
+/* ─── v2.0.0 FUT.to Minimalist Card Polish ─────────────────────────────────── */
+.fc27e-meta-badge,
+.fc27e-price-pill,
+.fc27e-pos-chip {
+  backdrop-filter: blur(4px);
+}
+.fc27e-lock-btn {
+  opacity: 0.72;
+}
+.fc27e-card-host:hover .fc27e-lock-btn,
+.fc27e-lock-btn.is-locked {
+  opacity: 1;
+}
+
+/* ─── v2.0.0 EA Left Navigation Native Tab (FUT.to Full-Workspace Mode) ────── */
+.fc27e-nav-btn {
+  position: relative;
+  display: flex !important;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  width: 100%;
+  min-height: 58px;
+  padding: 8px 4px;
+  border: none;
+  border-left: 3px solid transparent;
+  background: transparent;
+  color: #cbd5e1;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang HK", "Noto Sans TC", sans-serif;
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.03em;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+.fc27e-nav-btn:hover {
+  background: rgba(56, 189, 248, 0.12);
+  color: #f8fafc;
+}
+.fc27e-nav-btn.is-active {
+  background: rgba(14, 165, 233, 0.2);
+  color: #38bdf8;
+  border-left-color: #38bdf8;
+}
+.fc27e-nav-icon {
+  position: relative;
+  font-size: 17px;
+  line-height: 1;
+}
+.fc27e-nav-dot {
+  position: absolute;
+  top: -2px;
+  right: -7px;
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: #f59e0b;
+  box-shadow: 0 0 6px rgba(245, 158, 11, 0.75);
+}
+.fc27e-nav-btn.is-live .fc27e-nav-dot {
+  background: #22c55e;
+  box-shadow: 0 0 6px rgba(34, 197, 94, 0.85);
+}
+
+#fc27e-fab.is-backup {
+  padding: 5px 10px;
+  font-size: 11px;
+  opacity: 0.72;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
+}
+#fc27e-fab.is-backup:hover {
+  opacity: 1;
+}
+
+#fc27e-drawer.is-native-workspace {
+  left: var(--fc27e-nav-offset, 76px);
+  right: 0;
+  width: auto;
+  max-width: none;
+  border-left: 1px solid rgba(56, 189, 248, 0.28);
+  background: rgba(11, 17, 32, 0.98);
+  backdrop-filter: blur(8px);
+}
+#fc27e-drawer.is-native-workspace .fc27e-drawer-body {
+  max-width: 1140px;
+  width: 100%;
+  margin: 0 auto;
+  padding: 16px 20px 28px;
+}
+@media (min-width: 960px) {
+  #fc27e-drawer.is-native-workspace .fc27e-drawer-body {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    align-items: start;
+    gap: 12px;
+  }
+  #fc27e-drawer.is-native-workspace .fc27e-drawer-body > .fc27e-card {
+    margin-bottom: 0;
+  }
+}
+
+/* ─── v2.0.0 Decimal Rating & Softban Guard Pills ──────────────────────────── */
+.fc27e-decimal-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(14, 165, 233, 0.16);
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  color: #e0f2fe;
+  font-size: 11px;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.fc27e-decimal-pill small {
+  font-size: 10px;
+  font-weight: 700;
+  color: #7dd3fc;
+}
+.fc27e-softban-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  cursor: help;
+}
+.fc27e-softban-pill.is-safe {
+  background: rgba(16, 185, 129, 0.16);
+  border: 1px solid rgba(52, 211, 153, 0.45);
+  color: #6ee7b7;
+}
+.fc27e-softban-pill.is-caution {
+  background: rgba(245, 158, 11, 0.18);
+  border: 1px solid rgba(251, 191, 36, 0.55);
+  color: #fde68a;
+}
+.fc27e-softban-pill.is-danger {
+  background: rgba(239, 68, 68, 0.22);
+  border: 1px solid rgba(248, 113, 113, 0.72);
+  color: #fecaca;
+}
+
+/* ─── v2.0.0 Upgraded Inline SBC Workbench ─────────────────────────────────── */
+.fc27e-inline-sbc-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  margin-bottom: 8px;
+  border-radius: 10px;
+  background: rgba(15, 23, 42, 0.92);
+  border: 1px solid rgba(56, 189, 248, 0.32);
+  backdrop-filter: blur(6px);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang HK", "Noto Sans TC", sans-serif;
+}
+.fc27e-inline-sbc-top,
+.fc27e-inline-sbc-actions,
+.fc27e-inline-plans {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+.fc27e-inline-sbc-top {
+  justify-content: space-between;
+}
+.fc27e-inline-sbc-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+.fc27e-inline-plan-chip {
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid rgba(148, 163, 184, 0.3);
+  background: #0b1120;
+  color: #cbd5e1;
+  font-size: 10px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: border-color 0.12s ease, background 0.12s ease;
+}
+.fc27e-inline-plan-chip:hover {
+  border-color: rgba(56, 189, 248, 0.65);
+  color: #f8fafc;
+}
+.fc27e-inline-plan-chip.is-selected {
+  background: rgba(14, 165, 233, 0.24);
+  border-color: #38bdf8;
+  color: #e0f2fe;
+}
+.fc27e-inline-bind-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-top: 4px;
+  border-top: 1px solid rgba(148, 163, 184, 0.16);
+  font-size: 11px;
+  color: #cbd5e1;
+}
+
+/* ─── v2.0.0 SBC Hub Native Filter & Sort Toolbar + Tile Actions ───────────── */
+.fc27e-sbc-hub-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+  margin: 0 0 10px 0;
+  border-radius: 10px;
+  background: rgba(15, 23, 42, 0.92);
+  border: 1px solid rgba(56, 189, 248, 0.3);
+  backdrop-filter: blur(6px);
+  color: #e2e8f0;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang HK", "Noto Sans TC", sans-serif;
+  font-size: 11px;
+  z-index: 20;
+  grid-column: 1 / -1;
+  width: 100%;
+  box-sizing: border-box;
+}
+.fc27e-hub-search {
+  flex: 1 1 150px;
+  min-width: 120px;
+  max-width: 240px;
+  padding: 5px 8px;
+  border-radius: 7px;
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  background: #0b1120;
+  color: #f8fafc;
+  font-size: 11px;
+}
+.fc27e-hub-chip {
+  padding: 4px 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(148, 163, 184, 0.32);
+  background: #0b1120;
+  color: #cbd5e1;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+.fc27e-hub-chip:hover {
+  border-color: rgba(56, 189, 248, 0.65);
+  color: #fff;
+}
+.fc27e-hub-chip.is-active {
+  background: rgba(14, 165, 233, 0.25);
+  border-color: #38bdf8;
+  color: #e0f2fe;
+}
+.fc27e-hub-sort {
+  padding: 4px 8px;
+  border-radius: 7px;
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  background: #0b1120;
+  color: #f8fafc;
+  font-size: 11px;
+  font-weight: 600;
+}
+.fc27e-tile-act {
+  border: none;
+  background: rgba(0, 0, 0, 0.32);
+  color: inherit;
+  border-radius: 4px;
+  padding: 0 4px;
+  font-size: 10px;
+  line-height: 15px;
+  cursor: pointer;
+  pointer-events: auto;
+  transition: transform 0.1s ease, background 0.12s ease;
+}
+.fc27e-tile-act:hover {
+  background: rgba(0, 0, 0, 0.6);
+  transform: scale(1.08);
+}
+.fc27e-tile-act.is-fav {
+  background: rgba(245, 158, 11, 0.9);
+  color: #111827;
+}
+.fc27e-sbc-tile-host.fc27e-tile-fav {
+  box-shadow: 0 0 0 2px rgba(251, 191, 36, 0.72) !important;
+}
+.fc27e-sbc-tile-host.fc27e-tile-hidden {
+  display: none !important;
+}
+.fc27e-sbc-tile-host.fc27e-tile-is-hidden-marked {
+  opacity: 0.48;
+}
+
+/* ─── v2.0.0 FUT.to Native Player Detail Bar ───────────────────────────────── */
+.fc27e-detail-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 10px;
+  margin-bottom: 8px;
+  border-radius: 10px;
+  background: rgba(15, 23, 42, 0.94);
+  border: 1px solid rgba(56, 189, 248, 0.34);
+  color: #f8fafc;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang HK", "Noto Sans TC", sans-serif;
+  font-size: 11px;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+}
+.fc27e-detail-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.fc27e-detail-head-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+.fc27e-detail-meta {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 5px;
+  font-size: 10px;
+  font-weight: 800;
+  color: #fff;
+}
+.fc27e-detail-pos {
+  font-size: 11px;
+  font-weight: 800;
+  color: #7dd3fc;
+}
+.fc27e-detail-role {
+  font-size: 10px;
+  color: #cbd5e1;
+  background: rgba(148, 163, 184, 0.16);
+  padding: 1px 6px;
+  border-radius: 4px;
+}
+.fc27e-detail-lock {
+  padding: 2px 7px;
+  border-radius: 6px;
+  border: 1px solid rgba(148, 163, 184, 0.38);
+  background: rgba(30, 41, 59, 0.9);
+  color: #e2e8f0;
+  font-size: 10px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.fc27e-detail-lock.is-locked {
+  background: rgba(220, 38, 38, 0.9);
+  border-color: rgba(254, 202, 202, 0.75);
+  color: #fff;
+}
+.fc27e-detail-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.fc27e-detail-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: #0b1120;
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  color: #e2e8f0;
+  font-size: 10px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+.fc27e-detail-chip small {
+  color: #94a3b8;
+  font-weight: 600;
+}
+.fc27e-detail-chip.is-warn {
+  border-color: rgba(251, 191, 36, 0.55);
+  color: #fde68a;
+}
+.fc27e-detail-chip.is-accent {
+  border-color: rgba(56, 189, 248, 0.55);
+  color: #7dd3fc;
+}
+.fc27e-detail-links {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 5px;
+}
+.fc27e-detail-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  padding: 4px 6px;
+  border-radius: 6px;
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  background: rgba(11, 17, 32, 0.9);
+  color: #bae6fd;
+  font-size: 10px;
+  font-weight: 700;
+  text-decoration: none;
+}
+.fc27e-detail-link:hover {
+  background: rgba(14, 165, 233, 0.22);
+  border-color: rgba(56, 189, 248, 0.8);
+  color: #fff;
+}
+
+.fc27e-recipe-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: rgba(14, 165, 233, 0.16);
+  border: 1px solid rgba(56, 189, 248, 0.4);
+  color: #7dd3fc;
+  font-size: 10px;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+}
 `;
