@@ -7,6 +7,7 @@ import {
 import { MockEABridge } from './bridge/mockBridge';
 import { MetaRatingService, PriceService } from './core/cardEnhancer';
 import { LockManager } from './core/protection';
+import { SBCCommunityService } from './core/sbcValueAnalyzer';
 import { TemplateStore } from './core/templateEngine';
 import {
   DEFAULT_SETTINGS,
@@ -40,6 +41,9 @@ function loadSettings(): PluginSettings {
       merged.protection = { ...merged.protection, ...parsed.protection };
     }
     if (typeof parsed.showCardBadges === 'boolean') merged.showCardBadges = parsed.showCardBadges;
+    if (typeof parsed.showCardPositions === 'boolean') {
+      merged.showCardPositions = parsed.showCardPositions;
+    }
     if (typeof parsed.enableKeyboardShortcuts === 'boolean') {
       merged.enableKeyboardShortcuts = parsed.enableKeyboardShortcuts;
     }
@@ -48,6 +52,9 @@ function loadSettings(): PluginSettings {
     }
     if (typeof parsed.autoFetchMetaRatings === 'boolean') {
       merged.autoFetchMetaRatings = parsed.autoFetchMetaRatings;
+    }
+    if (typeof parsed.autoFetchSbcCommunity === 'boolean') {
+      merged.autoFetchSbcCommunity = parsed.autoFetchSbcCommunity;
     }
     if (parsed.pricePlatform === 'pc' || parsed.pricePlatform === 'console') {
       merged.pricePlatform = parsed.pricePlatform;
@@ -88,6 +95,7 @@ export interface EnhancerInstance {
   lockManager: LockManager;
   priceService: PriceService;
   metaRatingService: MetaRatingService;
+  sbcCommunityService: SBCCommunityService;
   templateStore: TemplateStore;
   actionQueue: ActionQueue;
   settings: PluginSettings;
@@ -114,6 +122,7 @@ export function bootstrapEnhancer(options: { forceMock?: boolean; customBridge?:
   const lockManager = new LockManager(true);
   const priceService = new PriceService({ platform: settings.pricePlatform });
   const metaRatingService = new MetaRatingService();
+  const sbcCommunityService = new SBCCommunityService();
   const templateStore = new TemplateStore(true);
   const actionQueue = new ActionQueue({
     minDelayMs: settings.rateLimitMinDelayMs,
@@ -139,11 +148,73 @@ export function bootstrapEnhancer(options: { forceMock?: boolean; customBridge?:
   });
   void metaRatingService.init();
 
+  if (bridge.isMock) {
+    const now = Date.now();
+    sbcCommunityService.setRatings(
+      [
+        {
+          setId: 'mock-84x5',
+          name: '84+ x5 Upgrade',
+          slug: '84-x5-upgrade',
+          rewardDefIds: [],
+          upVotes: 412,
+          downVotes: 56,
+          totalVotes: 468,
+          upvotePct: 88,
+          psPrice: 28500,
+          pcPrice: 29800,
+          easySbcUrl: 'https://www.easysbc.io/sbc',
+          source: 'easysbc',
+          updatedAt: now,
+        },
+        {
+          setId: 'mock-club-puzzle',
+          name: '基礎進階挑戰',
+          slug: 'club-puzzle',
+          rewardDefIds: [],
+          upVotes: 128,
+          downVotes: 72,
+          totalVotes: 200,
+          upvotePct: 64,
+          psPrice: 14500,
+          pcPrice: 15200,
+          easySbcUrl: 'https://www.easysbc.io/sbc',
+          source: 'easysbc',
+          updatedAt: now,
+        },
+        {
+          setId: 'mock-potm-saka',
+          name: 'Premier League POTM Saka',
+          slug: 'potm-saka',
+          rewardDefIds: [99001],
+          upVotes: 684,
+          downVotes: 68,
+          totalVotes: 752,
+          upvotePct: 91,
+          psPrice: 185000,
+          pcPrice: 192000,
+          rewardMetaScore: 91.2,
+          easySbcUrl: 'https://www.easysbc.io/sbc',
+          source: 'easysbc',
+          updatedAt: now,
+        },
+      ],
+      now,
+      false
+    );
+  } else {
+    sbcCommunityService.init();
+    if (settings.autoFetchSbcCommunity) {
+      void sbcCommunityService.syncFromEasySBC(false);
+    }
+  }
+
   const ui = new AppUI({
     bridge,
     lockManager,
     priceService,
     metaRatingService,
+    sbcCommunityService,
     templateStore,
     actionQueue,
     settings,
@@ -288,6 +359,7 @@ export function bootstrapEnhancer(options: { forceMock?: boolean; customBridge?:
     lockManager,
     priceService,
     metaRatingService,
+    sbcCommunityService,
     templateStore,
     actionQueue,
     settings,

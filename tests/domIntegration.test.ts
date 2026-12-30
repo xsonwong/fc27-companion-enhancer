@@ -601,6 +601,99 @@ test('Built min bundle mounts idempotently in jsdom and runs SBC solve, Streamli
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(inventoryFetchCount, 0, 'Fodder/Locks tabs, protection toggles, and search must use warm cache with 0 fetches');
 
+  // v1.5.0: Verify playable positions chip stack on card overlay + toggle off/on
+  const multiPosPlayer = (await api.bridge.getClubPlayers()).find(
+    (p: any) => p.possiblePositions.length >= 2
+  )!;
+  assert.ok(multiPosPlayer, 'Expected a multi-position mock player');
+  const posCardHost = win.document.createElement('div');
+  win.document.body.appendChild(posCardHost);
+  api.ui.decorateCard(posCardHost, multiPosPlayer);
+  const posChips = Array.from(posCardHost.querySelectorAll('.fc27e-pos-chip')).map((el) =>
+    el.textContent?.trim()
+  );
+  assert.equal(posChips[0], multiPosPlayer.preferredPosition);
+  assert.ok(posChips.length >= 2, `Expected >=2 playable position chips, got ${posChips.join(',')}`);
+  assert.equal(
+    posCardHost.querySelector('.fc27e-pos-chip.is-primary')?.textContent?.trim(),
+    multiPosPlayer.preferredPosition
+  );
+
+  // Toggle showCardPositions off via Settings tab -> hides .fc27e-pos-stack immediately
+  api.ui.openDrawer('pack');
+  await new Promise((r) => setTimeout(r, 25));
+  const showPosChk = win.document.querySelector('[data-s="showCardPositions"]') as HTMLInputElement;
+  assert.ok(showPosChk && showPosChk.checked === true);
+  showPosChk.checked = false;
+  showPosChk.dispatchEvent(new win.Event('change'));
+  const posStackHidden = posCardHost.querySelector('.fc27e-pos-stack') as HTMLElement;
+  assert.equal(posStackHidden.style.display, 'none', 'Turning off showCardPositions must hide position stack');
+  showPosChk.checked = true;
+  showPosChk.dispatchEvent(new win.Event('change'));
+  assert.equal(posStackHidden.style.display, '', 'Turning on showCardPositions must restore position stack');
+
+  // Verify Settings tab renders SBC community rating toggle, button & status
+  const commToggle = win.document.querySelector('[data-s="autoFetchSbcCommunity"]') as HTMLInputElement;
+  assert.ok(commToggle && commToggle.checked === true);
+  assert.ok(win.document.querySelector('[data-el="btn-sync-sbc-comm"]'));
+  assert.ok(
+    win.document.querySelector('[data-el="ext-data-stats"]')?.textContent?.includes('EasySBC SBC 社群評分')
+  );
+
+  // v1.5.0: Verify live SBC community ratings on SBC Hub tile & Drawer SBC Verdict Card
+  api.sbcCommunityService.setRatings(
+    [
+      {
+        setId: 'set-daily-gold',
+        name: 'Daily Gold Upgrade',
+        slug: 'daily-gold-upgrade',
+        rewardDefIds: [],
+        upVotes: 279,
+        downVotes: 21,
+        totalVotes: 300,
+        upvotePct: 93,
+        psPrice: 2400,
+        pcPrice: 2600,
+        easySbcUrl: 'https://www.easysbc.io/sbc/daily-gold-upgrade/set-daily-gold',
+        source: 'easysbc',
+        updatedAt: Date.now(),
+      },
+      {
+        setId: 'mock-84x5',
+        name: '84+ x5 Upgrade',
+        slug: '84-x5-upgrade',
+        rewardDefIds: [],
+        upVotes: 412,
+        downVotes: 56,
+        totalVotes: 468,
+        upvotePct: 88,
+        psPrice: 28500,
+        pcPrice: 29800,
+        easySbcUrl: 'https://www.easysbc.io/sbc/84-x5-upgrade/mock-84x5',
+        source: 'easysbc',
+        updatedAt: Date.now(),
+      },
+    ],
+    Date.now(),
+    false
+  );
+  await new Promise((r) => setTimeout(r, 25));
+
+  const tileCommPill = sbcTileEl.querySelector('.fc27e-sbc-comm-pill') as HTMLElement | null;
+  assert.ok(tileCommPill, 'SBC Hub tile must render community rating pill once ratings load');
+  assert.equal(tileCommPill.textContent?.trim(), '👍93%');
+  assert.equal(tileCommPill.classList.contains('is-high'), true);
+
+  await api.bridge.selectChallenge?.('trad-84-hybrid');
+  api.ui.openDrawer('sbc');
+  await new Promise((r) => setTimeout(r, 30));
+  const verdictCommBox = win.document.querySelector('[data-el="sbc-community-box"]') as HTMLElement | null;
+  assert.ok(verdictCommBox, 'Drawer SBC Verdict Card must render community rating bar');
+  assert.equal(verdictCommBox.dataset.commPct, '88');
+  assert.ok(verdictCommBox.textContent?.includes('412👍 / 56👎'));
+  const easySbcLink = win.document.querySelector('[data-ext-link="easysbc"]') as HTMLAnchorElement | null;
+  assert.ok(easySbcLink && easySbcLink.href.includes('easysbc.io/sbc/84-x5-upgrade'));
+
   api.unmount();
   assert.equal(sbcTileEl.querySelector('.fc27e-sbc-tile-badge'), null, 'unmount must remove SBC Hub tile badges');
   dom.window.close();
@@ -625,7 +718,11 @@ test('FAB indicator dot stays orange on EA login screen and turns green ONLY whe
     // Disable external R2/EasySBC auto-fetch in test localStorage so live boot stays 100% offline
     win.localStorage.setItem(
       'fc27_enhancer_settings_v1',
-      JSON.stringify({ autoFetchPrices: false, autoFetchMetaRatings: false })
+      JSON.stringify({
+        autoFetchPrices: false,
+        autoFetchMetaRatings: false,
+        autoFetchSbcCommunity: false,
+      })
     );
 
     // 1. Login screen visible + empty utasSession -> MUST stay orange Sandbox standby (NOT green!)

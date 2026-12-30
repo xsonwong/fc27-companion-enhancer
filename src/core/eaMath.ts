@@ -219,12 +219,8 @@ export const POSITION_CODES: Record<number, string> = {
 };
 
 export function normalizePositionCode(raw: unknown): string {
-  if (typeof raw === 'number') {
-    if (raw === -1) return 'BRICK';
-    return POSITION_CODES[raw] ?? 'CM';
-  }
-  if (typeof raw === 'string') {
-    const upper = raw.trim().toUpperCase();
+  const canonicalize = (code: string): string => {
+    const upper = code.trim().toUpperCase();
     if (upper === 'BRICK') return 'BRICK';
     if (upper === 'RCB' || upper === 'LCB') return 'CB';
     if (upper === 'RCM' || upper === 'LCM') return 'CM';
@@ -232,6 +228,19 @@ export function normalizePositionCode(raw: unknown): string {
     if (upper === 'RAM' || upper === 'LAM') return 'CAM';
     if (upper === 'RS' || upper === 'LS') return 'ST';
     return upper || 'CM';
+  };
+  if (typeof raw === 'number') {
+    if (raw === -1) return 'BRICK';
+    return canonicalize(POSITION_CODES[raw] ?? 'CM');
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (/^-?\d+$/.test(trimmed)) {
+      const num = Number(trimmed);
+      if (num === -1) return 'BRICK';
+      if (POSITION_CODES[num]) return canonicalize(POSITION_CODES[num]);
+    }
+    return canonicalize(trimmed);
   }
   return 'CM';
 }

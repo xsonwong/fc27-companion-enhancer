@@ -476,13 +476,24 @@ export function normalizeEAItem(
     raw?.possiblePositions?.[0] ??
     'CM';
   const preferredPosition = normalizePositionCode(rawPos);
-  const possiblePositionsRaw: unknown[] = Array.isArray(raw?.possiblePositions)
-    ? raw.possiblePositions
-    : Array.isArray(meta?.possiblePositions)
-    ? meta.possiblePositions
-    : [preferredPosition];
+  const posCandidates: unknown[] = [];
+  const pushPosList = (src: unknown) => {
+    if (Array.isArray(src)) {
+      for (const p of src) posCandidates.push(p);
+    }
+  };
+  pushPosList(raw?.possiblePositions);
+  pushPosList(safeCall(raw, 'getPossiblePositions'));
+  pushPosList(raw?.alternatePositions);
+  pushPosList(raw?._staticData?.possiblePositions);
+  pushPosList(meta?.possiblePositions);
+  pushPosList(raw?.positions);
   const possiblePositions = Array.from(
-    new Set([preferredPosition, ...possiblePositionsRaw.map(normalizePositionCode)])
+    new Set(
+      [preferredPosition, ...posCandidates.map(normalizePositionCode)].filter(
+        (pos) => Boolean(pos) && pos !== 'BRICK'
+      )
+    )
   );
 
   const teamId = Number(raw?.teamId ?? meta?.teamId ?? 0);
@@ -822,10 +833,14 @@ export function normalizeEASBCSet(rawSet: any, pw: any = getPageWindow()): SBCSe
 
   const awards = extractEAAwards(safeCall(rawSet, 'getAwards') ?? rawSet?.awards, pw, true);
   const estCostNum = Number(rawSet?.estimatedTotalCost);
+  const rawImageId = rawSet?.setImageId ?? rawSet?.imageId;
+  const imageId =
+    typeof rawImageId === 'string' && rawImageId.trim() ? rawImageId.trim() : undefined;
 
   return {
     id: String(rawSet?.id ?? rawSet?.setId ?? ''),
     name: String(rawSet?.name ?? rawSet?.title ?? '').trim() || 'SBC',
+    imageId,
     description:
       typeof rawSet?.description === 'string' && rawSet.description.trim()
         ? rawSet.description.trim()
@@ -1659,7 +1674,20 @@ export class RealEABridge implements CompanionBridge {
     const mergedAwards =
       setSummary && setSummary.awards.length > 0 ? setSummary.awards : challengeAwards;
 
+    const rawSetId = raw.setId ?? raw.sbcSetId;
+    const resolvedSetId =
+      setSummary?.id ||
+      (rawSetId !== undefined && rawSetId !== null && String(rawSetId).trim()
+        ? String(rawSetId).trim()
+        : undefined);
+    const rawSetImg = raw.setImageId ?? raw.imageId;
+    const resolvedSetImageId =
+      setSummary?.imageId ??
+      (typeof rawSetImg === 'string' && rawSetImg.trim() ? rawSetImg.trim() : undefined);
+
     const sharedMeta = {
+      setId: resolvedSetId,
+      setImageId: resolvedSetImageId,
       setName:
         setSummary?.name ??
         (typeof raw.setName === 'string' && raw.setName.trim() ? raw.setName.trim() : undefined),

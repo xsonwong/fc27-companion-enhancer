@@ -1,4 +1,4 @@
-export const PLUGIN_VERSION = '1.4.4';
+export const PLUGIN_VERSION = '1.5.0';
 export type ConnectionStatus = 'live' | 'sandbox' | 'disconnected';
 export const REPO_HOMEPAGE_URL = 'https://github.com/xsonwong/fc27-companion-enhancer';
 export const USERSCRIPT_DOWNLOAD_URL =
@@ -134,6 +134,8 @@ export interface TraditionalSBCChallenge {
   kind: 'traditional';
   id: string;
   name: string;
+  setId?: string;
+  setImageId?: string;
   setName?: string;
   description?: string;
   awards?: SBCRewardMeta[];
@@ -155,6 +157,8 @@ export interface StreamlinedSBCChallenge {
   kind: 'streamlined';
   id: string;
   name: string;
+  setId?: string;
+  setImageId?: string;
   setName?: string;
   description?: string;
   awards?: SBCRewardMeta[];
@@ -189,9 +193,29 @@ export interface SBCRewardMeta {
   estimatedValue?: number;
 }
 
+export interface SBCCommunityRating {
+  setId: string;
+  name: string;
+  slug?: string;
+  imageId?: string;
+  rewardDefIds: number[];
+  upVotes: number;
+  downVotes: number;
+  totalVotes: number;
+  /** 0-100 rounded integer approval percentage */
+  upvotePct: number;
+  psPrice: number | null;
+  pcPrice: number | null;
+  rewardMetaScore?: number;
+  easySbcUrl: string;
+  source: 'easysbc';
+  updatedAt: number;
+}
+
 export interface SBCSetSummary {
   id: string;
   name: string;
+  imageId?: string;
   description?: string;
   challengesCount: number;
   challengesCompletedCount: number;
@@ -221,10 +245,12 @@ export interface SBCValueAssessment {
   roiRatio: number | null;
   requiresTotw: boolean;
   isLottery: boolean;
+  communityRating?: SBCCommunityRating | null;
   flags: string[];
   reasons: string[];
   futGgUrl: string;
   futbinUrl: string;
+  easySbcUrl?: string;
 }
 
 export interface SBCTemplate {
@@ -261,9 +287,11 @@ export interface ProtectionSettings {
 export interface PluginSettings {
   protection: ProtectionSettings;
   showCardBadges: boolean;
+  showCardPositions: boolean;
   enableKeyboardShortcuts: boolean;
   autoFetchPrices: boolean;
   autoFetchMetaRatings: boolean;
+  autoFetchSbcCommunity: boolean;
   pricePlatform: 'console' | 'pc';
   autoRefreshPool: boolean;
   preferStorageAndDuplicates: boolean;
@@ -289,9 +317,11 @@ export const DEFAULT_SETTINGS: PluginSettings = {
     maxCardPrice: 50000,
   },
   showCardBadges: true,
+  showCardPositions: true,
   enableKeyboardShortcuts: true,
   autoFetchPrices: true,
   autoFetchMetaRatings: true,
+  autoFetchSbcCommunity: true,
   pricePlatform: 'console',
   autoRefreshPool: true,
   preferStorageAndDuplicates: true,

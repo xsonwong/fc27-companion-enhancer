@@ -242,6 +242,7 @@ export class MockEABridge implements CompanionBridge {
     const trad84: TraditionalSBCChallenge = {
       kind: 'traditional',
       id: 'trad-84-hybrid',
+      setId: 'mock-84x5',
       name: '84+ 英超混合升級挑戰',
       setName: '84+ x5 Upgrade',
       description: '換取 1 個 84+ x5 稀有金卡球員包（不可交易）',
@@ -272,6 +273,7 @@ export class MockEABridge implements CompanionBridge {
     const tradPuzzle: TraditionalSBCChallenge = {
       kind: 'traditional',
       id: 'trad-club-puzzle',
+      setId: 'mock-club-puzzle',
       name: '國家球會拼圖挑戰',
       setName: '基礎進階挑戰',
       description: '完成拼圖即可獲得 Rare Players Pack (可交易)',
@@ -325,6 +327,7 @@ export class MockEABridge implements CompanionBridge {
     const streamlined: StreamlinedSBCChallenge = {
       kind: 'streamlined',
       id: 'streamlined-potm',
+      setId: 'mock-potm-saka',
       name: '本月最佳球員 (FC 27 Streamlined)',
       setName: 'Premier League POTM Saka',
       description: '累積 Streamlined 分數換取 90 OVR POTM Saka',

@@ -5,6 +5,7 @@ import type {
   NormalizedPlayerItem,
 } from '../types';
 import { httpGetJson, safeLocalStorageGet, safeLocalStorageSet } from '../utils/env';
+import { normalizePositionCode } from './eaMath';
 import type { LockManager } from './protection';
 
 export type JsonFetcher = <T = unknown>(
@@ -736,10 +737,10 @@ export interface DisplayMetaInfo {
 const META_LS_KEY = 'fc27_enhancer_meta_v1';
 const META_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days for EasySBC hits
 const META_NEGATIVE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours for unranked cards
-const EASYSBC_API_PRIMARY = 'https://api-fc27.easysbc.io';
-const EASYSBC_API_FALLBACK = 'https://api.easysbc.io';
+export const EASYSBC_API_PRIMARY = 'https://api-fc27.easysbc.io';
+export const EASYSBC_API_FALLBACK = 'https://api.easysbc.io';
 
-const EASYSBC_HEADERS: Record<string, string> = {
+export const EASYSBC_HEADERS: Record<string, string> = {
   Platform: 'Playstation',
   Origin: 'https://www.easysbc.io',
   Referer: 'https://www.easysbc.io/',
@@ -1307,8 +1308,48 @@ export interface CardDecorateContext {
   lockManager: LockManager;
   preciousThreshold: number;
   showBadges: boolean;
+  showPositions?: boolean;
   allowExternalMetaFetch?: boolean;
   onLockToggle?: (item: NormalizedPlayerItem, nowLocked: boolean) => void;
+}
+
+/**
+ * Extracts canonical primary + alternate playable positions for a player card (deduplicated,
+ * with `preferredPosition` always first and `BRICK` excluded).
+ */
+export function getPlayablePositions(
+  item: Pick<NormalizedPlayerItem, 'preferredPosition' | 'possiblePositions'>
+): { primary: string; alternates: string[]; all: string[] } {
+  const all: string[] = [];
+  const seen = new Set<string>();
+  const addPos = (raw: unknown) => {
+    if (raw === null || raw === undefined) return;
+    const code = normalizePositionCode(String(raw));
+    if (!code || code === 'BRICK' || seen.has(code)) return;
+    seen.add(code);
+    all.push(code);
+  };
+  if (item.preferredPosition) addPos(item.preferredPosition);
+  if (Array.isArray(item.possiblePositions)) {
+    for (const pos of item.possiblePositions) {
+      addPos(pos);
+    }
+  }
+  return {
+    primary: all[0] ?? '',
+    alternates: all.slice(1),
+    all,
+  };
+}
+
+/**
+ * Formats playable positions as compact text, e.g. `ST / LW / RW` or `GK`.
+ */
+export function formatPlayablePositions(
+  item: Pick<NormalizedPlayerItem, 'preferredPosition' | 'possiblePositions'>
+): string {
+  const { all } = getPlayablePositions(item);
+  return all.length > 0 ? all.join(' / ') : item.preferredPosition || '';
 }
 
 const SOURCE_TAG_LABELS: Record<CardSourceTag, string> = {
@@ -1447,25 +1488,27 @@ export function getNonCommonRarityBadge(
 }
 
 function buildMetaBadgeTooltip(item: NormalizedPlayerItem, meta: DisplayMetaInfo): string {
+  const posText = formatPlayablePositions(item) || (item.preferredPosition || 'CM').toUpperCase();
   if (meta.source === 'easysbc' && !meta.isEstimated) {
     const lines = [`EasySBC 權威 Meta 評分：${meta.score.toFixed(1)} (${meta.displayTier})`];
+    lines.push(`可打位置：${posText}`);
     if (meta.bestRole) lines.push(`最佳位置角色：${meta.bestRole}`);
     if (meta.bestChemStyle) lines.push(`建議化學風格：${meta.bestChemStyle}`);
     if (typeof meta.subScore === 'number') lines.push(`後備（0 Chem）：${meta.subScore.toFixed(1)}`);
     lines.push('來源：EasySBC（已本地快取 7 日）');
     return lines.join('\n');
   }
-  const pos = (item.preferredPosition || 'CM').toUpperCase();
   return [
     `本地估算 Meta：${meta.score} 分 (${meta.tier})`,
-    `位置：${pos} · SM ${item.stats.skillMoves}★ / WF ${item.stats.weakFoot}★ · PS+ ${item.stats.playStylesPlusCount}`,
+    `可打位置：${posText} · SM ${item.stats.skillMoves}★ / WF ${item.stats.weakFoot}★ · PS+ ${item.stats.playStylesPlusCount}`,
     '來源：本地加權估算（未命中 EasySBC 快取）',
   ].join('\n');
 }
 
 /**
  * Idempotently injects/updates fut.to-style Meta tier badge (EasySBC authoritative + 7d cache),
- * non-Common rarity badge, Source+Price pill (FUT.GG R2 real PS5/PC prices), and Lock button.
+ * non-Common rarity badge, playable positions chip stack, Source+Price pill (FUT.GG R2 real
+ * PS5/PC prices), and Lock button.
  */
 export function decorateCardElement(
   rootEl: HTMLElement,
@@ -1505,6 +1548,8 @@ export function decorateCardElement(
   }
 
   const rarityBadge = getNonCommonRarityBadge(item);
+  const posInfo = getPlayablePositions(item);
+  const showPositions = ctx.showPositions !== false;
   const priceInfo = ctx.priceService.getDisplayPrice(item);
   const isPrecious = priceInfo.price >= ctx.preciousThreshold && ctx.preciousThreshold > 0;
   const priceText = formatCompactPrice(priceInfo.price, priceInfo.isExtinct);
@@ -1524,6 +1569,7 @@ export function decorateCardElement(
       <span class="fc27e-meta-badge"></span>
       <span class="fc27e-rarity-badge"></span>
       <button type="button" class="fc27e-lock-btn" title="鎖定/解鎖此球員（防止 SBC 誤交）" aria-label="鎖定球員"></button>
+      <div class="fc27e-pos-stack"></div>
       <div class="fc27e-price-pill">
         <span class="fc27e-ut-badge"></span>
         <span class="fc27e-source-tag"></span>
@@ -1540,6 +1586,7 @@ export function decorateCardElement(
   rootEl.classList.toggle('fc27e-card-noncommon', Boolean(rarityBadge));
   rootEl.dataset.tradeable = item.isTradeable ? 'true' : 'false';
   rootEl.dataset.nonCommon = rarityBadge ? 'true' : 'false';
+  rootEl.dataset.playablePositions = posInfo.all.join(',');
 
   const metaEl = overlay.querySelector('.fc27e-meta-badge') as HTMLElement;
   metaEl.textContent =
@@ -1579,6 +1626,45 @@ export function decorateCardElement(
     decorateCardElement(rootEl, item, ctx);
     ctx.onLockToggle?.(item, nowLocked);
   };
+
+  let posStackEl = overlay.querySelector('.fc27e-pos-stack') as HTMLElement | null;
+  if (!posStackEl) {
+    posStackEl = document.createElement('div');
+    posStackEl.className = 'fc27e-pos-stack';
+    overlay.appendChild(posStackEl);
+  }
+  if (showPositions && posInfo.all.length > 0) {
+    posStackEl.style.display = '';
+    const sig = posInfo.all.join(',');
+    if (posStackEl.dataset.posSig !== sig) {
+      posStackEl.dataset.posSig = sig;
+      posStackEl.innerHTML = '';
+      const visiblePositions =
+        posInfo.all.length <= 4 ? posInfo.all : posInfo.all.slice(0, 3);
+      visiblePositions.forEach((pos, idx) => {
+        const chip = document.createElement('span');
+        chip.className = `fc27e-pos-chip${idx === 0 ? ' is-primary' : ''}`;
+        chip.textContent = pos;
+        posStackEl!.appendChild(chip);
+      });
+      if (posInfo.all.length > 4) {
+        const moreChip = document.createElement('span');
+        moreChip.className = 'fc27e-pos-chip is-more';
+        moreChip.textContent = `+${posInfo.all.length - 3}`;
+        posStackEl.appendChild(moreChip);
+      }
+    }
+    const altLabel =
+      posInfo.alternates.length > 0 ? posInfo.alternates.join(' / ') : '無副位';
+    const roleHint = meta.bestRole ? `\nEasySBC 最佳角色：${meta.bestRole}` : '';
+    posStackEl.title = `可打位置：${posInfo.all.join(' / ')}\n主位：${posInfo.primary} · 副位：${altLabel}${roleHint}`;
+  } else {
+    posStackEl.style.display = 'none';
+    if (posStackEl.dataset.posSig) {
+      posStackEl.innerHTML = '';
+      delete posStackEl.dataset.posSig;
+    }
+  }
 
   const pillEl = overlay.querySelector('.fc27e-price-pill') as HTMLElement;
   pillEl.classList.toggle('is-precious', isPrecious);

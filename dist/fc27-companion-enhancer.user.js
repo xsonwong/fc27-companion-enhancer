@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FC 27 Companion Enhancer (SBC 一鍵填陣 / fut.to 卡面增強)
 // @namespace    https://github.com/xsonwong/fc27-companion-enhancer
-// @version      1.4.4
+// @version      1.5.0
 // @description  EA SPORTS FC 27 Web App / Companion 插件：支援傳統 11 人及 FC 27 Streamlined 分數制一鍵 SBC、SBC 性價比「值唔值得做」評級與 FUT.GG/FUTBIN 快速查評、條件模板、卡面價格/Meta 徽章、Holographic/主力防呆鎖定、Fodder 庫存分析及重複卡整理。
 // @author       FC 27 Community
 // @license      MIT
@@ -208,12 +208,8 @@
     27: "LW"
   };
   function normalizePositionCode(raw) {
-    if (typeof raw === "number") {
-      if (raw === -1) return "BRICK";
-      return POSITION_CODES[raw] ?? "CM";
-    }
-    if (typeof raw === "string") {
-      const upper = raw.trim().toUpperCase();
+    const canonicalize = (code) => {
+      const upper = code.trim().toUpperCase();
       if (upper === "BRICK") return "BRICK";
       if (upper === "RCB" || upper === "LCB") return "CB";
       if (upper === "RCM" || upper === "LCM") return "CM";
@@ -221,6 +217,19 @@
       if (upper === "RAM" || upper === "LAM") return "CAM";
       if (upper === "RS" || upper === "LS") return "ST";
       return upper || "CM";
+    };
+    if (typeof raw === "number") {
+      if (raw === -1) return "BRICK";
+      return canonicalize(POSITION_CODES[raw] ?? "CM");
+    }
+    if (typeof raw === "string") {
+      const trimmed = raw.trim();
+      if (/^-?\d+$/.test(trimmed)) {
+        const num = Number(trimmed);
+        if (num === -1) return "BRICK";
+        if (POSITION_CODES[num]) return canonicalize(POSITION_CODES[num]);
+      }
+      return canonicalize(trimmed);
     }
     return "CM";
   }
@@ -711,9 +720,24 @@
     const name = raw?._staticData?.name || raw?._staticData?.knownAs || meta?.name || raw?.name || `Player #${definitionId}`;
     const rawPos = raw?.preferredPosition ?? meta?.preferredPosition ?? raw?.position ?? raw?.possiblePositions?.[0] ?? "CM";
     const preferredPosition = normalizePositionCode(rawPos);
-    const possiblePositionsRaw = Array.isArray(raw?.possiblePositions) ? raw.possiblePositions : Array.isArray(meta?.possiblePositions) ? meta.possiblePositions : [preferredPosition];
+    const posCandidates = [];
+    const pushPosList = (src) => {
+      if (Array.isArray(src)) {
+        for (const p of src) posCandidates.push(p);
+      }
+    };
+    pushPosList(raw?.possiblePositions);
+    pushPosList(safeCall(raw, "getPossiblePositions"));
+    pushPosList(raw?.alternatePositions);
+    pushPosList(raw?._staticData?.possiblePositions);
+    pushPosList(meta?.possiblePositions);
+    pushPosList(raw?.positions);
     const possiblePositions = Array.from(
-      /* @__PURE__ */ new Set([preferredPosition, ...possiblePositionsRaw.map(normalizePositionCode)])
+      new Set(
+        [preferredPosition, ...posCandidates.map(normalizePositionCode)].filter(
+          (pos) => Boolean(pos) && pos !== "BRICK"
+        )
+      )
     );
     const teamId = Number(raw?.teamId ?? meta?.teamId ?? 0);
     let normalizedClubId = teamId;
@@ -933,9 +957,12 @@
     }
     const awards = extractEAAwards(safeCall(rawSet, "getAwards") ?? rawSet?.awards, pw, true);
     const estCostNum = Number(rawSet?.estimatedTotalCost);
+    const rawImageId = rawSet?.setImageId ?? rawSet?.imageId;
+    const imageId = typeof rawImageId === "string" && rawImageId.trim() ? rawImageId.trim() : void 0;
     return {
       id: String(rawSet?.id ?? rawSet?.setId ?? ""),
       name: String(rawSet?.name ?? rawSet?.title ?? "").trim() || "SBC",
+      imageId,
       description: typeof rawSet?.description === "string" && rawSet.description.trim() ? rawSet.description.trim() : void 0,
       challengesCount,
       challengesCompletedCount,
@@ -1586,9 +1613,9 @@
       const raw = resolved.challenge;
       const matchesSet = (candidateSet2) => {
         if (!candidateSet2 || typeof candidateSet2 !== "object") return false;
-        const rawSetId = raw.setId ?? raw.sbcSetId;
-        if (rawSetId !== void 0 && candidateSet2.id !== void 0) {
-          return String(rawSetId) === String(candidateSet2.id);
+        const rawSetId2 = raw.setId ?? raw.sbcSetId;
+        if (rawSetId2 !== void 0 && candidateSet2.id !== void 0) {
+          return String(rawSetId2) === String(candidateSet2.id);
         }
         const chList = safeCall(candidateSet2, "getChallenges") ?? candidateSet2.challenges;
         if (Array.isArray(chList) && chList.length > 0 && raw.id !== void 0) {
@@ -1601,7 +1628,13 @@
       const setSummary = parentSet ? normalizeEASBCSet(parentSet, pw) : null;
       const challengeAwards = extractEAAwards(safeCall(raw, "getAwards") ?? raw.awards, pw, false);
       const mergedAwards = setSummary && setSummary.awards.length > 0 ? setSummary.awards : challengeAwards;
+      const rawSetId = raw.setId ?? raw.sbcSetId;
+      const resolvedSetId = setSummary?.id || (rawSetId !== void 0 && rawSetId !== null && String(rawSetId).trim() ? String(rawSetId).trim() : void 0);
+      const rawSetImg = raw.setImageId ?? raw.imageId;
+      const resolvedSetImageId = setSummary?.imageId ?? (typeof rawSetImg === "string" && rawSetImg.trim() ? rawSetImg.trim() : void 0);
       const sharedMeta = {
+        setId: resolvedSetId,
+        setImageId: resolvedSetImageId,
         setName: setSummary?.name ?? (typeof raw.setName === "string" && raw.setName.trim() ? raw.setName.trim() : void 0),
         description: (typeof raw.description === "string" && raw.description.trim() ? raw.description.trim() : void 0) ?? setSummary?.description,
         awards: mergedAwards.length > 0 ? mergedAwards : void 0,
@@ -3786,6 +3819,7 @@
       const trad84 = {
         kind: "traditional",
         id: "trad-84-hybrid",
+        setId: "mock-84x5",
         name: "84+ \u82F1\u8D85\u6DF7\u5408\u5347\u7D1A\u6311\u6230",
         setName: "84+ x5 Upgrade",
         description: "\u63DB\u53D6 1 \u500B 84+ x5 \u7A00\u6709\u91D1\u5361\u7403\u54E1\u5305\uFF08\u4E0D\u53EF\u4EA4\u6613\uFF09",
@@ -3815,6 +3849,7 @@
       const tradPuzzle = {
         kind: "traditional",
         id: "trad-club-puzzle",
+        setId: "mock-club-puzzle",
         name: "\u570B\u5BB6\u7403\u6703\u62FC\u5716\u6311\u6230",
         setName: "\u57FA\u790E\u9032\u968E\u6311\u6230",
         description: "\u5B8C\u6210\u62FC\u5716\u5373\u53EF\u7372\u5F97 Rare Players Pack (\u53EF\u4EA4\u6613)",
@@ -3866,6 +3901,7 @@
       const streamlined = {
         kind: "streamlined",
         id: "streamlined-potm",
+        setId: "mock-potm-saka",
         name: "\u672C\u6708\u6700\u4F73\u7403\u54E1 (FC 27 Streamlined)",
         setName: "Premier League POTM Saka",
         description: "\u7D2F\u7A4D Streamlined \u5206\u6578\u63DB\u53D6 90 OVR POTM Saka",
@@ -5117,6 +5153,32 @@
     else tier = "E";
     return { tier, score };
   }
+  function getPlayablePositions(item) {
+    const all = [];
+    const seen = /* @__PURE__ */ new Set();
+    const addPos = (raw) => {
+      if (raw === null || raw === void 0) return;
+      const code = normalizePositionCode(String(raw));
+      if (!code || code === "BRICK" || seen.has(code)) return;
+      seen.add(code);
+      all.push(code);
+    };
+    if (item.preferredPosition) addPos(item.preferredPosition);
+    if (Array.isArray(item.possiblePositions)) {
+      for (const pos of item.possiblePositions) {
+        addPos(pos);
+      }
+    }
+    return {
+      primary: all[0] ?? "",
+      alternates: all.slice(1),
+      all
+    };
+  }
+  function formatPlayablePositions(item) {
+    const { all } = getPlayablePositions(item);
+    return all.length > 0 ? all.join(" / ") : item.preferredPosition || "";
+  }
   var SOURCE_TAG_LABELS = {
     UT: "UT",
     TRD: "TRD",
@@ -5211,18 +5273,19 @@
     };
   }
   function buildMetaBadgeTooltip(item, meta) {
+    const posText = formatPlayablePositions(item) || (item.preferredPosition || "CM").toUpperCase();
     if (meta.source === "easysbc" && !meta.isEstimated) {
       const lines = [`EasySBC \u6B0A\u5A01 Meta \u8A55\u5206\uFF1A${meta.score.toFixed(1)} (${meta.displayTier})`];
+      lines.push(`\u53EF\u6253\u4F4D\u7F6E\uFF1A${posText}`);
       if (meta.bestRole) lines.push(`\u6700\u4F73\u4F4D\u7F6E\u89D2\u8272\uFF1A${meta.bestRole}`);
       if (meta.bestChemStyle) lines.push(`\u5EFA\u8B70\u5316\u5B78\u98A8\u683C\uFF1A${meta.bestChemStyle}`);
       if (typeof meta.subScore === "number") lines.push(`\u5F8C\u5099\uFF080 Chem\uFF09\uFF1A${meta.subScore.toFixed(1)}`);
       lines.push("\u4F86\u6E90\uFF1AEasySBC\uFF08\u5DF2\u672C\u5730\u5FEB\u53D6 7 \u65E5\uFF09");
       return lines.join("\n");
     }
-    const pos = (item.preferredPosition || "CM").toUpperCase();
     return [
       `\u672C\u5730\u4F30\u7B97 Meta\uFF1A${meta.score} \u5206 (${meta.tier})`,
-      `\u4F4D\u7F6E\uFF1A${pos} \xB7 SM ${item.stats.skillMoves}\u2605 / WF ${item.stats.weakFoot}\u2605 \xB7 PS+ ${item.stats.playStylesPlusCount}`,
+      `\u53EF\u6253\u4F4D\u7F6E\uFF1A${posText} \xB7 SM ${item.stats.skillMoves}\u2605 / WF ${item.stats.weakFoot}\u2605 \xB7 PS+ ${item.stats.playStylesPlusCount}`,
       "\u4F86\u6E90\uFF1A\u672C\u5730\u52A0\u6B0A\u4F30\u7B97\uFF08\u672A\u547D\u4E2D EasySBC \u5FEB\u53D6\uFF09"
     ].join("\n");
   }
@@ -5253,6 +5316,8 @@
       ctx.metaRatingService.enqueueFetch(item, true);
     }
     const rarityBadge = getNonCommonRarityBadge(item);
+    const posInfo = getPlayablePositions(item);
+    const showPositions = ctx.showPositions !== false;
     const priceInfo = ctx.priceService.getDisplayPrice(item);
     const isPrecious = priceInfo.price >= ctx.preciousThreshold && ctx.preciousThreshold > 0;
     const priceText = formatCompactPrice(priceInfo.price, priceInfo.isExtinct);
@@ -5266,6 +5331,7 @@
       <span class="fc27e-meta-badge"></span>
       <span class="fc27e-rarity-badge"></span>
       <button type="button" class="fc27e-lock-btn" title="\u9396\u5B9A/\u89E3\u9396\u6B64\u7403\u54E1\uFF08\u9632\u6B62 SBC \u8AA4\u4EA4\uFF09" aria-label="\u9396\u5B9A\u7403\u54E1"></button>
+      <div class="fc27e-pos-stack"></div>
       <div class="fc27e-price-pill">
         <span class="fc27e-ut-badge"></span>
         <span class="fc27e-source-tag"></span>
@@ -5281,6 +5347,7 @@
     rootEl.classList.toggle("fc27e-card-noncommon", Boolean(rarityBadge));
     rootEl.dataset.tradeable = item.isTradeable ? "true" : "false";
     rootEl.dataset.nonCommon = rarityBadge ? "true" : "false";
+    rootEl.dataset.playablePositions = posInfo.all.join(",");
     const metaEl = overlay.querySelector(".fc27e-meta-badge");
     metaEl.textContent = meta.source === "easysbc" && !meta.isEstimated ? `${meta.displayTier} ${Math.round(meta.score)}` : `~${meta.tier}`;
     metaEl.title = buildMetaBadgeTooltip(item, meta);
@@ -5312,6 +5379,44 @@
       decorateCardElement(rootEl, item, ctx);
       ctx.onLockToggle?.(item, nowLocked);
     };
+    let posStackEl = overlay.querySelector(".fc27e-pos-stack");
+    if (!posStackEl) {
+      posStackEl = document.createElement("div");
+      posStackEl.className = "fc27e-pos-stack";
+      overlay.appendChild(posStackEl);
+    }
+    if (showPositions && posInfo.all.length > 0) {
+      posStackEl.style.display = "";
+      const sig = posInfo.all.join(",");
+      if (posStackEl.dataset.posSig !== sig) {
+        posStackEl.dataset.posSig = sig;
+        posStackEl.innerHTML = "";
+        const visiblePositions = posInfo.all.length <= 4 ? posInfo.all : posInfo.all.slice(0, 3);
+        visiblePositions.forEach((pos, idx) => {
+          const chip = document.createElement("span");
+          chip.className = `fc27e-pos-chip${idx === 0 ? " is-primary" : ""}`;
+          chip.textContent = pos;
+          posStackEl.appendChild(chip);
+        });
+        if (posInfo.all.length > 4) {
+          const moreChip = document.createElement("span");
+          moreChip.className = "fc27e-pos-chip is-more";
+          moreChip.textContent = `+${posInfo.all.length - 3}`;
+          posStackEl.appendChild(moreChip);
+        }
+      }
+      const altLabel = posInfo.alternates.length > 0 ? posInfo.alternates.join(" / ") : "\u7121\u526F\u4F4D";
+      const roleHint = meta.bestRole ? `
+EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
+      posStackEl.title = `\u53EF\u6253\u4F4D\u7F6E\uFF1A${posInfo.all.join(" / ")}
+\u4E3B\u4F4D\uFF1A${posInfo.primary} \xB7 \u526F\u4F4D\uFF1A${altLabel}${roleHint}`;
+    } else {
+      posStackEl.style.display = "none";
+      if (posStackEl.dataset.posSig) {
+        posStackEl.innerHTML = "";
+        delete posStackEl.dataset.posSig;
+      }
+    }
     const pillEl = overlay.querySelector(".fc27e-price-pill");
     pillEl.classList.toggle("is-precious", isPrecious);
     const utEl = overlay.querySelector(".fc27e-ut-badge");
@@ -6791,6 +6896,996 @@
     return ranked.slice(0, limit).map((r) => r.candidate);
   }
 
+  // src/core/sbcValueAnalyzer.ts
+  var TOTW_RARITY_IDS = /* @__PURE__ */ new Set([3]);
+  var SBC_COMMUNITY_LS_KEY = "fc27_enhancer_sbc_community_v1";
+  var SBC_COMMUNITY_TTL_MS = 15 * 60 * 1e3;
+  var SBC_COMMUNITY_STALE_MAX_MS = 24 * 60 * 60 * 1e3;
+  var VERDICT_META = {
+    must_do: { badgeText: "\u{1F525} \u5FC5\u505A", verdictLabel: "\u9AD8\u6027\u50F9\u6BD4\u5FC5\u505A" },
+    worth_it: { badgeText: "\u{1F44D} \u503C\u5F97", verdictLabel: "\u56DE\u5831\u5514\u932F\u503C\u5F97\u505A" },
+    gamble: { badgeText: "\u{1F3B2} \u8CED\u5305", verdictLabel: "\u9AD8\u6CE2\u52D5\u62BD\u734E\uFF08\u5B9C\u7528\u5009\u5EAB\u5361\uFF09" },
+    situational: { badgeText: "\u2696\uFE0F \u7747\u9700\u8981", verdictLabel: "\u6027\u50F9\u6BD4\u4E00\u822C\u8996\u4E4E\u9663\u5BB9" },
+    skip: { badgeText: "\u{1F4B8} \u504F\u8CB4", verdictLabel: "\u6EA2\u50F9\u504F\u8CB4\u5514\u5EFA\u8B70\u786C\u505A" }
+  };
+  function getSBCExternalLinks(name) {
+    const clean = String(name || "").replace(/\[.*?\]/g, " ").replace(/\s+/g, " ").trim();
+    const q = encodeURIComponent(clean || "SBC");
+    return {
+      futGgUrl: `https://www.fut.gg/sbc/?search=${q}`,
+      futbinUrl: `https://www.futbin.com/squad-building-challenges?search=${q}`
+    };
+  }
+  function normalizeSbcMatchKey(text) {
+    return String(text || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9\u4e00-\u9fff+]+/g, " ").replace(/\s+/g, " ").trim();
+  }
+  function extractRewardDefIds(awards) {
+    if (!Array.isArray(awards)) return [];
+    const ids = [];
+    for (const aw of awards) {
+      const defId = aw.rewardPlayer?.definitionId;
+      if (typeof defId === "number" && Number.isFinite(defId) && defId > 0) {
+        ids.push(defId);
+      }
+    }
+    return ids;
+  }
+  function parseEasySBCSbcSetsResponse(payload) {
+    if (!payload) return [];
+    let rows = [];
+    if (Array.isArray(payload)) {
+      rows = payload;
+    } else if (typeof payload === "object") {
+      const root = payload;
+      const nested = root.data && typeof root.data === "object" ? root.data : null;
+      const candidate = root.sets ?? root.sbcSets ?? root.items ?? root.results ?? (Array.isArray(root.data) ? root.data : null) ?? nested?.sets ?? nested?.sbcSets ?? nested?.items ?? nested?.results;
+      if (Array.isArray(candidate)) {
+        rows = candidate;
+      }
+    }
+    const now = Date.now();
+    const parsed = [];
+    for (const item of rows) {
+      if (!item || typeof item !== "object") continue;
+      const row = item;
+      const rawId = row.id ?? row.setId;
+      const setId = rawId !== void 0 && rawId !== null ? String(rawId).trim() : "";
+      if (!setId) continue;
+      const name = String(row.name ?? row.title ?? "").trim() || `SBC #${setId}`;
+      const slug = typeof row.slug === "string" && row.slug.trim() ? row.slug.trim() : void 0;
+      const rawImg = row.imageId ?? row.setImageId;
+      const imageId = typeof rawImg === "string" && rawImg.trim() ? rawImg.trim() : void 0;
+      const rewardDefIds = [];
+      const seenDef = /* @__PURE__ */ new Set();
+      let rewardMetaScore;
+      const rawRewards = Array.isArray(row.rewards) ? row.rewards : [];
+      for (const rw of rawRewards) {
+        if (!rw || typeof rw !== "object") continue;
+        const rObj = rw;
+        const rid = Number(rObj.resourceId ?? rObj.definitionId ?? rObj.itemId ?? 0);
+        if (Number.isFinite(rid) && rid > 0 && !seenDef.has(rid)) {
+          seenDef.add(rid);
+          rewardDefIds.push(rid);
+        }
+        const metaObj = rObj.metaRating && typeof rObj.metaRating === "object" ? rObj.metaRating : null;
+        const mVal = Number(
+          metaObj?.metarating ?? metaObj?.metaRating ?? (typeof rObj.metaRating === "number" ? rObj.metaRating : 0)
+        );
+        if (Number.isFinite(mVal) && mVal > 0 && (rewardMetaScore === void 0 || mVal > rewardMetaScore)) {
+          rewardMetaScore = Math.round(mVal * 10) / 10;
+        }
+      }
+      const upVotes = Math.max(0, Math.round(Number(row.upVotes ?? row.upvotes ?? 0) || 0));
+      const downVotes = Math.max(0, Math.round(Number(row.downVotes ?? row.downvotes ?? 0) || 0));
+      const totalVotes = upVotes + downVotes;
+      const upvotePct = totalVotes > 0 ? Math.round(upVotes / totalVotes * 100) : 0;
+      const rawPs = Number(row.psPrice ?? row.consolePrice ?? 0);
+      const rawPc = Number(row.pcPrice ?? 0);
+      const psPrice = Number.isFinite(rawPs) && rawPs > 0 ? Math.round(rawPs) : null;
+      const pcPrice = Number.isFinite(rawPc) && rawPc > 0 ? Math.round(rawPc) : null;
+      const easySbcUrl = slug ? `https://www.easysbc.io/sbc/${encodeURIComponent(slug)}/${encodeURIComponent(setId)}` : "https://www.easysbc.io/sbc";
+      parsed.push({
+        setId,
+        name,
+        slug,
+        imageId,
+        rewardDefIds,
+        upVotes,
+        downVotes,
+        totalVotes,
+        upvotePct,
+        psPrice,
+        pcPrice,
+        rewardMetaScore,
+        easySbcUrl,
+        source: "easysbc",
+        updatedAt: now
+      });
+    }
+    return parsed;
+  }
+  var SBCCommunityService = class {
+    constructor(options = {}) {
+      __publicField(this, "ratings", []);
+      __publicField(this, "bySetId", /* @__PURE__ */ new Map());
+      __publicField(this, "byImageId", /* @__PURE__ */ new Map());
+      __publicField(this, "byRewardDefId", /* @__PURE__ */ new Map());
+      __publicField(this, "byNameKey", /* @__PURE__ */ new Map());
+      __publicField(this, "updatedAt", 0);
+      __publicField(this, "lastError");
+      __publicField(this, "initialized", false);
+      __publicField(this, "inFlightSync", null);
+      __publicField(this, "updateListeners", /* @__PURE__ */ new Set());
+      __publicField(this, "fetcher");
+      this.fetcher = options.fetcher ?? httpGetJson;
+    }
+    onUpdate(cb) {
+      this.updateListeners.add(cb);
+      return () => this.updateListeners.delete(cb);
+    }
+    emitUpdate() {
+      for (const cb of Array.from(this.updateListeners)) {
+        try {
+          cb();
+        } catch {
+        }
+      }
+    }
+    init() {
+      if (this.initialized) return;
+      this.initialized = true;
+      const raw = safeLocalStorageGet(SBC_COMMUNITY_LS_KEY);
+      if (!raw) return;
+      try {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed.updatedAt === "number" && Array.isArray(parsed.ratings) && Date.now() - parsed.updatedAt <= SBC_COMMUNITY_STALE_MAX_MS) {
+          this.rebuildIndexes(parsed.ratings, parsed.updatedAt);
+        }
+      } catch {
+      }
+    }
+    rebuildIndexes(list, updatedAt) {
+      this.ratings = list.slice();
+      this.bySetId.clear();
+      this.byImageId.clear();
+      this.byRewardDefId.clear();
+      this.byNameKey.clear();
+      this.updatedAt = updatedAt;
+      for (const r of this.ratings) {
+        if (r.setId) this.bySetId.set(String(r.setId).trim(), r);
+        if (r.imageId) this.byImageId.set(r.imageId.trim(), r);
+        for (const defId of r.rewardDefIds || []) {
+          if (defId > 0 && !this.byRewardDefId.has(defId)) {
+            this.byRewardDefId.set(defId, r);
+          }
+        }
+        const nameKey = normalizeSbcMatchKey(r.name);
+        if (nameKey && !this.byNameKey.has(nameKey)) {
+          this.byNameKey.set(nameKey, r);
+        }
+        if (r.slug) {
+          const slugKey = normalizeSbcMatchKey(r.slug.replace(/-/g, " "));
+          if (slugKey && !this.byNameKey.has(slugKey)) {
+            this.byNameKey.set(slugKey, r);
+          }
+        }
+      }
+    }
+    /**
+     * Directly populates community ratings (used by unit tests, Sandbox preview, and sync).
+     */
+    setRatings(ratings, updatedAt = Date.now(), persist = false) {
+      this.rebuildIndexes(ratings, updatedAt);
+      this.lastError = void 0;
+      if (persist) {
+        const payload = {
+          updatedAt,
+          ratings: this.ratings
+        };
+        safeLocalStorageSet(SBC_COMMUNITY_LS_KEY, JSON.stringify(payload));
+      }
+      this.emitUpdate();
+    }
+    /**
+     * Fetches all active FC 27 SBC community ratings from EasySBC in ONE unauthenticated GET
+     * request (15-min localStorage + memory cache).
+     */
+    async syncFromEasySBC(forceRefresh = false) {
+      this.init();
+      if (!forceRefresh && this.ratings.length > 0 && Date.now() - this.updatedAt < SBC_COMMUNITY_TTL_MS) {
+        return {
+          loaded: this.ratings.length,
+          fromCache: true,
+          updatedAt: this.updatedAt
+        };
+      }
+      if (this.inFlightSync && !forceRefresh) {
+        return this.inFlightSync;
+      }
+      const run = (async () => {
+        const urls = [
+          `${EASYSBC_API_PRIMARY}/sbc-sets?page=1&limit=100`,
+          `${EASYSBC_API_FALLBACK}/sbc-sets?page=1&limit=100`
+        ];
+        try {
+          for (const url of urls) {
+            const payload = await this.fetcher(url, 8e3, EASYSBC_HEADERS);
+            const parsed = parseEasySBCSbcSetsResponse(payload);
+            if (parsed.length > 0) {
+              const now = Date.now();
+              this.setRatings(parsed, now, true);
+              return {
+                loaded: parsed.length,
+                fromCache: false,
+                updatedAt: now
+              };
+            }
+          }
+          this.lastError = "\u672A\u80FD\u8B80\u53D6 EasySBC SBC \u793E\u7FA4\u8A55\u5206\uFF08\u8ACB\u78BA\u8A8D\u64F4\u5145\u5957\u4EF6\u5DF2\u5141\u8A31\u9023\u7DDA api-fc27.easysbc.io\uFF09";
+          this.emitUpdate();
+          return {
+            loaded: this.ratings.length,
+            fromCache: false,
+            updatedAt: this.updatedAt,
+            error: this.lastError
+          };
+        } catch (err) {
+          this.lastError = String(err);
+          this.emitUpdate();
+          return {
+            loaded: this.ratings.length,
+            fromCache: false,
+            updatedAt: this.updatedAt,
+            error: this.lastError
+          };
+        }
+      })();
+      this.inFlightSync = run;
+      try {
+        return await run;
+      } finally {
+        if (this.inFlightSync === run) {
+          this.inFlightSync = null;
+        }
+      }
+    }
+    /**
+     * 4-tier language-independent lookup (works identically in zh-HK / zh-TW / EN Web App):
+     * 1. Exact EA SBC Set ID
+     * 2. Exact EA SBC Image ID
+     * 3. Exact reward player definitionId / resourceId
+     * 4. Normalized English/localized name or slug fallback
+     */
+    lookup(query) {
+      if (this.ratings.length === 0) return null;
+      if (query.setId) {
+        const hit = this.bySetId.get(String(query.setId).trim());
+        if (hit) return hit;
+      }
+      if (query.imageId) {
+        const hit = this.byImageId.get(query.imageId.trim());
+        if (hit) return hit;
+      }
+      if (Array.isArray(query.rewardDefIds)) {
+        for (const defId of query.rewardDefIds) {
+          if (defId > 0) {
+            const hit = this.byRewardDefId.get(defId);
+            if (hit) return hit;
+          }
+        }
+      }
+      const candidates = [query.setName, query.name].filter(
+        (s) => typeof s === "string" && s.trim().length > 0
+      );
+      for (const text of candidates) {
+        const key = normalizeSbcMatchKey(text);
+        if (!key) continue;
+        const exact = this.byNameKey.get(key);
+        if (exact) return exact;
+      }
+      for (const text of candidates) {
+        const key = normalizeSbcMatchKey(text);
+        if (key.length < 6) continue;
+        let best = null;
+        let bestLen = 0;
+        for (const r of this.ratings) {
+          const rk = normalizeSbcMatchKey(r.name);
+          if (rk.length < 6) continue;
+          if (key.includes(rk) || rk.includes(key)) {
+            const overlap = Math.min(key.length, rk.length);
+            if (overlap > bestLen) {
+              bestLen = overlap;
+              best = r;
+            }
+          }
+        }
+        if (best) return best;
+      }
+      return null;
+    }
+    getStats() {
+      return {
+        count: this.ratings.length,
+        updatedAt: this.updatedAt,
+        syncing: Boolean(this.inFlightSync),
+        lastError: this.lastError
+      };
+    }
+  };
+  function challengeRequiresTotw(constraints) {
+    for (const req of constraints) {
+      if (req.requirementKey === "PLAYER_RARITY" && req.eligibilityValues.some((v) => TOTW_RARITY_IDS.has(Number(v)))) {
+        return true;
+      }
+      if (req.terms) {
+        for (const t of req.terms) {
+          if (t.requirementKey === "PLAYER_RARITY" && t.eligibilityValues.some((v) => TOTW_RARITY_IDS.has(Number(v)))) {
+            return true;
+          }
+        }
+      }
+      if (req.label && /\b(totw|team of the week|in-?form)\b|週黑|每週最佳/i.test(req.label)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  function expectedSingleGuaranteedCardValue(minRating, pickChoices = 1) {
+    const r = Math.max(75, Math.min(94, Math.round(minRating)));
+    const f0 = estimateFodderFloorPrice(r, "gold", false);
+    const f1 = estimateFodderFloorPrice(Math.min(95, r + 1), "gold", false);
+    const f2 = estimateFodderFloorPrice(Math.min(95, r + 2), "gold", false);
+    const f3 = estimateFodderFloorPrice(Math.min(95, r + 3), "gold", false);
+    const baseSingle = f0 * 0.6 + f1 * 0.25 + f2 * 0.11 + f3 * 0.04;
+    if (pickChoices <= 1) return Math.round(baseSingle);
+    const pickMultiplier = pickChoices >= 4 ? 1.48 : pickChoices === 3 ? 1.35 : 1.18;
+    return Math.round(baseSingle * pickMultiplier);
+  }
+  function estimatePlayerRewardBenchmark(player) {
+    const { tier, score } = computeMetaBadge(player);
+    if (player.marketPrice && player.marketPrice > 0) {
+      return { value: player.marketPrice, metaTier: tier, metaScore: score };
+    }
+    const floor = estimateFodderFloorPrice(player.rating, player.quality, player.isSpecial);
+    const tierMult = {
+      S: 10.5,
+      A: 5.5,
+      B: 2.6,
+      C: 1.4,
+      D: 1.05,
+      E: 1
+    };
+    let mult = tierMult[tier];
+    if (player.isIcon) mult *= 1.55;
+    else if (player.isHero) mult *= 1.25;
+    if ((player.stats.playStylesPlusCount ?? 0) >= 2) mult *= 1.2;
+    if ((player.stats.skillMoves ?? 3) >= 5 || (player.stats.weakFoot ?? 3) >= 5) {
+      mult *= 1.15;
+    }
+    return {
+      value: Math.round(Math.max(floor, floor * mult)),
+      metaTier: tier,
+      metaScore: score
+    };
+  }
+  function isLotteryText(text) {
+    return /\b(icon|hero|campaign|encore|party\s*bag|year\s*in\s*review|promo|thunderstruck|winter\s*wildcards|toty|tots)\b.*(pack|pick|upgrade|player\s*pick)|傳奇包|英雄包|活動混合|抽獎|盲盒/i.test(
+      text
+    );
+  }
+  function estimateRewardFromText(text, isTradeable = false) {
+    const raw = String(text || "").trim();
+    const tradeFactor = isTradeable ? 1 : 0.78;
+    const lottery = isLotteryText(raw);
+    const pickOvrMatch = raw.match(/(?:1\s*(?:of|\/)\s*(\d+)\s*)?(\d{2})\+\s*(?:rare\s*)?(?:gold\s*)?(?:player\s*pick|pp|球員挑選|三選一|四選一)/i) ?? raw.match(/(?:player\s*pick|球員挑選)[^0-9]*(\d{2})\+/i);
+    if (pickOvrMatch) {
+      const choicesRaw = pickOvrMatch[1] && Number(pickOvrMatch[1]) <= 6 ? Number(pickOvrMatch[1]) : 0;
+      const ovr = Number(pickOvrMatch[2] ?? pickOvrMatch[1]);
+      const choices = choicesRaw > 1 ? choicesRaw : /1\s*(?:of|\/)\s*4|四選一/i.test(raw) ? 4 : /1\s*(?:of|\/)\s*5|五選一/i.test(raw) ? 5 : /1\s*(?:of|\/)\s*2|二選一/i.test(raw) ? 2 : 3;
+      if (Number.isFinite(ovr) && ovr >= 75 && ovr <= 95) {
+        const ev = Math.round(expectedSingleGuaranteedCardValue(ovr, choices) * tradeFactor);
+        return {
+          kind: "pick",
+          label: `${ovr}+ \u7403\u54E1 ${choices} \u9078 1${isTradeable ? " (\u53EF\u4EA4\u6613)" : ""}`,
+          value: ev,
+          isLottery: lottery,
+          minRating: ovr,
+          playerCount: 1,
+          pickChoices: choices
+        };
+      }
+    }
+    const multiOvrMatch = raw.match(/(\d{2})\+\s*(?:rare\s*)?(?:gold\s*)?(?:players?\s*)?[x×]\s*(\d{1,2})/i) ?? raw.match(/(\d{1,2})\s*[x×]\s*(\d{2})\+/i);
+    if (multiOvrMatch) {
+      const first = Number(multiOvrMatch[1]);
+      const second = Number(multiOvrMatch[2]);
+      const ovr = first >= 75 ? first : second;
+      const count = first >= 75 ? second : first;
+      if (ovr >= 75 && ovr <= 95 && count >= 1 && count <= 50) {
+        const ev = Math.round(expectedSingleGuaranteedCardValue(ovr, 1) * count * tradeFactor);
+        return {
+          kind: "pack",
+          label: `${ovr}+ \xD7${count} \u7403\u54E1\u5305${isTradeable ? " (\u53EF\u4EA4\u6613)" : ""}`,
+          value: ev,
+          isLottery: lottery,
+          minRating: ovr,
+          playerCount: count
+        };
+      }
+    }
+    const doubleTripleMatch = raw.match(/(\d{2})\+\s*(double|triple)\s*(?:upgrade|pack|players?)?/i);
+    if (doubleTripleMatch) {
+      const ovr = Number(doubleTripleMatch[1]);
+      const count = doubleTripleMatch[2].toLowerCase() === "triple" ? 3 : 2;
+      if (ovr >= 75 && ovr <= 95) {
+        const ev = Math.round(expectedSingleGuaranteedCardValue(ovr, 1) * count * tradeFactor);
+        return {
+          kind: "pack",
+          label: `${ovr}+ \xD7${count} \u7403\u54E1\u5305${isTradeable ? " (\u53EF\u4EA4\u6613)" : ""}`,
+          value: ev,
+          isLottery: lottery,
+          minRating: ovr,
+          playerCount: count
+        };
+      }
+    }
+    if (/\b(totw|team\s+of\s+the\s+week)\b.*(upgrade|pack|pick)|週黑升級|每週最佳升級/i.test(raw)) {
+      const ovrMatch = raw.match(/(\d{2})\+/);
+      const minR = ovrMatch ? Number(ovrMatch[1]) : 83;
+      const ev = Math.round(Math.max(12e3, expectedSingleGuaranteedCardValue(minR, 1) * 1.6) * tradeFactor);
+      return {
+        kind: "pack",
+        label: `${minR}+ TOTW \u9031\u9ED1\u5347\u7D1A`,
+        value: ev,
+        isLottery: false,
+        minRating: minR,
+        playerCount: 1
+      };
+    }
+    if (/daily\s*gold\s*upgrade|每日金卡升級/i.test(raw)) {
+      return {
+        kind: "pack",
+        label: "\u6BCF\u65E5\u91D1\u5361\u5347\u7D1A\uFF0811 \u91D1\u5361\u80A5\u6599\uFF09",
+        value: Math.round(4800 * tradeFactor),
+        isLottery: false,
+        playerCount: 11
+      };
+    }
+    if (/daily\s*(bronze|silver)\s*upgrade|每日(銅|銀)卡升級/i.test(raw)) {
+      return {
+        kind: "pack",
+        label: "\u6BCF\u65E5\u4F4E\u6210\u672C\u5347\u7D1A\u5305\uFF08\u8D85\u9AD8\u56DE\u5831\uFF09",
+        value: Math.round(3200 * tradeFactor),
+        isLottery: false,
+        playerCount: 12
+      };
+    }
+    if (/crafting\s*upgrade|製作升級/i.test(raw)) {
+      const ovrMatch = raw.match(/(\d{2})\+/);
+      const minR = ovrMatch ? Number(ovrMatch[1]) : 77;
+      return {
+        kind: "pack",
+        label: `${minR}+ \u88FD\u4F5C\u5347\u7D1A\uFF08\u517C\u5237\u91CC\u7A0B\u7891\u4EFB\u52D9\u5305\uFF09`,
+        value: Math.round(expectedSingleGuaranteedCardValue(minR, 1) * 3 * tradeFactor + 2500),
+        isLottery: false,
+        minRating: minR,
+        playerCount: 3
+      };
+    }
+    if (lottery) {
+      const isIcon = /\bicon\b|傳奇/i.test(raw);
+      const isHero = /\bhero\b|英雄/i.test(raw);
+      const ovrMatch = raw.match(/(\d{2})\+/);
+      const minR = ovrMatch ? Number(ovrMatch[1]) : isIcon ? 87 : isHero ? 86 : 85;
+      const medianEv = Math.round(
+        (isIcon ? 95e3 : isHero ? 48e3 : 28e3) * tradeFactor
+      );
+      return {
+        kind: /pick|選/i.test(raw) ? "pick" : "pack",
+        label: isIcon ? "Icon \u50B3\u5947\u62BD\u734E\u5305" : isHero ? "Hero \u82F1\u96C4\u62BD\u734E\u5305" : "\u6D3B\u52D5\u5361\u62BD\u734E\u5305",
+        value: medianEv,
+        isLottery: true,
+        minRating: minR,
+        playerCount: 1
+      };
+    }
+    const singleOvrMatch = raw.match(/(\d{2})\+\s*(?:rare\s*)?(?:gold\s*)?(?:upgrade|player|pack|升級|球員)/i);
+    if (singleOvrMatch) {
+      const ovr = Number(singleOvrMatch[1]);
+      if (ovr >= 75 && ovr <= 95) {
+        return {
+          kind: "pack",
+          label: `${ovr}+ \u7403\u54E1\u5347\u7D1A\u5305`,
+          value: Math.round(expectedSingleGuaranteedCardValue(ovr, 1) * tradeFactor),
+          isLottery: false,
+          minRating: ovr,
+          playerCount: 1
+        };
+      }
+    }
+    const namedPackTable = [
+      [/ultimate\s*pack|終極包/i, "Ultimate Pack (30 Rare)", 26e3],
+      [/jumbo\s*rare\s*players?\s*pack|巨型稀有球員包/i, "Jumbo Rare Players Pack (24 Rare)", 21e3],
+      [/rare\s*players?\s*pack|稀有球員包/i, "Rare Players Pack (12 Rare)", 14500],
+      [/rare\s*mega\s*pack|稀有超級包/i, "Rare Mega Pack", 13500],
+      [/prime\s*gold\s*players?\s*pack|精選金球員包/i, "Prime Gold Players Pack", 11e3],
+      [/mega\s*pack|超級包/i, "Mega Pack", 9500],
+      [/prime\s*electrum|精選混金/i, "Prime Electrum Players Pack", 8500],
+      [/rare\s*electrum|稀有混金/i, "Rare Electrum Players Pack", 9500],
+      [/small\s*rare\s*gold|小型稀有金/i, "Small Rare Gold Players Pack", 7500],
+      [/small\s*prime\s*gold|小型精選金/i, "Small Prime Gold Players Pack", 6e3],
+      [/rare\s*gold\s*pack|稀有金包/i, "Rare Gold Pack", 6500],
+      [/premium\s*gold\s*players?|高級金球員/i, "Premium Gold Players Pack", 6500],
+      [/electrum\s*players?|混金球員/i, "Electrum Players Pack", 4500],
+      [/two\s*rare\s*gold|雙稀有金/i, "Two Rare Gold Players Pack", 2400],
+      [/gold\s*players?\s*pack|金球員包/i, "Gold Players Pack", 4800],
+      [/gold\s*pack|金包/i, "Gold Pack", 2200],
+      [/silver\s*players?\s*pack|銀球員包/i, "Silver Players Pack", 3e3],
+      [/bronze\s*players?\s*pack|銅球員包/i, "Bronze Players Pack", 2e3]
+    ];
+    for (const [re, label, baseEv] of namedPackTable) {
+      if (re.test(raw)) {
+        return {
+          kind: "pack",
+          label: `${label}${isTradeable ? " (\u53EF\u4EA4\u6613)" : ""}`,
+          value: Math.round(baseEv * tradeFactor),
+          isLottery: false
+        };
+      }
+    }
+    return {
+      kind: "unknown",
+      label: raw || "\u672A\u77E5\u734E\u52F5",
+      value: null,
+      isLottery: false
+    };
+  }
+  function estimateChallengeMarketCost(challenge) {
+    if (challenge.kind === "streamlined") {
+      const remaining = Math.max(1, challenge.targetScore - challenge.currentScore);
+      return Math.round(remaining * 1.45);
+    }
+    const trad = challenge;
+    const activeSlots = Math.max(1, 11 - trad.brickIndices.length);
+    let targetOvr = 0;
+    let requiredQuality = null;
+    let requiredRareCount = 0;
+    let requiredTotwCount = 0;
+    for (const c of trad.constraints) {
+      const key = c.requirementKey;
+      if (key === "TEAM_RATING" && c.eligibilityValues[0]) {
+        targetOvr = Math.max(targetOvr, Number(c.eligibilityValues[0]));
+      } else if (key === "PLAYER_MIN_OVR" && c.eligibilityValues[0]) {
+        targetOvr = Math.max(targetOvr, Number(c.eligibilityValues[0]));
+      } else if (key === "PLAYER_QUALITY" && c.eligibilityValues[0]) {
+        const qv = Number(c.eligibilityValues[0]);
+        if (qv >= 3) requiredQuality = "gold";
+        else if (qv === 2 && !requiredQuality) requiredQuality = "silver";
+        else if (qv === 1 && !requiredQuality) requiredQuality = "bronze";
+      } else if (key === "PLAYER_RARITY") {
+        if (c.eligibilityValues.some((v) => TOTW_RARITY_IDS.has(Number(v)))) {
+          requiredTotwCount = Math.max(requiredTotwCount, c.count > 0 ? c.count : 1);
+        } else if (c.eligibilityValues.includes(1)) {
+          requiredRareCount = Math.max(requiredRareCount, c.count > 0 ? c.count : activeSlots);
+        }
+      }
+    }
+    let baseCost;
+    if (targetOvr >= 75) {
+      const singleFloor = estimateFodderFloorPrice(targetOvr, "gold", false);
+      baseCost = Math.round(singleFloor * activeSlots * 0.88);
+    } else if (requiredQuality === "gold") {
+      baseCost = activeSlots * 450 + requiredRareCount * 220;
+    } else if (requiredQuality === "silver") {
+      baseCost = activeSlots * 260;
+    } else if (requiredQuality === "bronze") {
+      baseCost = activeSlots * 200;
+    } else {
+      baseCost = activeSlots * 380;
+    }
+    if (requiredTotwCount > 0) {
+      baseCost += requiredTotwCount * 11500;
+    }
+    return Math.max(500, baseCost);
+  }
+  function summarizeAwards(awards, fallbackText) {
+    if (awards && awards.length > 0) {
+      let sum = 0;
+      let hasValue = false;
+      let isLottery = false;
+      let isTradeableReward = false;
+      let hasGroupReward = false;
+      let metaTier;
+      let minRating;
+      const labels = [];
+      for (const aw of awards) {
+        if (aw.isTradeable) isTradeableReward = true;
+        if (aw.isGroupReward) hasGroupReward = true;
+        if (aw.kind === "player" && aw.rewardPlayer) {
+          const bench = estimatePlayerRewardBenchmark(aw.rewardPlayer);
+          sum += aw.estimatedValue ?? bench.value;
+          hasValue = true;
+          metaTier = bench.metaTier;
+          minRating = Math.max(minRating ?? 0, aw.rewardPlayer.rating);
+          labels.push(
+            `${aw.rewardPlayer.name} (${aw.rewardPlayer.rating} \xB7 Meta ${bench.metaTier})`
+          );
+          continue;
+        }
+        if (aw.kind === "coins" && aw.estimatedValue && aw.estimatedValue > 0) {
+          sum += aw.estimatedValue;
+          hasValue = true;
+          labels.push(`${formatCompactPrice(aw.estimatedValue)} \u91D1\u5E63`);
+          continue;
+        }
+        let parsed2 = estimateRewardFromText(aw.label || fallbackText, aw.isTradeable);
+        if (parsed2.value === null && !parsed2.isLottery && fallbackText && aw.label && aw.label !== fallbackText) {
+          const fbParsed = estimateRewardFromText(fallbackText, aw.isTradeable);
+          if (fbParsed.value !== null || fbParsed.isLottery) {
+            parsed2 = fbParsed;
+          }
+        }
+        if (parsed2.isLottery) isLottery = true;
+        const r = aw.minRating ?? parsed2.minRating;
+        if (r && r > 0) minRating = Math.max(minRating ?? 0, r);
+        const val = aw.estimatedValue ?? parsed2.value;
+        if (val !== null && val > 0) {
+          sum += val;
+          hasValue = true;
+        }
+        labels.push(aw.label || parsed2.label);
+      }
+      return {
+        totalValue: hasValue ? Math.round(sum) : null,
+        summary: labels.filter(Boolean).slice(0, 2).join(" + ") || fallbackText,
+        metaTier,
+        minRating,
+        hasGroupReward,
+        isLottery,
+        isTradeableReward
+      };
+    }
+    const parsed = estimateRewardFromText(fallbackText, false);
+    return {
+      totalValue: parsed.value,
+      summary: parsed.label,
+      minRating: parsed.minRating,
+      hasGroupReward: false,
+      isLottery: parsed.isLottery,
+      isTradeableReward: false
+    };
+  }
+  function formatExpiryFlag(endTime) {
+    if (!endTime || !Number.isFinite(endTime) || endTime <= 0) return null;
+    const secLeft = endTime - Math.floor(Date.now() / 1e3);
+    if (secLeft <= 0 || secLeft > 365 * 86400) return null;
+    if (secLeft < 86400) {
+      const hrs = Math.max(1, Math.round(secLeft / 3600));
+      return `\u23F3 \u5269 ${hrs} \u5C0F\u6642`;
+    }
+    const days = Math.round(secLeft / 86400);
+    if (days <= 3) return `\u23F3 \u5269 ${days} \u65E5`;
+    return null;
+  }
+  function getCommunityMarketPrice(rating, platform = "console") {
+    if (!rating) return null;
+    const preferred = platform === "pc" ? rating.pcPrice : rating.psPrice;
+    const fallback = platform === "pc" ? rating.psPrice : rating.pcPrice;
+    if (preferred && preferred > 0) return preferred;
+    if (fallback && fallback > 0) return fallback;
+    return null;
+  }
+  function evaluateSBCChallengeValue(challenge, solved, options) {
+    const combinedName = [challenge.setName, challenge.name, challenge.description].filter(Boolean).join(" ");
+    const links = getSBCExternalLinks(challenge.setName || challenge.name);
+    const communityRating = options?.communityRating ?? null;
+    const platform = options?.platform ?? "console";
+    const communityPrice = getCommunityMarketPrice(communityRating, platform);
+    const requiresTotw = challenge.kind === "traditional" ? challengeRequiresTotw(challenge.constraints) : false;
+    const baselineMarketCost = estimateChallengeMarketCost(challenge);
+    const multiSegmentCount = Math.max(1, challenge.challengesCount ?? 1);
+    let estimatedMarketCost = communityPrice && multiSegmentCount <= 1 ? communityPrice : baselineMarketCost;
+    let personalCashCost = null;
+    let untradeableCoveragePct = null;
+    let storageOrDupUsed = 0;
+    if (challenge.kind === "traditional" && solved?.traditional) {
+      const squadPlayers = solved.traditional.squad.filter(
+        (p) => p !== null
+      );
+      if (squadPlayers.length > 0) {
+        estimatedMarketCost = solved.traditional.totalCoinValue;
+        personalCashCost = squadPlayers.reduce(
+          (s, p) => s + (p.isTradeable ? getRawCoinPrice(p) : 0),
+          0
+        );
+        const utCount = squadPlayers.filter((p) => !p.isTradeable).length;
+        untradeableCoveragePct = Math.round(utCount / squadPlayers.length * 100);
+        storageOrDupUsed = squadPlayers.filter((p) => p.isStorage || p.isDuplicate).length;
+      }
+    } else if (challenge.kind === "streamlined" && solved?.streamlined) {
+      const items = solved.streamlined.selectedItems;
+      if (items.length > 0) {
+        estimatedMarketCost = solved.streamlined.totalCoinValue;
+        personalCashCost = items.reduce(
+          (s, p) => s + (p.isTradeable ? getRawCoinPrice(p) : 0),
+          0
+        );
+        const utCount = items.filter((p) => !p.isTradeable).length;
+        untradeableCoveragePct = Math.round(utCount / items.length * 100);
+        storageOrDupUsed = items.filter((p) => p.isStorage || p.isDuplicate).length;
+      }
+    }
+    const rewardInfo = summarizeAwards(challenge.awards, combinedName);
+    const effectiveComparisonCost = multiSegmentCount > 1 && (rewardInfo.metaTier || rewardInfo.hasGroupReward) ? communityPrice ?? estimatedMarketCost * multiSegmentCount : estimatedMarketCost;
+    const roiRatio = rewardInfo.totalValue !== null && effectiveComparisonCost > 0 ? Number((rewardInfo.totalValue / effectiveComparisonCost).toFixed(2)) : null;
+    const flags = [];
+    const reasons = [];
+    if (communityRating && communityRating.totalVotes > 0) {
+      flags.push(
+        `${communityRating.upvotePct >= 50 ? "\u{1F44D}" : "\u{1F44E}"} \u793E\u7FA4 ${communityRating.upvotePct}% (${communityRating.totalVotes}\u7968)`
+      );
+    }
+    if (personalCashCost === 0 && untradeableCoveragePct === 100) {
+      flags.push("\u{1F4B0} 0\u91D1\u5E63\u53EF\u505A");
+    }
+    if (storageOrDupUsed >= 2) {
+      flags.push(`\u{1F4E6} \u6D88\u5316\u5009\u5EAB/\u91CD\u8907 ${storageOrDupUsed} \u5F35`);
+    }
+    if (requiresTotw) {
+      flags.push("\u26A0\uFE0F \u9700 TOTW");
+    }
+    if (challenge.repeatable) {
+      flags.push("\u267B\uFE0F \u53EF\u91CD\u8907");
+    }
+    if (rewardInfo.isTradeableReward) {
+      flags.push("\u{1FA99} \u734E\u52F5\u53EF\u4EA4\u6613");
+    }
+    if (rewardInfo.metaTier) {
+      flags.push(`\u2B50 Meta ${rewardInfo.metaTier}`);
+    }
+    const expiry = formatExpiryFlag(challenge.endTime);
+    if (expiry) flags.push(expiry);
+    let score = 55;
+    let verdict = "situational";
+    if (rewardInfo.isLottery) {
+      verdict = "gamble";
+      score = roiRatio !== null ? Math.min(74, Math.max(35, Math.round(45 + roiRatio * 20))) : 52;
+      reasons.push("\u5C6C\u65BC\u62BD\u734E\uFF0F\u76F2\u76D2\u985E SBC\uFF0C\u4E0A\u9650\u9AD8\u4F46\u6CE2\u52D5\u5927\uFF0C\u5514\u5EFA\u8B70\u6D17\u73FE\u91D1\u8CB7\u5361\u505A");
+      if (personalCashCost === 0 && storageOrDupUsed >= 3) {
+        score = Math.min(78, score + 10);
+        reasons.push(`\u4F60\u7528\u4E0D\u53EF\u4EA4\u6613\uFF0B${storageOrDupUsed} \u5F35\u5009\u5EAB/\u91CD\u8907\u5361\u5373\u53EF 0 \u91D1\u5E63\u640F\u4E00\u640F`);
+      }
+    } else if (roiRatio !== null) {
+      if (roiRatio >= 1.25) {
+        verdict = "must_do";
+        score = Math.min(96, Math.round(78 + Math.min(18, (roiRatio - 1.25) * 20)));
+        reasons.push(
+          `\u4FDD\u5B88\u56DE\u5831\u4F30\u503C\u7D04 ${formatCompactPrice(rewardInfo.totalValue)}\uFF0C\u56DE\u5831\u7387 ~${roiRatio.toFixed(2)}\xD7\uFF08\u9AD8\u65BC\u6295\u5165\u6210\u672C\uFF09`
+        );
+      } else if (roiRatio >= 0.88) {
+        verdict = "worth_it";
+        score = Math.round(68 + (roiRatio - 0.88) * 30);
+        reasons.push(
+          `\u4FDD\u5B88\u56DE\u5831\u7D04 ${formatCompactPrice(rewardInfo.totalValue)} vs \u6210\u672C ${formatCompactPrice(effectiveComparisonCost)}\uFF08\u7D04 ${roiRatio.toFixed(2)}\xD7\uFF09\uFF0C\u6574\u9AD4\u62B5\u505A`
+        );
+      } else if (roiRatio >= 0.58) {
+        verdict = "situational";
+        score = Math.round(48 + (roiRatio - 0.58) * 60);
+        reasons.push(
+          `\u4EE5\u5E02\u50F9\u8A08\u56DE\u5831\u7D04 ${roiRatio.toFixed(2)}\xD7\uFF0C\u7D14\u8CB7\u5361\u505A\u504F\u8CB4\uFF0C\u8F03\u9069\u5408\u6E05\u591A\u9918\u4E0D\u53EF\u4EA4\u6613\u5361`
+        );
+      } else {
+        verdict = "skip";
+        score = Math.max(18, Math.round(25 + roiRatio * 35));
+        reasons.push(
+          `\u4FDD\u5B88\u56DE\u5831\u7D04 ${formatCompactPrice(rewardInfo.totalValue)} \u660E\u986F\u4F4E\u65BC\u6210\u672C ${formatCompactPrice(effectiveComparisonCost)}\uFF08\u50C5 ~${roiRatio.toFixed(2)}\xD7\uFF09`
+        );
+      }
+    } else {
+      if (estimatedMarketCost <= 5500) {
+        verdict = "worth_it";
+        score = 70;
+        reasons.push(`\u9580\u6ABB\u6975\u4F4E\uFF08\u7D04 ${formatCompactPrice(estimatedMarketCost)}\uFF09\uFF0C\u7528\u4F4E\u5206\u80A5\u6599\u8F15\u9B06\u5B8C\u6210`);
+      } else if (requiresTotw && estimatedMarketCost >= 18e3) {
+        verdict = "situational";
+        score = 48;
+        reasons.push("\u9700\u8981\u4EA4 TOTW \u9031\u9ED1\u5361\uFF0C\u5EFA\u8B70\u5148\u55BA EasySBC / FUT.GG \u6838\u5C0D\u793E\u7FA4\u8A55\u50F9");
+      } else {
+        verdict = "situational";
+        score = 55;
+        reasons.push(
+          communityRating && communityRating.totalVotes > 0 ? "EA \u734E\u52F5\u672A\u80FD\u76F4\u63A5\u6298\u7B97\u91D1\u5E63\uFF0C\u5DF2\u6574\u5408 EasySBC \u5BE6\u6642\u793E\u7FA4\u6295\u7968\u4F5C\u53C3\u8003" : "\u672A\u80FD\u7531 EA \u734E\u52F5\u6587\u5B57\u76F4\u63A5\u4F30\u7B97\u7CBE\u78BA\u56DE\u5831\uFF0C\u53EF\u4E00\u9375\u67E5 EasySBC / FUT.GG \u793E\u7FA4\u8B9A\u597D\u7387"
+        );
+      }
+    }
+    if (personalCashCost === 0 && untradeableCoveragePct === 100) {
+      score = Math.min(98, score + 10);
+      if (verdict === "situational" && (roiRatio === null || roiRatio >= 0.65)) {
+        verdict = "worth_it";
+      }
+      reasons.push(
+        storageOrDupUsed > 0 ? `\u4F60\u73FE\u6709\u5361\u6C60\u53EF 0 \u91D1\u5E63\u514D\u8CBB\u780C\u5B8C\uFF08\u542B ${storageOrDupUsed} \u5F35\u5009\u5EAB/\u91CD\u8907\u5361\uFF09` : "\u4F60\u73FE\u6709\u4E0D\u53EF\u4EA4\u6613\u5361\u5DF2\u53EF 0 \u91D1\u5E63\u514D\u8CBB\u5B8C\u6210\uFF0C\u7121\u9700\u6D88\u8017\u91D1\u5E63"
+      );
+    } else if (personalCashCost !== null && personalCashCost > 0) {
+      reasons.push(
+        `\u6B64\u65B9\u6848\u9700\u6D88\u8017\u7D04 ${formatCompactPrice(personalCashCost)} \u53EF\u4EA4\u6613\u5361\uFF08\u4E0D\u53EF\u4EA4\u6613\u8986\u84CB ${untradeableCoveragePct ?? 0}%\uFF09`
+      );
+    }
+    if (requiresTotw) {
+      if (verdict === "must_do" && roiRatio !== null && roiRatio < 1.4) {
+        verdict = "worth_it";
+      }
+      reasons.push("\u9700\u6D88\u8017\u81F3\u5C11 1 \u5F35 TOTW \u9031\u9ED1\uFF08\u5E02\u50F9\u6EA2\u50F9\u7D04 11.5K\uFF09");
+    }
+    if (rewardInfo.metaTier === "S" || rewardInfo.metaTier === "A") {
+      reasons.push(`\u734E\u52F5\u7403\u54E1\u8A55\u5B9A\u70BA Meta ${rewardInfo.metaTier} \u7D1A\uFF0C\u5BE6\u6230\u5F37\u5EA6\u9AD8`);
+    } else if (rewardInfo.metaTier === "D" || rewardInfo.metaTier === "E") {
+      reasons.push(`\u734E\u52F5\u7403\u54E1 Meta \u50C5 ${rewardInfo.metaTier} \u7D1A\uFF0C\u4E3B\u8981\u7576\u9AD8\u5206\u80A5\u6599\u6216\u60C5\u61F7\u6536\u85CF`);
+    }
+    if (communityRating && communityRating.totalVotes > 0) {
+      reasons.unshift(
+        `EasySBC \u793E\u7FA4\u8A55\u5206\uFF1A${communityRating.upvotePct >= 50 ? "\u{1F44D}" : "\u{1F44E}"} ${communityRating.upvotePct}% \u597D\u8A55\uFF08${communityRating.upVotes} \u8B9A / ${communityRating.downVotes} \u8E29${communityPrice ? ` \xB7 \u5E02\u50F9\u7D04 ${formatCompactPrice(communityPrice)}` : ""}\uFF09`
+      );
+      if (communityRating.totalVotes >= 20) {
+        if (communityRating.upvotePct >= 82) {
+          score = Math.min(98, score + 8);
+          if (verdict === "situational") verdict = "worth_it";
+        } else if (communityRating.upvotePct >= 68) {
+          score = Math.min(96, score + 4);
+        } else if (communityRating.upvotePct <= 30) {
+          score = Math.max(15, score - 10);
+          if (personalCashCost !== 0) {
+            if (verdict === "worth_it") verdict = "situational";
+            else if (verdict === "situational" && roiRatio === null) verdict = "skip";
+          }
+        } else if (communityRating.upvotePct <= 45) {
+          score = Math.max(20, score - 5);
+        }
+      }
+    }
+    const meta = VERDICT_META[verdict];
+    return {
+      verdict,
+      badgeText: meta.badgeText,
+      verdictLabel: meta.verdictLabel,
+      score,
+      estimatedMarketCost,
+      personalCashCost,
+      untradeableCoveragePct,
+      storageOrDupUsed,
+      estimatedRewardValue: rewardInfo.totalValue,
+      rewardSummary: rewardInfo.summary,
+      rewardMetaTier: rewardInfo.metaTier,
+      roiRatio,
+      requiresTotw,
+      isLottery: rewardInfo.isLottery,
+      flags,
+      reasons: reasons.slice(0, 5),
+      communityRating,
+      easySbcUrl: communityRating?.easySbcUrl ?? "https://www.easysbc.io/sbc",
+      futGgUrl: links.futGgUrl,
+      futbinUrl: links.futbinUrl
+    };
+  }
+  function evaluateSBCSetTileValue(setSummary, options) {
+    const combinedText = [setSummary.name, setSummary.description].filter(Boolean).join(" ");
+    const links = getSBCExternalLinks(setSummary.name);
+    const communityRating = options?.communityRating ?? null;
+    const platform = options?.platform ?? "console";
+    const communityPrice = getCommunityMarketPrice(communityRating, platform);
+    const rewardInfo = summarizeAwards(setSummary.awards, combinedText);
+    const requiresTotw = Boolean(setSummary.requiresTotw);
+    let estimatedMarketCost = communityPrice ?? setSummary.estimatedTotalCost ?? null;
+    if (estimatedMarketCost === null) {
+      if (/daily\s*(bronze|silver)\s*upgrade|每日(銅|銀)卡升級/i.test(combinedText)) {
+        estimatedMarketCost = 400;
+      } else if (/daily\s*gold\s*upgrade|每日金卡升級/i.test(combinedText)) {
+        estimatedMarketCost = 2400;
+      } else if (/crafting\s*upgrade|製作升級/i.test(combinedText)) {
+        estimatedMarketCost = 3200;
+      } else if (setSummary.challengesCount === 1 && rewardInfo.minRating) {
+        estimatedMarketCost = estimateFodderFloorPrice(Math.max(78, rewardInfo.minRating - 1), "gold", false) * 9 + (requiresTotw ? 11500 : 0);
+      } else if (setSummary.challengesCount >= 2) {
+        estimatedMarketCost = setSummary.challengesCount * 22e3;
+      }
+    }
+    const roiRatio = rewardInfo.totalValue !== null && estimatedMarketCost && estimatedMarketCost > 0 ? Number((rewardInfo.totalValue / estimatedMarketCost).toFixed(2)) : null;
+    let verdict = "situational";
+    let score = 55;
+    const reasons = [];
+    const flags = [];
+    if (communityRating && communityRating.totalVotes > 0) {
+      flags.push(
+        `${communityRating.upvotePct >= 50 ? "\u{1F44D}" : "\u{1F44E}"} \u793E\u7FA4 ${communityRating.upvotePct}% (${communityRating.totalVotes}\u7968)`
+      );
+    }
+    if (requiresTotw) flags.push("\u26A0\uFE0F \u9700 TOTW");
+    if (setSummary.repeatable) flags.push("\u267B\uFE0F \u53EF\u91CD\u8907");
+    if (setSummary.challengesCount > 1) flags.push(`${setSummary.challengesCount} \u95DC`);
+    if (rewardInfo.metaTier) flags.push(`\u2B50 Meta ${rewardInfo.metaTier}`);
+    const expiry = formatExpiryFlag(setSummary.endTime);
+    if (expiry) flags.push(expiry);
+    if (rewardInfo.isLottery) {
+      verdict = "gamble";
+      score = 54;
+      reasons.push("\u62BD\u734E\u985E SBC\uFF0C\u5EFA\u8B70\u53EA\u7528\u591A\u9918\u5009\u5EAB\uFF0F\u91CD\u8907\u5361\u535A\u4E00\u535A");
+    } else if (/daily\s*(bronze|silver|gold)\s*upgrade|crafting\s*upgrade|每日(銅|銀|金)卡升級|製作升級/i.test(combinedText)) {
+      verdict = "must_do";
+      score = 90;
+      reasons.push("\u4F4E\u6210\u672C\u9AD8\u80A5\u6599\u56DE\u5831\u5347\u7D1A SBC\uFF0C\u6BCF\u65E5\u5FC5\u5237");
+    } else if (roiRatio !== null) {
+      if (roiRatio >= 1.2) {
+        verdict = "must_do";
+        score = 86;
+        reasons.push(`\u9810\u4F30\u734E\u52F5\u56DE\u5831\u7D04 ${roiRatio.toFixed(2)}\xD7\uFF0C\u9AD8\u6027\u50F9\u6BD4`);
+      } else if (roiRatio >= 0.85) {
+        verdict = "worth_it";
+        score = 72;
+        reasons.push(`\u9810\u4F30\u56DE\u5831\u7D04 ${roiRatio.toFixed(2)}\xD7\uFF0C\u6574\u9AD4\u503C\u5F97\u505A`);
+      } else if (roiRatio >= 0.58) {
+        verdict = "situational";
+        score = 54;
+        reasons.push("\u9EDE\u5165\u6311\u6230\u5F8C\u518D\u6309\u6C42\u89E3\u53EF\u7747\u4F60\u5605 0 \u91D1\u5E63\u5BE6\u4ED8\u6210\u672C");
+      } else {
+        verdict = "skip";
+        score = 34;
+        reasons.push("\u9810\u4F30\u9020\u50F9\u504F\u9AD8\uFF0C\u5EFA\u8B70\u5165\u53BB\u7747\u5BE6\u969B\u8981\u6C42\u6216\u67E5 EasySBC / FUT.GG");
+      }
+    } else if (rewardInfo.metaTier === "S" || rewardInfo.metaTier === "A") {
+      verdict = "worth_it";
+      score = 78;
+      reasons.push(`\u734E\u52F5\u7403\u54E1\u8A55\u5B9A Meta ${rewardInfo.metaTier} \u7D1A\uFF0C\u5165\u5167\u53EF\u8A08\u7B97\u4F60\u5605\u500B\u4EBA\u5BE6\u4ED8\u6210\u672C`);
+    } else if (rewardInfo.metaTier === "D" || rewardInfo.metaTier === "E") {
+      verdict = "skip";
+      score = 38;
+      reasons.push(`\u734E\u52F5\u7403\u54E1 Meta \u50C5 ${rewardInfo.metaTier} \u7D1A\uFF0C\u5EFA\u8B70\u5165\u5167\u5C0D\u6BD4\u6210\u672C`);
+    } else {
+      reasons.push("\u9EDE\u5165\u6311\u6230\u9801\u53EF\u5373\u6642\u8A08\u7B97\u4F60\u7528\u5009\u5EAB\uFF0F\u4E0D\u53EF\u4EA4\u6613\u5361\u5605\u5BE6\u4ED8\u6210\u672C");
+    }
+    if (communityRating && communityRating.totalVotes > 0) {
+      reasons.unshift(
+        `EasySBC \u793E\u7FA4\u8A55\u5206\uFF1A${communityRating.upvotePct >= 50 ? "\u{1F44D}" : "\u{1F44E}"} ${communityRating.upvotePct}% \u597D\u8A55\uFF08${communityRating.upVotes} \u8B9A / ${communityRating.downVotes} \u8E29${communityPrice ? ` \xB7 \u5E02\u50F9\u7D04 ${formatCompactPrice(communityPrice)}` : ""}\uFF09`
+      );
+      if (communityRating.totalVotes >= 20) {
+        if (communityRating.upvotePct >= 82) {
+          score = Math.min(98, score + 8);
+          if (verdict === "situational") verdict = "worth_it";
+        } else if (communityRating.upvotePct >= 68) {
+          score = Math.min(96, score + 4);
+        } else if (communityRating.upvotePct <= 30) {
+          score = Math.max(15, score - 10);
+          if (verdict === "worth_it") verdict = "situational";
+          else if (verdict === "situational" && roiRatio === null) verdict = "skip";
+        } else if (communityRating.upvotePct <= 45) {
+          score = Math.max(20, score - 5);
+        }
+      }
+    }
+    const meta = VERDICT_META[verdict];
+    return {
+      verdict,
+      badgeText: meta.badgeText,
+      verdictLabel: meta.verdictLabel,
+      score,
+      estimatedMarketCost,
+      personalCashCost: null,
+      untradeableCoveragePct: null,
+      storageOrDupUsed: 0,
+      estimatedRewardValue: rewardInfo.totalValue,
+      rewardSummary: rewardInfo.summary,
+      rewardMetaTier: rewardInfo.metaTier,
+      roiRatio,
+      requiresTotw,
+      isLottery: rewardInfo.isLottery,
+      flags,
+      reasons: reasons.slice(0, 5),
+      communityRating,
+      easySbcUrl: communityRating?.easySbcUrl ?? "https://www.easysbc.io/sbc",
+      futGgUrl: links.futGgUrl,
+      futbinUrl: links.futbinUrl
+    };
+  }
+
   // src/core/templateEngine.ts
   var TEMPLATES_STORAGE_KEY = "fc27_enhancer_templates_v1";
   var PRESET_TEMPLATES = [
@@ -7088,7 +8183,7 @@
   }
 
   // src/types.ts
-  var PLUGIN_VERSION = "1.4.4";
+  var PLUGIN_VERSION = "1.5.0";
   var REPO_HOMEPAGE_URL = "https://github.com/xsonwong/fc27-companion-enhancer";
   var USERSCRIPT_DOWNLOAD_URL = "https://raw.githubusercontent.com/xsonwong/fc27-companion-enhancer/main/dist/fc27-companion-enhancer.user.js";
   var DEFAULT_SETTINGS = {
@@ -7102,9 +8197,11 @@
       maxCardPrice: 5e4
     },
     showCardBadges: true,
+    showCardPositions: true,
     enableKeyboardShortcuts: true,
     autoFetchPrices: true,
     autoFetchMetaRatings: true,
+    autoFetchSbcCommunity: true,
     pricePlatform: "console",
     autoRefreshPool: true,
     preferStorageAndDuplicates: true,
@@ -7858,627 +8955,6 @@
     return ranked.slice(0, limit).map((r) => r.candidate);
   }
 
-  // src/core/sbcValueAnalyzer.ts
-  var TOTW_RARITY_IDS = /* @__PURE__ */ new Set([3]);
-  var VERDICT_META = {
-    must_do: { badgeText: "\u{1F525} \u5FC5\u505A", verdictLabel: "\u9AD8\u6027\u50F9\u6BD4\u5FC5\u505A" },
-    worth_it: { badgeText: "\u{1F44D} \u503C\u5F97", verdictLabel: "\u56DE\u5831\u5514\u932F\u503C\u5F97\u505A" },
-    gamble: { badgeText: "\u{1F3B2} \u8CED\u5305", verdictLabel: "\u9AD8\u6CE2\u52D5\u62BD\u734E\uFF08\u5B9C\u7528\u5009\u5EAB\u5361\uFF09" },
-    situational: { badgeText: "\u2696\uFE0F \u7747\u9700\u8981", verdictLabel: "\u6027\u50F9\u6BD4\u4E00\u822C\u8996\u4E4E\u9663\u5BB9" },
-    skip: { badgeText: "\u{1F4B8} \u504F\u8CB4", verdictLabel: "\u6EA2\u50F9\u504F\u8CB4\u5514\u5EFA\u8B70\u786C\u505A" }
-  };
-  function getSBCExternalLinks(name) {
-    const clean = String(name || "").replace(/\[.*?\]/g, " ").replace(/\s+/g, " ").trim();
-    const q = encodeURIComponent(clean || "SBC");
-    return {
-      futGgUrl: `https://www.fut.gg/sbc/?search=${q}`,
-      futbinUrl: `https://www.futbin.com/squad-building-challenges?search=${q}`
-    };
-  }
-  function challengeRequiresTotw(constraints) {
-    for (const req of constraints) {
-      if (req.requirementKey === "PLAYER_RARITY" && req.eligibilityValues.some((v) => TOTW_RARITY_IDS.has(Number(v)))) {
-        return true;
-      }
-      if (req.terms) {
-        for (const t of req.terms) {
-          if (t.requirementKey === "PLAYER_RARITY" && t.eligibilityValues.some((v) => TOTW_RARITY_IDS.has(Number(v)))) {
-            return true;
-          }
-        }
-      }
-      if (req.label && /\b(totw|team of the week|in-?form)\b|週黑|每週最佳/i.test(req.label)) {
-        return true;
-      }
-    }
-    return false;
-  }
-  function expectedSingleGuaranteedCardValue(minRating, pickChoices = 1) {
-    const r = Math.max(75, Math.min(94, Math.round(minRating)));
-    const f0 = estimateFodderFloorPrice(r, "gold", false);
-    const f1 = estimateFodderFloorPrice(Math.min(95, r + 1), "gold", false);
-    const f2 = estimateFodderFloorPrice(Math.min(95, r + 2), "gold", false);
-    const f3 = estimateFodderFloorPrice(Math.min(95, r + 3), "gold", false);
-    const baseSingle = f0 * 0.6 + f1 * 0.25 + f2 * 0.11 + f3 * 0.04;
-    if (pickChoices <= 1) return Math.round(baseSingle);
-    const pickMultiplier = pickChoices >= 4 ? 1.48 : pickChoices === 3 ? 1.35 : 1.18;
-    return Math.round(baseSingle * pickMultiplier);
-  }
-  function estimatePlayerRewardBenchmark(player) {
-    const { tier, score } = computeMetaBadge(player);
-    if (player.marketPrice && player.marketPrice > 0) {
-      return { value: player.marketPrice, metaTier: tier, metaScore: score };
-    }
-    const floor = estimateFodderFloorPrice(player.rating, player.quality, player.isSpecial);
-    const tierMult = {
-      S: 10.5,
-      A: 5.5,
-      B: 2.6,
-      C: 1.4,
-      D: 1.05,
-      E: 1
-    };
-    let mult = tierMult[tier];
-    if (player.isIcon) mult *= 1.55;
-    else if (player.isHero) mult *= 1.25;
-    if ((player.stats.playStylesPlusCount ?? 0) >= 2) mult *= 1.2;
-    if ((player.stats.skillMoves ?? 3) >= 5 || (player.stats.weakFoot ?? 3) >= 5) {
-      mult *= 1.15;
-    }
-    return {
-      value: Math.round(Math.max(floor, floor * mult)),
-      metaTier: tier,
-      metaScore: score
-    };
-  }
-  function isLotteryText(text) {
-    return /\b(icon|hero|campaign|encore|party\s*bag|year\s*in\s*review|promo|thunderstruck|winter\s*wildcards|toty|tots)\b.*(pack|pick|upgrade|player\s*pick)|傳奇包|英雄包|活動混合|抽獎|盲盒/i.test(
-      text
-    );
-  }
-  function estimateRewardFromText(text, isTradeable = false) {
-    const raw = String(text || "").trim();
-    const tradeFactor = isTradeable ? 1 : 0.78;
-    const lottery = isLotteryText(raw);
-    const pickOvrMatch = raw.match(/(?:1\s*(?:of|\/)\s*(\d+)\s*)?(\d{2})\+\s*(?:rare\s*)?(?:gold\s*)?(?:player\s*pick|pp|球員挑選|三選一|四選一)/i) ?? raw.match(/(?:player\s*pick|球員挑選)[^0-9]*(\d{2})\+/i);
-    if (pickOvrMatch) {
-      const choicesRaw = pickOvrMatch[1] && Number(pickOvrMatch[1]) <= 6 ? Number(pickOvrMatch[1]) : 0;
-      const ovr = Number(pickOvrMatch[2] ?? pickOvrMatch[1]);
-      const choices = choicesRaw > 1 ? choicesRaw : /1\s*(?:of|\/)\s*4|四選一/i.test(raw) ? 4 : /1\s*(?:of|\/)\s*5|五選一/i.test(raw) ? 5 : /1\s*(?:of|\/)\s*2|二選一/i.test(raw) ? 2 : 3;
-      if (Number.isFinite(ovr) && ovr >= 75 && ovr <= 95) {
-        const ev = Math.round(expectedSingleGuaranteedCardValue(ovr, choices) * tradeFactor);
-        return {
-          kind: "pick",
-          label: `${ovr}+ \u7403\u54E1 ${choices} \u9078 1${isTradeable ? " (\u53EF\u4EA4\u6613)" : ""}`,
-          value: ev,
-          isLottery: lottery,
-          minRating: ovr,
-          playerCount: 1,
-          pickChoices: choices
-        };
-      }
-    }
-    const multiOvrMatch = raw.match(/(\d{2})\+\s*(?:rare\s*)?(?:gold\s*)?(?:players?\s*)?[x×]\s*(\d{1,2})/i) ?? raw.match(/(\d{1,2})\s*[x×]\s*(\d{2})\+/i);
-    if (multiOvrMatch) {
-      const first = Number(multiOvrMatch[1]);
-      const second = Number(multiOvrMatch[2]);
-      const ovr = first >= 75 ? first : second;
-      const count = first >= 75 ? second : first;
-      if (ovr >= 75 && ovr <= 95 && count >= 1 && count <= 50) {
-        const ev = Math.round(expectedSingleGuaranteedCardValue(ovr, 1) * count * tradeFactor);
-        return {
-          kind: "pack",
-          label: `${ovr}+ \xD7${count} \u7403\u54E1\u5305${isTradeable ? " (\u53EF\u4EA4\u6613)" : ""}`,
-          value: ev,
-          isLottery: lottery,
-          minRating: ovr,
-          playerCount: count
-        };
-      }
-    }
-    const doubleTripleMatch = raw.match(/(\d{2})\+\s*(double|triple)\s*(?:upgrade|pack|players?)?/i);
-    if (doubleTripleMatch) {
-      const ovr = Number(doubleTripleMatch[1]);
-      const count = doubleTripleMatch[2].toLowerCase() === "triple" ? 3 : 2;
-      if (ovr >= 75 && ovr <= 95) {
-        const ev = Math.round(expectedSingleGuaranteedCardValue(ovr, 1) * count * tradeFactor);
-        return {
-          kind: "pack",
-          label: `${ovr}+ \xD7${count} \u7403\u54E1\u5305${isTradeable ? " (\u53EF\u4EA4\u6613)" : ""}`,
-          value: ev,
-          isLottery: lottery,
-          minRating: ovr,
-          playerCount: count
-        };
-      }
-    }
-    if (/\b(totw|team\s+of\s+the\s+week)\b.*(upgrade|pack|pick)|週黑升級|每週最佳升級/i.test(raw)) {
-      const ovrMatch = raw.match(/(\d{2})\+/);
-      const minR = ovrMatch ? Number(ovrMatch[1]) : 83;
-      const ev = Math.round(Math.max(12e3, expectedSingleGuaranteedCardValue(minR, 1) * 1.6) * tradeFactor);
-      return {
-        kind: "pack",
-        label: `${minR}+ TOTW \u9031\u9ED1\u5347\u7D1A`,
-        value: ev,
-        isLottery: false,
-        minRating: minR,
-        playerCount: 1
-      };
-    }
-    if (/daily\s*gold\s*upgrade|每日金卡升級/i.test(raw)) {
-      return {
-        kind: "pack",
-        label: "\u6BCF\u65E5\u91D1\u5361\u5347\u7D1A\uFF0811 \u91D1\u5361\u80A5\u6599\uFF09",
-        value: Math.round(4800 * tradeFactor),
-        isLottery: false,
-        playerCount: 11
-      };
-    }
-    if (/daily\s*(bronze|silver)\s*upgrade|每日(銅|銀)卡升級/i.test(raw)) {
-      return {
-        kind: "pack",
-        label: "\u6BCF\u65E5\u4F4E\u6210\u672C\u5347\u7D1A\u5305\uFF08\u8D85\u9AD8\u56DE\u5831\uFF09",
-        value: Math.round(3200 * tradeFactor),
-        isLottery: false,
-        playerCount: 12
-      };
-    }
-    if (/crafting\s*upgrade|製作升級/i.test(raw)) {
-      const ovrMatch = raw.match(/(\d{2})\+/);
-      const minR = ovrMatch ? Number(ovrMatch[1]) : 77;
-      return {
-        kind: "pack",
-        label: `${minR}+ \u88FD\u4F5C\u5347\u7D1A\uFF08\u517C\u5237\u91CC\u7A0B\u7891\u4EFB\u52D9\u5305\uFF09`,
-        value: Math.round(expectedSingleGuaranteedCardValue(minR, 1) * 3 * tradeFactor + 2500),
-        isLottery: false,
-        minRating: minR,
-        playerCount: 3
-      };
-    }
-    if (lottery) {
-      const isIcon = /\bicon\b|傳奇/i.test(raw);
-      const isHero = /\bhero\b|英雄/i.test(raw);
-      const ovrMatch = raw.match(/(\d{2})\+/);
-      const minR = ovrMatch ? Number(ovrMatch[1]) : isIcon ? 87 : isHero ? 86 : 85;
-      const medianEv = Math.round(
-        (isIcon ? 95e3 : isHero ? 48e3 : 28e3) * tradeFactor
-      );
-      return {
-        kind: /pick|選/i.test(raw) ? "pick" : "pack",
-        label: isIcon ? "Icon \u50B3\u5947\u62BD\u734E\u5305" : isHero ? "Hero \u82F1\u96C4\u62BD\u734E\u5305" : "\u6D3B\u52D5\u5361\u62BD\u734E\u5305",
-        value: medianEv,
-        isLottery: true,
-        minRating: minR,
-        playerCount: 1
-      };
-    }
-    const singleOvrMatch = raw.match(/(\d{2})\+\s*(?:rare\s*)?(?:gold\s*)?(?:upgrade|player|pack|升級|球員)/i);
-    if (singleOvrMatch) {
-      const ovr = Number(singleOvrMatch[1]);
-      if (ovr >= 75 && ovr <= 95) {
-        return {
-          kind: "pack",
-          label: `${ovr}+ \u7403\u54E1\u5347\u7D1A\u5305`,
-          value: Math.round(expectedSingleGuaranteedCardValue(ovr, 1) * tradeFactor),
-          isLottery: false,
-          minRating: ovr,
-          playerCount: 1
-        };
-      }
-    }
-    const namedPackTable = [
-      [/ultimate\s*pack|終極包/i, "Ultimate Pack (30 Rare)", 26e3],
-      [/jumbo\s*rare\s*players?\s*pack|巨型稀有球員包/i, "Jumbo Rare Players Pack (24 Rare)", 21e3],
-      [/rare\s*players?\s*pack|稀有球員包/i, "Rare Players Pack (12 Rare)", 14500],
-      [/rare\s*mega\s*pack|稀有超級包/i, "Rare Mega Pack", 13500],
-      [/prime\s*gold\s*players?\s*pack|精選金球員包/i, "Prime Gold Players Pack", 11e3],
-      [/mega\s*pack|超級包/i, "Mega Pack", 9500],
-      [/prime\s*electrum|精選混金/i, "Prime Electrum Players Pack", 8500],
-      [/rare\s*electrum|稀有混金/i, "Rare Electrum Players Pack", 9500],
-      [/small\s*rare\s*gold|小型稀有金/i, "Small Rare Gold Players Pack", 7500],
-      [/small\s*prime\s*gold|小型精選金/i, "Small Prime Gold Players Pack", 6e3],
-      [/rare\s*gold\s*pack|稀有金包/i, "Rare Gold Pack", 6500],
-      [/premium\s*gold\s*players?|高級金球員/i, "Premium Gold Players Pack", 6500],
-      [/electrum\s*players?|混金球員/i, "Electrum Players Pack", 4500],
-      [/two\s*rare\s*gold|雙稀有金/i, "Two Rare Gold Players Pack", 2400],
-      [/gold\s*players?\s*pack|金球員包/i, "Gold Players Pack", 4800],
-      [/gold\s*pack|金包/i, "Gold Pack", 2200],
-      [/silver\s*players?\s*pack|銀球員包/i, "Silver Players Pack", 3e3],
-      [/bronze\s*players?\s*pack|銅球員包/i, "Bronze Players Pack", 2e3]
-    ];
-    for (const [re, label, baseEv] of namedPackTable) {
-      if (re.test(raw)) {
-        return {
-          kind: "pack",
-          label: `${label}${isTradeable ? " (\u53EF\u4EA4\u6613)" : ""}`,
-          value: Math.round(baseEv * tradeFactor),
-          isLottery: false
-        };
-      }
-    }
-    return {
-      kind: "unknown",
-      label: raw || "\u672A\u77E5\u734E\u52F5",
-      value: null,
-      isLottery: false
-    };
-  }
-  function estimateChallengeMarketCost(challenge) {
-    if (challenge.kind === "streamlined") {
-      const remaining = Math.max(1, challenge.targetScore - challenge.currentScore);
-      return Math.round(remaining * 1.45);
-    }
-    const trad = challenge;
-    const activeSlots = Math.max(1, 11 - trad.brickIndices.length);
-    let targetOvr = 0;
-    let requiredQuality = null;
-    let requiredRareCount = 0;
-    let requiredTotwCount = 0;
-    for (const c of trad.constraints) {
-      const key = c.requirementKey;
-      if (key === "TEAM_RATING" && c.eligibilityValues[0]) {
-        targetOvr = Math.max(targetOvr, Number(c.eligibilityValues[0]));
-      } else if (key === "PLAYER_MIN_OVR" && c.eligibilityValues[0]) {
-        targetOvr = Math.max(targetOvr, Number(c.eligibilityValues[0]));
-      } else if (key === "PLAYER_QUALITY" && c.eligibilityValues[0]) {
-        const qv = Number(c.eligibilityValues[0]);
-        if (qv >= 3) requiredQuality = "gold";
-        else if (qv === 2 && !requiredQuality) requiredQuality = "silver";
-        else if (qv === 1 && !requiredQuality) requiredQuality = "bronze";
-      } else if (key === "PLAYER_RARITY") {
-        if (c.eligibilityValues.some((v) => TOTW_RARITY_IDS.has(Number(v)))) {
-          requiredTotwCount = Math.max(requiredTotwCount, c.count > 0 ? c.count : 1);
-        } else if (c.eligibilityValues.includes(1)) {
-          requiredRareCount = Math.max(requiredRareCount, c.count > 0 ? c.count : activeSlots);
-        }
-      }
-    }
-    let baseCost;
-    if (targetOvr >= 75) {
-      const singleFloor = estimateFodderFloorPrice(targetOvr, "gold", false);
-      baseCost = Math.round(singleFloor * activeSlots * 0.88);
-    } else if (requiredQuality === "gold") {
-      baseCost = activeSlots * 450 + requiredRareCount * 220;
-    } else if (requiredQuality === "silver") {
-      baseCost = activeSlots * 260;
-    } else if (requiredQuality === "bronze") {
-      baseCost = activeSlots * 200;
-    } else {
-      baseCost = activeSlots * 380;
-    }
-    if (requiredTotwCount > 0) {
-      baseCost += requiredTotwCount * 11500;
-    }
-    return Math.max(500, baseCost);
-  }
-  function summarizeAwards(awards, fallbackText) {
-    if (awards && awards.length > 0) {
-      let sum = 0;
-      let hasValue = false;
-      let isLottery = false;
-      let isTradeableReward = false;
-      let hasGroupReward = false;
-      let metaTier;
-      let minRating;
-      const labels = [];
-      for (const aw of awards) {
-        if (aw.isTradeable) isTradeableReward = true;
-        if (aw.isGroupReward) hasGroupReward = true;
-        if (aw.kind === "player" && aw.rewardPlayer) {
-          const bench = estimatePlayerRewardBenchmark(aw.rewardPlayer);
-          sum += aw.estimatedValue ?? bench.value;
-          hasValue = true;
-          metaTier = bench.metaTier;
-          minRating = Math.max(minRating ?? 0, aw.rewardPlayer.rating);
-          labels.push(
-            `${aw.rewardPlayer.name} (${aw.rewardPlayer.rating} \xB7 Meta ${bench.metaTier})`
-          );
-          continue;
-        }
-        if (aw.kind === "coins" && aw.estimatedValue && aw.estimatedValue > 0) {
-          sum += aw.estimatedValue;
-          hasValue = true;
-          labels.push(`${formatCompactPrice(aw.estimatedValue)} \u91D1\u5E63`);
-          continue;
-        }
-        let parsed2 = estimateRewardFromText(aw.label || fallbackText, aw.isTradeable);
-        if (parsed2.value === null && !parsed2.isLottery && fallbackText && aw.label && aw.label !== fallbackText) {
-          const fbParsed = estimateRewardFromText(fallbackText, aw.isTradeable);
-          if (fbParsed.value !== null || fbParsed.isLottery) {
-            parsed2 = fbParsed;
-          }
-        }
-        if (parsed2.isLottery) isLottery = true;
-        const r = aw.minRating ?? parsed2.minRating;
-        if (r && r > 0) minRating = Math.max(minRating ?? 0, r);
-        const val = aw.estimatedValue ?? parsed2.value;
-        if (val !== null && val > 0) {
-          sum += val;
-          hasValue = true;
-        }
-        labels.push(aw.label || parsed2.label);
-      }
-      return {
-        totalValue: hasValue ? Math.round(sum) : null,
-        summary: labels.filter(Boolean).slice(0, 2).join(" + ") || fallbackText,
-        metaTier,
-        minRating,
-        hasGroupReward,
-        isLottery,
-        isTradeableReward
-      };
-    }
-    const parsed = estimateRewardFromText(fallbackText, false);
-    return {
-      totalValue: parsed.value,
-      summary: parsed.label,
-      minRating: parsed.minRating,
-      hasGroupReward: false,
-      isLottery: parsed.isLottery,
-      isTradeableReward: false
-    };
-  }
-  function formatExpiryFlag(endTime) {
-    if (!endTime || !Number.isFinite(endTime) || endTime <= 0) return null;
-    const secLeft = endTime - Math.floor(Date.now() / 1e3);
-    if (secLeft <= 0 || secLeft > 365 * 86400) return null;
-    if (secLeft < 86400) {
-      const hrs = Math.max(1, Math.round(secLeft / 3600));
-      return `\u23F3 \u5269 ${hrs} \u5C0F\u6642`;
-    }
-    const days = Math.round(secLeft / 86400);
-    if (days <= 3) return `\u23F3 \u5269 ${days} \u65E5`;
-    return null;
-  }
-  function evaluateSBCChallengeValue(challenge, solved) {
-    const combinedName = [challenge.setName, challenge.name, challenge.description].filter(Boolean).join(" ");
-    const links = getSBCExternalLinks(challenge.setName || challenge.name);
-    const requiresTotw = challenge.kind === "traditional" ? challengeRequiresTotw(challenge.constraints) : false;
-    const baselineMarketCost = estimateChallengeMarketCost(challenge);
-    let estimatedMarketCost = baselineMarketCost;
-    let personalCashCost = null;
-    let untradeableCoveragePct = null;
-    let storageOrDupUsed = 0;
-    if (challenge.kind === "traditional" && solved?.traditional) {
-      const squadPlayers = solved.traditional.squad.filter(
-        (p) => p !== null
-      );
-      if (squadPlayers.length > 0) {
-        estimatedMarketCost = solved.traditional.totalCoinValue;
-        personalCashCost = squadPlayers.reduce(
-          (s, p) => s + (p.isTradeable ? getRawCoinPrice(p) : 0),
-          0
-        );
-        const utCount = squadPlayers.filter((p) => !p.isTradeable).length;
-        untradeableCoveragePct = Math.round(utCount / squadPlayers.length * 100);
-        storageOrDupUsed = squadPlayers.filter((p) => p.isStorage || p.isDuplicate).length;
-      }
-    } else if (challenge.kind === "streamlined" && solved?.streamlined) {
-      const items = solved.streamlined.selectedItems;
-      if (items.length > 0) {
-        estimatedMarketCost = solved.streamlined.totalCoinValue;
-        personalCashCost = items.reduce(
-          (s, p) => s + (p.isTradeable ? getRawCoinPrice(p) : 0),
-          0
-        );
-        const utCount = items.filter((p) => !p.isTradeable).length;
-        untradeableCoveragePct = Math.round(utCount / items.length * 100);
-        storageOrDupUsed = items.filter((p) => p.isStorage || p.isDuplicate).length;
-      }
-    }
-    const rewardInfo = summarizeAwards(challenge.awards, combinedName);
-    const multiSegmentCount = Math.max(1, challenge.challengesCount ?? 1);
-    const effectiveComparisonCost = multiSegmentCount > 1 && (rewardInfo.metaTier || rewardInfo.hasGroupReward) ? estimatedMarketCost * multiSegmentCount : estimatedMarketCost;
-    const roiRatio = rewardInfo.totalValue !== null && effectiveComparisonCost > 0 ? Number((rewardInfo.totalValue / effectiveComparisonCost).toFixed(2)) : null;
-    const flags = [];
-    const reasons = [];
-    if (personalCashCost === 0 && untradeableCoveragePct === 100) {
-      flags.push("\u{1F4B0} 0\u91D1\u5E63\u53EF\u505A");
-    }
-    if (storageOrDupUsed >= 2) {
-      flags.push(`\u{1F4E6} \u6D88\u5316\u5009\u5EAB/\u91CD\u8907 ${storageOrDupUsed} \u5F35`);
-    }
-    if (requiresTotw) {
-      flags.push("\u26A0\uFE0F \u9700 TOTW");
-    }
-    if (challenge.repeatable) {
-      flags.push("\u267B\uFE0F \u53EF\u91CD\u8907");
-    }
-    if (rewardInfo.isTradeableReward) {
-      flags.push("\u{1FA99} \u734E\u52F5\u53EF\u4EA4\u6613");
-    }
-    if (rewardInfo.metaTier) {
-      flags.push(`\u2B50 Meta ${rewardInfo.metaTier}`);
-    }
-    const expiry = formatExpiryFlag(challenge.endTime);
-    if (expiry) flags.push(expiry);
-    let score = 55;
-    let verdict = "situational";
-    if (rewardInfo.isLottery) {
-      verdict = "gamble";
-      score = roiRatio !== null ? Math.min(74, Math.max(35, Math.round(45 + roiRatio * 20))) : 52;
-      reasons.push("\u5C6C\u65BC\u62BD\u734E\uFF0F\u76F2\u76D2\u985E SBC\uFF0C\u4E0A\u9650\u9AD8\u4F46\u6CE2\u52D5\u5927\uFF0C\u5514\u5EFA\u8B70\u6D17\u73FE\u91D1\u8CB7\u5361\u505A");
-      if (personalCashCost === 0 && storageOrDupUsed >= 3) {
-        score = Math.min(78, score + 10);
-        reasons.push(`\u4F60\u7528\u4E0D\u53EF\u4EA4\u6613\uFF0B${storageOrDupUsed} \u5F35\u5009\u5EAB/\u91CD\u8907\u5361\u5373\u53EF 0 \u91D1\u5E63\u640F\u4E00\u640F`);
-      }
-    } else if (roiRatio !== null) {
-      if (roiRatio >= 1.25) {
-        verdict = "must_do";
-        score = Math.min(96, Math.round(78 + Math.min(18, (roiRatio - 1.25) * 20)));
-        reasons.push(
-          `\u4FDD\u5B88\u56DE\u5831\u4F30\u503C\u7D04 ${formatCompactPrice(rewardInfo.totalValue)}\uFF0C\u56DE\u5831\u7387 ~${roiRatio.toFixed(2)}\xD7\uFF08\u9AD8\u65BC\u6295\u5165\u6210\u672C\uFF09`
-        );
-      } else if (roiRatio >= 0.88) {
-        verdict = "worth_it";
-        score = Math.round(68 + (roiRatio - 0.88) * 30);
-        reasons.push(
-          `\u4FDD\u5B88\u56DE\u5831\u7D04 ${formatCompactPrice(rewardInfo.totalValue)} vs \u6210\u672C ${formatCompactPrice(effectiveComparisonCost)}\uFF08\u7D04 ${roiRatio.toFixed(2)}\xD7\uFF09\uFF0C\u6574\u9AD4\u62B5\u505A`
-        );
-      } else if (roiRatio >= 0.58) {
-        verdict = "situational";
-        score = Math.round(48 + (roiRatio - 0.58) * 60);
-        reasons.push(
-          `\u4EE5\u5E02\u50F9\u8A08\u56DE\u5831\u7D04 ${roiRatio.toFixed(2)}\xD7\uFF0C\u7D14\u8CB7\u5361\u505A\u504F\u8CB4\uFF0C\u8F03\u9069\u5408\u6E05\u591A\u9918\u4E0D\u53EF\u4EA4\u6613\u5361`
-        );
-      } else {
-        verdict = "skip";
-        score = Math.max(18, Math.round(25 + roiRatio * 35));
-        reasons.push(
-          `\u4FDD\u5B88\u56DE\u5831\u7D04 ${formatCompactPrice(rewardInfo.totalValue)} \u660E\u986F\u4F4E\u65BC\u6210\u672C ${formatCompactPrice(effectiveComparisonCost)}\uFF08\u50C5 ~${roiRatio.toFixed(2)}\xD7\uFF09`
-        );
-      }
-    } else {
-      if (estimatedMarketCost <= 5500) {
-        verdict = "worth_it";
-        score = 70;
-        reasons.push(`\u9580\u6ABB\u6975\u4F4E\uFF08\u7D04 ${formatCompactPrice(estimatedMarketCost)}\uFF09\uFF0C\u7528\u4F4E\u5206\u80A5\u6599\u8F15\u9B06\u5B8C\u6210`);
-      } else if (requiresTotw && estimatedMarketCost >= 18e3) {
-        verdict = "situational";
-        score = 48;
-        reasons.push("\u9700\u8981\u4EA4 TOTW \u9031\u9ED1\u5361\uFF0C\u5EFA\u8B70\u5148\u55BA FUT.GG / FUTBIN \u6838\u5C0D\u793E\u7FA4\u8A55\u50F9");
-      } else {
-        verdict = "situational";
-        score = 55;
-        reasons.push("\u672A\u80FD\u7531 EA \u734E\u52F5\u6587\u5B57\u76F4\u63A5\u4F30\u7B97\u7CBE\u78BA\u56DE\u5831\uFF0C\u53EF\u4E00\u9375\u67E5 FUT.GG / FUTBIN \u793E\u7FA4\u8B9A\u597D\u7387");
-      }
-    }
-    if (personalCashCost === 0 && untradeableCoveragePct === 100) {
-      score = Math.min(98, score + 10);
-      if (verdict === "situational" && (roiRatio === null || roiRatio >= 0.65)) {
-        verdict = "worth_it";
-      }
-      reasons.push(
-        storageOrDupUsed > 0 ? `\u4F60\u73FE\u6709\u5361\u6C60\u53EF 0 \u91D1\u5E63\u514D\u8CBB\u780C\u5B8C\uFF08\u542B ${storageOrDupUsed} \u5F35\u5009\u5EAB/\u91CD\u8907\u5361\uFF09` : "\u4F60\u73FE\u6709\u4E0D\u53EF\u4EA4\u6613\u5361\u5DF2\u53EF 0 \u91D1\u5E63\u514D\u8CBB\u5B8C\u6210\uFF0C\u7121\u9700\u6D88\u8017\u91D1\u5E63"
-      );
-    } else if (personalCashCost !== null && personalCashCost > 0) {
-      reasons.push(
-        `\u6B64\u65B9\u6848\u9700\u6D88\u8017\u7D04 ${formatCompactPrice(personalCashCost)} \u53EF\u4EA4\u6613\u5361\uFF08\u4E0D\u53EF\u4EA4\u6613\u8986\u84CB ${untradeableCoveragePct ?? 0}%\uFF09`
-      );
-    }
-    if (requiresTotw) {
-      if (verdict === "must_do" && roiRatio !== null && roiRatio < 1.4) {
-        verdict = "worth_it";
-      }
-      reasons.push("\u9700\u6D88\u8017\u81F3\u5C11 1 \u5F35 TOTW \u9031\u9ED1\uFF08\u5E02\u50F9\u6EA2\u50F9\u7D04 11.5K\uFF09");
-    }
-    if (rewardInfo.metaTier === "S" || rewardInfo.metaTier === "A") {
-      reasons.push(`\u734E\u52F5\u7403\u54E1\u8A55\u5B9A\u70BA Meta ${rewardInfo.metaTier} \u7D1A\uFF0C\u5BE6\u6230\u5F37\u5EA6\u9AD8`);
-    } else if (rewardInfo.metaTier === "D" || rewardInfo.metaTier === "E") {
-      reasons.push(`\u734E\u52F5\u7403\u54E1 Meta \u50C5 ${rewardInfo.metaTier} \u7D1A\uFF0C\u4E3B\u8981\u7576\u9AD8\u5206\u80A5\u6599\u6216\u60C5\u61F7\u6536\u85CF`);
-    }
-    const meta = VERDICT_META[verdict];
-    return {
-      verdict,
-      badgeText: meta.badgeText,
-      verdictLabel: meta.verdictLabel,
-      score,
-      estimatedMarketCost,
-      personalCashCost,
-      untradeableCoveragePct,
-      storageOrDupUsed,
-      estimatedRewardValue: rewardInfo.totalValue,
-      rewardSummary: rewardInfo.summary,
-      rewardMetaTier: rewardInfo.metaTier,
-      roiRatio,
-      requiresTotw,
-      isLottery: rewardInfo.isLottery,
-      flags,
-      reasons: reasons.slice(0, 4),
-      futGgUrl: links.futGgUrl,
-      futbinUrl: links.futbinUrl
-    };
-  }
-  function evaluateSBCSetTileValue(setSummary) {
-    const combinedText = [setSummary.name, setSummary.description].filter(Boolean).join(" ");
-    const links = getSBCExternalLinks(setSummary.name);
-    const rewardInfo = summarizeAwards(setSummary.awards, combinedText);
-    const requiresTotw = Boolean(setSummary.requiresTotw);
-    let estimatedMarketCost = setSummary.estimatedTotalCost ?? null;
-    if (estimatedMarketCost === null) {
-      if (/daily\s*(bronze|silver)\s*upgrade|每日(銅|銀)卡升級/i.test(combinedText)) {
-        estimatedMarketCost = 400;
-      } else if (/daily\s*gold\s*upgrade|每日金卡升級/i.test(combinedText)) {
-        estimatedMarketCost = 2400;
-      } else if (/crafting\s*upgrade|製作升級/i.test(combinedText)) {
-        estimatedMarketCost = 3200;
-      } else if (setSummary.challengesCount === 1 && rewardInfo.minRating) {
-        estimatedMarketCost = estimateFodderFloorPrice(Math.max(78, rewardInfo.minRating - 1), "gold", false) * 9 + (requiresTotw ? 11500 : 0);
-      } else if (setSummary.challengesCount >= 2) {
-        estimatedMarketCost = setSummary.challengesCount * 22e3;
-      }
-    }
-    const roiRatio = rewardInfo.totalValue !== null && estimatedMarketCost && estimatedMarketCost > 0 ? Number((rewardInfo.totalValue / estimatedMarketCost).toFixed(2)) : null;
-    let verdict = "situational";
-    let score = 55;
-    const reasons = [];
-    const flags = [];
-    if (requiresTotw) flags.push("\u26A0\uFE0F \u9700 TOTW");
-    if (setSummary.repeatable) flags.push("\u267B\uFE0F \u53EF\u91CD\u8907");
-    if (setSummary.challengesCount > 1) flags.push(`${setSummary.challengesCount} \u95DC`);
-    if (rewardInfo.metaTier) flags.push(`\u2B50 Meta ${rewardInfo.metaTier}`);
-    const expiry = formatExpiryFlag(setSummary.endTime);
-    if (expiry) flags.push(expiry);
-    if (rewardInfo.isLottery) {
-      verdict = "gamble";
-      score = 54;
-      reasons.push("\u62BD\u734E\u985E SBC\uFF0C\u5EFA\u8B70\u53EA\u7528\u591A\u9918\u5009\u5EAB\uFF0F\u91CD\u8907\u5361\u535A\u4E00\u535A");
-    } else if (/daily\s*(bronze|silver|gold)\s*upgrade|crafting\s*upgrade|每日(銅|銀|金)卡升級|製作升級/i.test(combinedText)) {
-      verdict = "must_do";
-      score = 90;
-      reasons.push("\u4F4E\u6210\u672C\u9AD8\u80A5\u6599\u56DE\u5831\u5347\u7D1A SBC\uFF0C\u6BCF\u65E5\u5FC5\u5237");
-    } else if (roiRatio !== null) {
-      if (roiRatio >= 1.2) {
-        verdict = "must_do";
-        score = 86;
-        reasons.push(`\u9810\u4F30\u734E\u52F5\u56DE\u5831\u7D04 ${roiRatio.toFixed(2)}\xD7\uFF0C\u9AD8\u6027\u50F9\u6BD4`);
-      } else if (roiRatio >= 0.85) {
-        verdict = "worth_it";
-        score = 72;
-        reasons.push(`\u9810\u4F30\u56DE\u5831\u7D04 ${roiRatio.toFixed(2)}\xD7\uFF0C\u6574\u9AD4\u503C\u5F97\u505A`);
-      } else if (roiRatio >= 0.58) {
-        verdict = "situational";
-        score = 54;
-        reasons.push("\u9EDE\u5165\u6311\u6230\u5F8C\u518D\u6309\u6C42\u89E3\u53EF\u7747\u4F60\u5605 0 \u91D1\u5E63\u5BE6\u4ED8\u6210\u672C");
-      } else {
-        verdict = "skip";
-        score = 34;
-        reasons.push("\u9810\u4F30\u9020\u50F9\u504F\u9AD8\uFF0C\u5EFA\u8B70\u5165\u53BB\u7747\u5BE6\u969B\u8981\u6C42\u6216\u67E5 FUT.GG / FUTBIN");
-      }
-    } else if (rewardInfo.metaTier === "S" || rewardInfo.metaTier === "A") {
-      verdict = "worth_it";
-      score = 78;
-      reasons.push(`\u734E\u52F5\u7403\u54E1\u8A55\u5B9A Meta ${rewardInfo.metaTier} \u7D1A\uFF0C\u5165\u5167\u53EF\u8A08\u7B97\u4F60\u5605\u500B\u4EBA\u5BE6\u4ED8\u6210\u672C`);
-    } else if (rewardInfo.metaTier === "D" || rewardInfo.metaTier === "E") {
-      verdict = "skip";
-      score = 38;
-      reasons.push(`\u734E\u52F5\u7403\u54E1 Meta \u50C5 ${rewardInfo.metaTier} \u7D1A\uFF0C\u5EFA\u8B70\u5165\u5167\u5C0D\u6BD4\u6210\u672C`);
-    } else {
-      reasons.push("\u9EDE\u5165\u6311\u6230\u9801\u53EF\u5373\u6642\u8A08\u7B97\u4F60\u7528\u5009\u5EAB\uFF0F\u4E0D\u53EF\u4EA4\u6613\u5361\u5605\u5BE6\u4ED8\u6210\u672C");
-    }
-    const meta = VERDICT_META[verdict];
-    return {
-      verdict,
-      badgeText: meta.badgeText,
-      verdictLabel: meta.verdictLabel,
-      score,
-      estimatedMarketCost,
-      personalCashCost: null,
-      untradeableCoveragePct: null,
-      storageOrDupUsed: 0,
-      estimatedRewardValue: rewardInfo.totalValue,
-      rewardSummary: rewardInfo.summary,
-      rewardMetaTier: rewardInfo.metaTier,
-      roiRatio,
-      requiresTotw,
-      isLottery: rewardInfo.isLottery,
-      flags,
-      reasons,
-      futGgUrl: links.futGgUrl,
-      futbinUrl: links.futbinUrl
-    };
-  }
-
   // src/ui/appUI.ts
   var STAGE_LABELS = {
     pool: "\u8B80\u5361\u6C60",
@@ -8535,6 +9011,7 @@
       __publicField(this, "unsubscribeLock", null);
       __publicField(this, "unsubscribePrices", null);
       __publicField(this, "unsubscribeMeta", null);
+      __publicField(this, "unsubscribeSbcCommunity", null);
       __publicField(this, "decoratedCards", /* @__PURE__ */ new WeakMap());
       __publicField(this, "decoratedSbcTiles", /* @__PURE__ */ new WeakMap());
       __publicField(this, "fodderRarityFilter", "standard_gsb");
@@ -8655,6 +9132,17 @@
         this.redecorateCardsByDefId(definitionId);
         this.updateExternalDataStatsDom();
       }) ?? null;
+      this.unsubscribeSbcCommunity = this.deps.sbcCommunityService?.onUpdate(() => {
+        this.redecorateVisibleCards();
+        this.updateExternalDataStatsDom();
+        if (this.isOpen && this.activeTab === "sbc") {
+          const activeEl = document.activeElement;
+          const editingInput = activeEl && (activeEl.tagName === "INPUT" || activeEl.tagName === "TEXTAREA");
+          if (!editingInput) {
+            void this.renderDrawer();
+          }
+        }
+      }) ?? null;
       this.keyHandler = (e) => {
         if (!this.deps.settings.enableKeyboardShortcuts) return;
         if (!e.altKey) return;
@@ -8728,6 +9216,8 @@
       this.unsubscribePrices = null;
       this.unsubscribeMeta?.();
       this.unsubscribeMeta = null;
+      this.unsubscribeSbcCommunity?.();
+      this.unsubscribeSbcCommunity = null;
       this.fab = null;
       this.drawer = null;
     }
@@ -9182,10 +9672,17 @@
         pendingCount: 0,
         draining: false
       };
+      const commStats = this.deps.sbcCommunityService?.getStats() ?? {
+        count: 0,
+        updatedAt: 0,
+        syncing: false
+      };
       const r2AgeMin = r2Stats.updatedAt > 0 ? Math.max(0, Math.round((Date.now() - r2Stats.updatedAt) / 6e4)) : null;
       const r2StatusText = r2Stats.syncing ? "\u540C\u6B65\u4E2D..." : r2Stats.loadedCount > 0 ? `\u5DF2\u8F09\u5165 ${r2Stats.loadedCount.toLocaleString()} \u5F35\uFF08${r2Stats.platform === "pc" ? "PC" : "PS5/Console"}${r2AgeMin !== null ? ` \xB7 ${r2AgeMin === 0 ? "\u525B\u525B" : `${r2AgeMin} \u5206\u9418\u524D`}` : ""}\uFF09` : "\u5C1A\u672A\u540C\u6B65\uFF08\u4F7F\u7528\u672C\u5730\u80A5\u6599\u4F30\u503C\uFF09";
       const metaStatusText = `\u5DF2\u5FEB\u53D6 ${metaStats.cachedCount.toLocaleString()} \u5F35\uFF087 \u65E5\u6709\u6548${metaStats.pendingCount > 0 ? ` \xB7 \u6293\u53D6\u4E2D ${metaStats.pendingCount}` : ""}\uFF09`;
-      return `<div>\u{1F4B0} FUT.GG \u5E02\u50F9\uFF1A<strong>${r2StatusText}</strong></div><div>\u{1F3C5} EasySBC \u8A55\u5206\uFF1A<strong>${metaStatusText}</strong></div>`;
+      const commAgeMin = commStats.updatedAt > 0 ? Math.max(0, Math.round((Date.now() - commStats.updatedAt) / 6e4)) : null;
+      const commStatusText = commStats.syncing ? "\u540C\u6B65\u4E2D..." : commStats.count > 0 ? `\u5DF2\u8F09\u5165 ${commStats.count} \u500B\u6D3B\u8E8D SBC\uFF0815 \u5206\u9418\u5FEB\u53D6${commAgeMin !== null ? ` \xB7 ${commAgeMin === 0 ? "\u525B\u525B" : `${commAgeMin} \u5206\u9418\u524D`}` : ""}\uFF09` : commStats.lastError ? "\u540C\u6B65\u5931\u6557\uFF08\u53EF\u624B\u52D5\u91CD\u8A66\uFF09" : "\u5C1A\u672A\u540C\u6B65";
+      return `<div>\u{1F4B0} FUT.GG \u5E02\u50F9\uFF1A<strong>${r2StatusText}</strong></div><div>\u{1F3C5} EasySBC \u7403\u54E1 Meta\uFF1A<strong>${metaStatusText}</strong></div><div>\u{1F5F3}\uFE0F EasySBC SBC \u793E\u7FA4\u8A55\u5206\uFF1A<strong>${commStatusText}</strong></div>`;
     }
     updateExternalDataStatsDom() {
       if (!this.isOpen || this.activeTab !== "pack" || !this.drawer) return;
@@ -9204,6 +9701,7 @@
         lockManager: this.deps.lockManager,
         preciousThreshold: this.deps.settings.protection.maxCardPrice,
         showBadges: this.deps.settings.showCardBadges,
+        showPositions: this.deps.settings.showCardPositions,
         allowExternalMetaFetch: !this.deps.bridge.isMock && this.deps.settings.autoFetchMetaRatings,
         onLockToggle: (it, locked) => {
           this.showToast(
@@ -9231,16 +9729,37 @@
       if (!this.deps.settings.showCardBadges) {
         return;
       }
-      const assessment = evaluateSBCSetTileValue(setSummary);
+      const communityRating = this.deps.sbcCommunityService?.lookup({
+        setId: setSummary.id,
+        imageId: setSummary.imageId,
+        rewardDefIds: extractRewardDefIds(setSummary.awards),
+        name: setSummary.name
+      }) ?? null;
+      const assessment = evaluateSBCSetTileValue(setSummary, {
+        communityRating,
+        platform: this.deps.settings.pricePlatform
+      });
       rootEl.classList.add("fc27e-sbc-tile-host");
       const badge = document.createElement("div");
       badge.className = `fc27e-sbc-tile-badge is-${assessment.verdict}`;
       badge.dataset.sbcVerdict = assessment.verdict;
       badge.dataset.sbcScore = String(assessment.score);
+      if (communityRating && communityRating.totalVotes > 0) {
+        badge.dataset.sbcCommunityPct = String(communityRating.upvotePct);
+        badge.dataset.sbcCommunityVotes = String(communityRating.totalVotes);
+      }
       const subText = assessment.requiresTotw ? "TOTW" : assessment.rewardMetaTier ? `Meta ${assessment.rewardMetaTier}` : assessment.estimatedMarketCost ? `~${formatCompactPrice(assessment.estimatedMarketCost)}` : "";
       const labelSpan = document.createElement("span");
       labelSpan.textContent = assessment.badgeText;
       badge.appendChild(labelSpan);
+      if (communityRating && communityRating.totalVotes > 0) {
+        const tierCls = communityRating.upvotePct >= 75 ? "is-high" : communityRating.upvotePct >= 50 ? "is-mid" : "is-low";
+        const commSpan = document.createElement("span");
+        commSpan.className = `fc27e-sbc-comm-pill ${tierCls}`;
+        commSpan.dataset.commPct = String(communityRating.upvotePct);
+        commSpan.textContent = `${communityRating.upvotePct >= 50 ? "\u{1F44D}" : "\u{1F44E}"}${communityRating.upvotePct}%`;
+        badge.appendChild(commSpan);
+      }
       if (subText) {
         const subSpan = document.createElement("span");
         subSpan.className = "fc27e-sbc-tile-sub";
@@ -9251,8 +9770,15 @@
         `${setSummary.name} \xB7 ${assessment.badgeText} (${assessment.score}/100)`,
         `\u734E\u52F5\uFF1A${assessment.rewardSummary}${assessment.estimatedRewardValue ? ` (\u4FDD\u5B88\u4F30\u503C ~${formatCompactPrice(assessment.estimatedRewardValue)})` : ""}`
       ];
+      if (communityRating && communityRating.totalVotes > 0) {
+        tipLines.push(
+          `EasySBC \u793E\u7FA4\u8A55\u5206\uFF1A${communityRating.upvotePct >= 50 ? "\u{1F44D}" : "\u{1F44E}"} ${communityRating.upvotePct}% \u597D\u8A55\uFF08${communityRating.upVotes} \u8B9A / ${communityRating.downVotes} \u8E29 \xB7 \u5171 ${communityRating.totalVotes} \u7968\uFF09`
+        );
+      }
       if (assessment.estimatedMarketCost) {
-        tipLines.push(`\u9810\u4F30\u6210\u672C\uFF1A~${formatCompactPrice(assessment.estimatedMarketCost)}`);
+        tipLines.push(
+          `\u9810\u4F30\u6210\u672C\uFF1A~${formatCompactPrice(assessment.estimatedMarketCost)}${communityRating && (communityRating.psPrice || communityRating.pcPrice) ? `\uFF08EasySBC ${this.deps.settings.pricePlatform === "pc" ? "PC" : "PS5"} \u5BE6\u6642\uFF09` : ""}`
+        );
       }
       if (assessment.flags.length > 0) {
         tipLines.push(`\u6A19\u7C64\uFF1A${assessment.flags.join(" \xB7 ")}`);
@@ -10417,6 +10943,13 @@
         const origin = p.sourceTag !== "UT" && p.sourceTag !== "TRD" && p.sourceTag !== "TL" ? `<span class="fc27e-source-tag fc27e-tag-${p.sourceTag.toLowerCase()}">${p.sourceTag}</span>` : "";
         return `<span class="fc27e-row" style="gap:3px;">${rarityHtml}${utBadge}${tlBadge}${origin}</span>`;
       };
+      const lookupChallengeCommunity = (ch) => this.deps.sbcCommunityService?.lookup({
+        setId: ch.setId,
+        imageId: ch.setImageId,
+        rewardDefIds: extractRewardDefIds(ch.awards),
+        setName: ch.setName,
+        name: ch.name
+      }) ?? null;
       const renderVerdictCardHtml = (assessment) => {
         const marketStr = assessment.estimatedMarketCost !== null ? formatCompactPrice(assessment.estimatedMarketCost) : "\u2014";
         let cashValHtml;
@@ -10435,8 +10968,25 @@
         }
         const rewardValText = assessment.estimatedRewardValue !== null ? formatCompactPrice(assessment.estimatedRewardValue) : assessment.rewardMetaTier ? `Meta ${assessment.rewardMetaTier}` : "\u67E5\u793E\u7FA4";
         const rewardLblText = assessment.estimatedRewardValue !== null && assessment.roiRatio !== null ? `\u734E\u52F5\u4F30\u503C (${assessment.roiRatio.toFixed(2)}\xD7)` : assessment.rewardMetaTier ? "\u7403\u54E1\u5F37\u5EA6" : "\u734E\u52F5\u4F30\u503C";
+        const comm = assessment.communityRating;
+        let communityBoxHtml = "";
+        if (comm && comm.totalVotes > 0) {
+          const tierCls = comm.upvotePct >= 75 ? "is-high" : comm.upvotePct >= 50 ? "is-mid" : "is-low";
+          const emoji = comm.upvotePct >= 50 ? "\u{1F44D}" : "\u{1F44E}";
+          communityBoxHtml = `
+          <div class="fc27e-comm-box" data-el="sbc-community-box" data-comm-pct="${comm.upvotePct}" data-comm-votes="${comm.totalVotes}">
+            <div class="fc27e-comm-head">
+              <span>\u{1F5F3}\uFE0F \u793E\u7FA4\u8A55\u5206 <span class="fc27e-comm-pct ${tierCls}">${emoji} ${comm.upvotePct}% \u597D\u8A55</span></span>
+              <span class="fc27e-comm-votes">${comm.upVotes}\u{1F44D} / ${comm.downVotes}\u{1F44E} \xB7 \u5171 ${comm.totalVotes} \u7968</span>
+            </div>
+            <div class="fc27e-comm-bar-track" title="EasySBC \u5BE6\u6642\u793E\u7FA4\u6295\u7968\uFF1A${comm.upVotes} \u8B9A / ${comm.downVotes} \u8E29">
+              <div class="fc27e-comm-bar-up" style="width:${Math.max(0, Math.min(100, comm.upvotePct))}%"></div>
+            </div>
+          </div>`;
+        }
         const flagsHtml = assessment.flags.length > 0 ? `<div class="fc27e-verdict-flags">${assessment.flags.map((f) => `<span class="fc27e-chip">${esc(f)}</span>`).join("")}</div>` : "";
         const reasonsHtml = assessment.reasons.length > 0 ? `<ul class="fc27e-verdict-reasons">${assessment.reasons.map((r) => `<li>${esc(r)}</li>`).join("")}</ul>` : "";
+        const easySbcUrl = assessment.easySbcUrl || "https://www.easysbc.io/sbc";
         return `
         <div class="fc27e-card fc27e-verdict-card is-${assessment.verdict}" data-el="sbc-verdict-card" data-verdict="${assessment.verdict}">
           <div class="fc27e-verdict-head">
@@ -10446,6 +10996,7 @@
             </div>
             <span class="fc27e-verdict-score" data-el="verdict-score">${assessment.score}/100</span>
           </div>
+          ${communityBoxHtml}
           <div class="fc27e-verdict-metrics">
             <div class="fc27e-stat"><div class="fc27e-stat-val">${marketStr}</div><div class="fc27e-stat-lbl">\u9810\u4F30\u5E02\u50F9</div></div>
             <div class="fc27e-stat">${cashValHtml}${cashLblHtml}</div>
@@ -10454,9 +11005,10 @@
           <div class="fc27e-verdict-reward">\u{1F381} <strong>\u734E\u52F5\uFF1A</strong>${esc(assessment.rewardSummary)}</div>
           ${flagsHtml}
           ${reasonsHtml}
-          <div class="fc27e-ext-links">
-            <a class="fc27e-ext-link" href="${esc(assessment.futGgUrl)}" target="_blank" rel="noopener noreferrer" data-ext-link="futgg">\u{1F310} FUT.GG \u67E5\u8A55\u50F9</a>
-            <a class="fc27e-ext-link" href="${esc(assessment.futbinUrl)}" target="_blank" rel="noopener noreferrer" data-ext-link="futbin">\u{1F4CA} FUTBIN \u67E5\u8B9A\u597D\u7387</a>
+          <div class="fc27e-ext-links has-3">
+            <a class="fc27e-ext-link" href="${esc(easySbcUrl)}" target="_blank" rel="noopener noreferrer" data-ext-link="easysbc">\u26A1 EasySBC</a>
+            <a class="fc27e-ext-link" href="${esc(assessment.futGgUrl)}" target="_blank" rel="noopener noreferrer" data-ext-link="futgg">\u{1F310} FUT.GG</a>
+            <a class="fc27e-ext-link" href="${esc(assessment.futbinUrl)}" target="_blank" rel="noopener noreferrer" data-ext-link="futbin">\u{1F4CA} FUTBIN</a>
           </div>
         </div>`;
       };
@@ -10465,7 +11017,14 @@
         const ev = this.lastTradResult?.evaluation;
         const activePlan = this.tradPlans.find((p) => p.id === this.selectedPlanId);
         const tradVerdictHtml = renderVerdictCardHtml(
-          evaluateSBCChallengeValue(trad, { traditional: this.lastTradResult })
+          evaluateSBCChallengeValue(
+            trad,
+            { traditional: this.lastTradResult },
+            {
+              communityRating: lookupChallengeCommunity(trad),
+              platform: this.deps.settings.pricePlatform
+            }
+          )
         );
         const sbsCost = this.lastTradResult?.totalStreamlinedScore ?? activePlan?.totalStreamlinedScore ?? this.lastTradResult?.squad.reduce((s, p) => s + (p ? calcStreamlinedItemScore(p) : 0), 0) ?? 0;
         const plansHtml = this.tradPlans.length > 0 ? `
@@ -10498,6 +11057,7 @@
         const poolBadgeHtml = this.lastPoolCount !== null ? `<span class="fc27e-chip ${this.poolStale ? "is-fail" : "is-pass"}">${this.poolStale ? "\u5361\u6C60\u5F85\u66F4\u65B0" : `\u5361\u6C60 ${this.lastPoolCount} \u5F35 \xB7 \u5DF2\u540C\u6B65`}</span>` : "";
         const tradRowsHtml = this.lastTradResult ? this.lastTradResult.squad.map((p, i) => {
           if (!p) return "";
+          const pPosText = formatPlayablePositions(p);
           const pickerOpen = this.openSwapPickerSlot === i;
           let pickerHtml = "";
           if (pickerOpen) {
@@ -10522,7 +11082,7 @@
                           <button type="button" class="fc27e-swap-option" data-pick-trad-slot="${i}" data-pick-trad-id="${c.player.id}">
                             <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
                               <strong>${c.player.rating}</strong> ${esc(c.player.name)}
-                              <span style="color:#94a3b8;font-size:10px;">${c.player.preferredPosition}${c.inPosition ? "\xB7\u5C0D\u4F4D" : ""}</span>
+                              <span class="fc27e-pos-inline">${esc(formatPlayablePositions(c.player))}${c.inPosition ? "\xB7\u5C0D\u4F4D" : ""}</span>
                             </span>
                             <span class="fc27e-row" style="gap:3px;flex-shrink:0;">
                               ${renderBadges(c.player)}
@@ -10538,8 +11098,8 @@
                   </div>`;
           }
           return `<div class="fc27e-player-row" data-squad-slot="${i}">
-                <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
-                  <strong>${trad.formation[i]}</strong> ${esc(p.name)} (${p.rating})
+                <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="\u53EF\u6253\u4F4D\u7F6E\uFF1A${esc(pPosText)}">
+                  <strong>${trad.formation[i]}</strong> ${esc(p.name)} (${p.rating})<span class="fc27e-pos-inline">${esc(pPosText)}</span>
                 </span>
                 <span class="fc27e-row" style="gap:3px;flex-shrink:0;">
                   ${renderBadges(p)}
@@ -10602,7 +11162,14 @@
         const preview = this.lastStreamResult;
         const activePlan = this.streamPlans.find((p) => p.id === this.selectedPlanId);
         const streamVerdictHtml = renderVerdictCardHtml(
-          evaluateSBCChallengeValue(st, { streamlined: preview })
+          evaluateSBCChallengeValue(
+            st,
+            { streamlined: preview },
+            {
+              communityRating: lookupChallengeCommunity(st),
+              platform: this.deps.settings.pricePlatform
+            }
+          )
         );
         const poolBadgeHtml = this.lastPoolCount !== null ? `<span class="fc27e-chip ${this.poolStale ? "is-fail" : "is-pass"}">${this.poolStale ? "\u5361\u6C60\u5F85\u66F4\u65B0" : `\u5361\u6C60 ${this.lastPoolCount} \u5F35 \xB7 \u5DF2\u540C\u6B65`}</span>` : "";
         const streamPlansHtml = this.streamPlans.length > 0 ? `
@@ -10634,6 +11201,7 @@
           </div>
         </div>` : "";
         const streamRowsHtml = preview ? preview.selectedItems.map((p, idx) => {
+          const pPosText = formatPlayablePositions(p);
           const pickerOpen = this.openSwapPickerSlot === idx;
           let pickerHtml = "";
           if (pickerOpen) {
@@ -10658,6 +11226,7 @@
                           <button type="button" class="fc27e-swap-option" data-pick-stream-idx="${idx}" data-pick-stream-id="${c.player.id}">
                             <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
                               <strong>${c.player.rating}</strong> ${esc(c.player.name)}
+                              <span class="fc27e-pos-inline">${esc(formatPlayablePositions(c.player))}</span>
                             </span>
                             <span class="fc27e-row" style="gap:3px;flex-shrink:0;">
                               ${renderBadges(c.player)}
@@ -10669,8 +11238,8 @@
                   </div>`;
           }
           return `<div class="fc27e-player-row" data-stream-slot="${idx}">
-                <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
-                  ${esc(p.name)} (${p.rating})
+                <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="\u53EF\u6253\u4F4D\u7F6E\uFF1A${esc(pPosText)}">
+                  ${esc(p.name)} (${p.rating})<span class="fc27e-pos-inline">${esc(pPosText)}</span>
                 </span>
                 <span class="fc27e-row" style="gap:3px;flex-shrink:0;">
                   ${renderBadges(p)}
@@ -10970,7 +11539,7 @@
           <span data-el="lock-count-title">\u624B\u52D5\u9396\u5B9A\u540D\u55AE (${this.deps.lockManager.getStats().itemCount})</span>
           <button type="button" class="fc27e-btn fc27e-btn-sm" data-el="clear-locks">\u6E05\u7A7A\u9396\u5B9A</button>
         </div>
-        <input class="fc27e-input" data-el="lock-search" placeholder="\u641C\u5C0B\u7403\u54E1\u540D\u7A31\u6216 OVR..." value="${this.lockSearch.replace(/"/g, "&quot;")}" style="margin-bottom:8px;" />
+        <input class="fc27e-input" data-el="lock-search" placeholder="\u641C\u5C0B\u7403\u54E1\u540D\u7A31\u3001OVR \u6216\u4F4D\u7F6E\uFF08\u5982 RW / CAM\uFF09..." value="${this.lockSearch.replace(/"/g, "&quot;")}" style="margin-bottom:8px;" />
         <div data-el="lock-list"></div>
       </div>
     `;
@@ -10982,11 +11551,12 @@
         }
         const query = this.lockSearch.trim().toLowerCase();
         const filtered = inventory.filter(
-          (it) => !query || it.name.toLowerCase().includes(query) || String(it.rating).includes(query)
+          (it) => !query || it.name.toLowerCase().includes(query) || String(it.rating).includes(query) || formatPlayablePositions(it).toLowerCase().includes(query)
         ).sort((a, b) => b.rating - a.rating).slice(0, 35);
         listEl.innerHTML = filtered.map((item) => {
           const locked = this.deps.lockManager.isLocked(item);
           const reason = getProtectionReason(item, p, this.deps.lockManager, activeIds);
+          const posText = formatPlayablePositions(item);
           const meta = this.deps.metaRatingService ? this.deps.metaRatingService.getDisplayMeta(item) : (() => {
             const local = computeMetaBadge(item);
             return {
@@ -11004,8 +11574,8 @@
           const priceLabel = `${price.isEstimated ? "~" : ""}${formatCompactPrice(price.price, price.isExtinct)}`;
           return `<div class="fc27e-player-row">
             <div style="min-width:0;">
-              <div style="font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
-                [${metaLabel}] ${item.name} (${item.rating}) ${item.preferredPosition}
+              <div style="font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="\u53EF\u6253\u4F4D\u7F6E\uFF1A${posText}">
+                [${metaLabel}] ${item.name} (${item.rating})<span class="fc27e-pos-inline">${posText}</span>
               </div>
               <div style="font-size:10px;color:${reason ? "#fca5a5" : "#34d399"};display:flex;align-items:center;gap:4px;flex-wrap:wrap;">
                 ${rarityHtml}
@@ -11196,6 +11766,7 @@
           <span class="fc27e-chip">EasySBC + FUT.GG</span>
         </div>
         <label class="fc27e-toggle-row"><span>\u81EA\u52D5\u6293\u53D6 EasySBC \u6B0A\u5A01 Meta \u8A55\u5206\uFF087 \u65E5\u672C\u5730\u5FEB\u53D6\uFF09</span><input type="checkbox" data-s="autoFetchMetaRatings" ${s.autoFetchMetaRatings ? "checked" : ""} /></label>
+        <label class="fc27e-toggle-row"><span>\u81EA\u52D5\u540C\u6B65 EasySBC SBC \u793E\u7FA4\u8A55\u5206\uFF0815 \u5206\u9418\u5FEB\u53D6\uFF09</span><input type="checkbox" data-s="autoFetchSbcCommunity" ${s.autoFetchSbcCommunity ? "checked" : ""} /></label>
         <label class="fc27e-toggle-row"><span>\u81EA\u52D5\u540C\u6B65 FUT.GG \u5168\u5EAB\u5BE6\u6642\u5E02\u50F9\uFF08R2 \u516C\u958B\u6E90\uFF09</span><input type="checkbox" data-s="autoFetchPrices" ${s.autoFetchPrices ? "checked" : ""} /></label>
         <div style="font-size:10px;color:#94a3b8;margin:6px 0 4px;">\u5E02\u50F9\u5E73\u53F0\uFF08\u5957\u7528\u65BC\u5361\u9762\u3001SBC \u6C42\u89E3\u3001\u80A5\u6599\u4F30\u503C\u8207\u9AD8\u50F9\u9396\uFF09</div>
         <div class="fc27e-seg-toggle" role="tablist" aria-label="\u5E02\u50F9\u5E73\u53F0\u9078\u64C7" style="margin-bottom:8px;">
@@ -11206,8 +11777,9 @@
           ${this.formatExternalDataStatsHtml()}
         </div>
         <div class="fc27e-row">
-          <button type="button" class="fc27e-btn fc27e-btn-primary fc27e-btn-sm" data-el="btn-sync-r2">\u{1F4B0} \u7ACB\u5373\u5237\u65B0 FUT.GG \u5E02\u50F9</button>
-          <button type="button" class="fc27e-btn fc27e-btn-sm" data-el="btn-clear-meta">\u{1F5D1}\uFE0F \u6E05\u9664 EasySBC \u5FEB\u53D6</button>
+          <button type="button" class="fc27e-btn fc27e-btn-primary fc27e-btn-sm" data-el="btn-sync-r2">\u{1F4B0} \u5237\u65B0 FUT.GG \u5E02\u50F9</button>
+          <button type="button" class="fc27e-btn fc27e-btn-sm" data-el="btn-sync-sbc-comm">\u{1F5F3}\uFE0F \u5237\u65B0 SBC \u793E\u7FA4\u8A55\u5206</button>
+          <button type="button" class="fc27e-btn fc27e-btn-sm" data-el="btn-clear-meta">\u{1F5D1}\uFE0F \u6E05\u9664 Meta \u5FEB\u53D6</button>
         </div>
       </div>
       <div class="fc27e-card">
@@ -11216,6 +11788,7 @@
         <label class="fc27e-toggle-row"><span>\u512A\u5148\u6D88\u8017\u91CD\u8907\u5361\u8207 SBC \u5009\u5EAB</span><input type="checkbox" data-s="preferStorageAndDuplicates" ${s.preferStorageAndDuplicates ? "checked" : ""} /></label>
         <label class="fc27e-toggle-row"><span>SBC\uFF0F\u642C\u5361\uFF0F\u68C4\u7F6E\u6642\u5373\u6642\u540C\u6B65\u672C\u5730\u5FEB\u53D6\uFF08\u514D\u80CC\u666F\u91CD\u6383\u7403\u6703\uFF09</span><input type="checkbox" data-s="autoRefreshPool" ${s.autoRefreshPool ? "checked" : ""} /></label>
         <label class="fc27e-toggle-row"><span>\u986F\u793A\u5361\u9762\u5FBD\u7AE0 / \u50F9\u683C\u53CA SBC \u8A55\u7D1A\u6A19\u7C64</span><input type="checkbox" data-s="showCardBadges" ${s.showCardBadges ? "checked" : ""} /></label>
+        <label class="fc27e-toggle-row"><span>\u5361\u9762\u986F\u793A\u7403\u54E1\u53EF\u6253\u4F4D\u7F6E\uFF08\u4E3B\u4F4D + \u526F\u4F4D\uFF09</span><input type="checkbox" data-s="showCardPositions" ${s.showCardPositions ? "checked" : ""} /></label>
         <label class="fc27e-toggle-row"><span>\u555F\u7528\u9375\u76E4\u5FEB\u6377\u9375\uFF08Alt+S / T / D / P\uFF09</span><input type="checkbox" data-s="enableKeyboardShortcuts" ${s.enableKeyboardShortcuts ? "checked" : ""} /></label>
         <div class="fc27e-toggle-row">
           <span>\u6BCF\u5206\u9418\u64CD\u4F5C\u4E0A\u9650\uFF08\u9632 Softban\uFF09</span>
@@ -11317,6 +11890,22 @@
         }
         void this.renderDrawer();
       });
+      body.querySelector('[data-el="btn-sync-sbc-comm"]')?.addEventListener("click", async () => {
+        if (!this.deps.sbcCommunityService) return;
+        if (this.deps.bridge.isMock) {
+          this.showToast("\u6A21\u64EC\u6A21\u5F0F\u4E0B\u5DF2\u9810\u8F09\u793A\u7BC4 SBC \u793E\u7FA4\u8A55\u5206", "info");
+          return;
+        }
+        this.showToast("\u6B63\u5728\u540C\u6B65 EasySBC \u6D3B\u8E8D SBC \u793E\u7FA4\u8A55\u5206...", "info");
+        const res = await this.deps.sbcCommunityService.syncFromEasySBC(true);
+        if (res.error) {
+          this.showToast(`EasySBC SBC \u793E\u7FA4\u8A55\u5206\u540C\u6B65\u5931\u6557\uFF1A${res.error}`, "warning");
+        } else {
+          this.redecorateVisibleCards();
+          this.showToast(`\u2705 \u5DF2\u540C\u6B65 ${res.loaded} \u500B\u6D3B\u8E8D SBC \u793E\u7FA4\u8A55\u5206`, "success");
+        }
+        void this.renderDrawer();
+      });
       body.querySelector('[data-el="btn-clear-meta"]')?.addEventListener("click", async () => {
         if (!this.deps.metaRatingService) return;
         await this.deps.metaRatingService.clearCache();
@@ -11336,11 +11925,14 @@
           } else {
             const checked = input.checked;
             this.deps.settings[key] = checked;
-            if (key === "showCardBadges" || key === "autoFetchMetaRatings") {
+            if (key === "showCardBadges" || key === "showCardPositions" || key === "autoFetchMetaRatings") {
               this.redecorateVisibleCards();
             }
             if (key === "autoFetchPrices" && checked && !this.deps.bridge.isMock) {
               void this.deps.priceService.syncFromFutggR2(false);
+            }
+            if (key === "autoFetchSbcCommunity" && checked && !this.deps.bridge.isMock) {
+              void this.deps.sbcCommunityService?.syncFromEasySBC(false);
             }
           }
           this.persistSettings();
@@ -12343,6 +12935,9 @@
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 6px;
 }
+.fc27e-ext-links.has-3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
 .fc27e-ext-link {
   display: inline-flex;
   align-items: center;
@@ -12363,6 +12958,120 @@
   border-color: rgba(56, 189, 248, 0.75);
   color: #fff;
 }
+
+/* \u2500\u2500\u2500 Card Overlay Playable Positions Stack (v1.5.0) \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500 */
+.fc27e-pos-stack {
+  position: absolute;
+  top: 28px;
+  right: 3px;
+  z-index: 5;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 2px;
+  pointer-events: auto;
+  cursor: help;
+}
+.fc27e-pos-chip {
+  display: inline-block;
+  padding: 0 3.5px;
+  border-radius: 3px;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-size: 8.5px;
+  font-weight: 800;
+  line-height: 12px;
+  letter-spacing: 0.02em;
+  background: rgba(15, 23, 42, 0.9);
+  color: #e2e8f0;
+  border: 1px solid rgba(148, 163, 184, 0.5);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.55);
+  white-space: nowrap;
+}
+.fc27e-pos-chip.is-primary {
+  background: rgba(2, 132, 199, 0.94);
+  color: #f0f9ff;
+  border-color: rgba(125, 211, 252, 0.85);
+}
+.fc27e-pos-chip.is-more {
+  background: rgba(51, 65, 85, 0.94);
+  color: #fde68a;
+  border-color: rgba(251, 191, 36, 0.65);
+}
+.fc27e-pos-inline {
+  font-size: 10px;
+  font-weight: 700;
+  color: #7dd3fc;
+  margin-left: 3px;
+}
+
+/* \u2500\u2500\u2500 SBC Community Rating Pill & Verdict Bar (v1.5.0) \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500 */
+.fc27e-sbc-comm-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 800;
+  line-height: 15px;
+  font-variant-numeric: tabular-nums;
+  border: 1px solid rgba(255, 255, 255, 0.25);
+}
+.fc27e-sbc-comm-pill.is-high {
+  background: rgba(6, 78, 59, 0.95);
+  color: #6ee7b7;
+  border-color: rgba(52, 211, 153, 0.72);
+}
+.fc27e-sbc-comm-pill.is-mid {
+  background: rgba(120, 53, 15, 0.95);
+  color: #fde68a;
+  border-color: rgba(251, 191, 36, 0.68);
+}
+.fc27e-sbc-comm-pill.is-low {
+  background: rgba(127, 29, 29, 0.95);
+  color: #fecaca;
+  border-color: rgba(248, 113, 113, 0.72);
+}
+
+.fc27e-comm-box {
+  margin-bottom: 7px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: #0b1120;
+  border: 1px solid rgba(148, 163, 184, 0.2);
+}
+.fc27e-comm-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  margin-bottom: 5px;
+}
+.fc27e-comm-pct {
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+}
+.fc27e-comm-pct.is-high { color: #34d399; }
+.fc27e-comm-pct.is-mid { color: #fbbf24; }
+.fc27e-comm-pct.is-low { color: #f87171; }
+.fc27e-comm-votes {
+  font-size: 10px;
+  color: #94a3b8;
+  font-variant-numeric: tabular-nums;
+}
+.fc27e-comm-bar-track {
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(239, 68, 68, 0.45);
+  overflow: hidden;
+}
+.fc27e-comm-bar-up {
+  height: 100%;
+  border-radius: 999px 0 0 999px;
+  background: linear-gradient(90deg, #059669, #34d399);
+  transition: width 0.25s ease;
+}
 `;
 
   // src/index.ts
@@ -12381,6 +13090,9 @@
         merged.protection = { ...merged.protection, ...parsed.protection };
       }
       if (typeof parsed.showCardBadges === "boolean") merged.showCardBadges = parsed.showCardBadges;
+      if (typeof parsed.showCardPositions === "boolean") {
+        merged.showCardPositions = parsed.showCardPositions;
+      }
       if (typeof parsed.enableKeyboardShortcuts === "boolean") {
         merged.enableKeyboardShortcuts = parsed.enableKeyboardShortcuts;
       }
@@ -12389,6 +13101,9 @@
       }
       if (typeof parsed.autoFetchMetaRatings === "boolean") {
         merged.autoFetchMetaRatings = parsed.autoFetchMetaRatings;
+      }
+      if (typeof parsed.autoFetchSbcCommunity === "boolean") {
+        merged.autoFetchSbcCommunity = parsed.autoFetchSbcCommunity;
       }
       if (parsed.pricePlatform === "pc" || parsed.pricePlatform === "console") {
         merged.pricePlatform = parsed.pricePlatform;
@@ -12434,6 +13149,7 @@
     const lockManager = new LockManager(true);
     const priceService = new PriceService({ platform: settings.pricePlatform });
     const metaRatingService = new MetaRatingService();
+    const sbcCommunityService = new SBCCommunityService();
     const templateStore = new TemplateStore(true);
     const actionQueue = new ActionQueue({
       minDelayMs: settings.rateLimitMinDelayMs,
@@ -12451,11 +13167,72 @@
       }
     });
     void metaRatingService.init();
+    if (bridge.isMock) {
+      const now = Date.now();
+      sbcCommunityService.setRatings(
+        [
+          {
+            setId: "mock-84x5",
+            name: "84+ x5 Upgrade",
+            slug: "84-x5-upgrade",
+            rewardDefIds: [],
+            upVotes: 412,
+            downVotes: 56,
+            totalVotes: 468,
+            upvotePct: 88,
+            psPrice: 28500,
+            pcPrice: 29800,
+            easySbcUrl: "https://www.easysbc.io/sbc",
+            source: "easysbc",
+            updatedAt: now
+          },
+          {
+            setId: "mock-club-puzzle",
+            name: "\u57FA\u790E\u9032\u968E\u6311\u6230",
+            slug: "club-puzzle",
+            rewardDefIds: [],
+            upVotes: 128,
+            downVotes: 72,
+            totalVotes: 200,
+            upvotePct: 64,
+            psPrice: 14500,
+            pcPrice: 15200,
+            easySbcUrl: "https://www.easysbc.io/sbc",
+            source: "easysbc",
+            updatedAt: now
+          },
+          {
+            setId: "mock-potm-saka",
+            name: "Premier League POTM Saka",
+            slug: "potm-saka",
+            rewardDefIds: [99001],
+            upVotes: 684,
+            downVotes: 68,
+            totalVotes: 752,
+            upvotePct: 91,
+            psPrice: 185e3,
+            pcPrice: 192e3,
+            rewardMetaScore: 91.2,
+            easySbcUrl: "https://www.easysbc.io/sbc",
+            source: "easysbc",
+            updatedAt: now
+          }
+        ],
+        now,
+        false
+      );
+    } else {
+      sbcCommunityService.init();
+      if (settings.autoFetchSbcCommunity) {
+        void sbcCommunityService.syncFromEasySBC(false);
+      }
+    }
     const ui = new AppUI({
       bridge,
       lockManager,
       priceService,
       metaRatingService,
+      sbcCommunityService,
       templateStore,
       actionQueue,
       settings,
@@ -12568,6 +13345,7 @@
       lockManager,
       priceService,
       metaRatingService,
+      sbcCommunityService,
       templateStore,
       actionQueue,
       settings,

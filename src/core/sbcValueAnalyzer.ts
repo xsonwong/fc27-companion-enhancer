@@ -2,6 +2,7 @@ import type {
   MetaTier,
   NormalizedPlayerItem,
   SBCChallenge,
+  SBCCommunityRating,
   SBCRequirement,
   SBCRewardMeta,
   SBCSetSummary,
@@ -12,10 +13,22 @@ import type {
   TraditionalSBCChallenge,
   TraditionalSolveResult,
 } from '../types';
-import { computeMetaBadge, estimateFodderFloorPrice, formatCompactPrice } from './cardEnhancer';
+import { httpGetJson, safeLocalStorageGet, safeLocalStorageSet } from '../utils/env';
+import {
+  computeMetaBadge,
+  EASYSBC_API_FALLBACK,
+  EASYSBC_API_PRIMARY,
+  EASYSBC_HEADERS,
+  estimateFodderFloorPrice,
+  formatCompactPrice,
+  type JsonFetcher,
+} from './cardEnhancer';
 import { getRawCoinPrice } from './sbcSolverTraditional';
 
 const TOTW_RARITY_IDS = new Set([3]);
+const SBC_COMMUNITY_LS_KEY = 'fc27_enhancer_sbc_community_v1';
+const SBC_COMMUNITY_TTL_MS = 15 * 60 * 1000; // 15 minutes live cache
+const SBC_COMMUNITY_STALE_MAX_MS = 24 * 60 * 60 * 1000; // Keep stale ratings up to 24h while refreshing
 
 const VERDICT_META: Record<SBCValueVerdict, { badgeText: string; verdictLabel: string }> = {
   must_do: { badgeText: '🔥 必做', verdictLabel: '高性價比必做' },
@@ -35,6 +48,407 @@ export function getSBCExternalLinks(name: string): { futGgUrl: string; futbinUrl
     futGgUrl: `https://www.fut.gg/sbc/?search=${q}`,
     futbinUrl: `https://www.futbin.com/squad-building-challenges?search=${q}`,
   };
+}
+
+// ─── EasySBC Live SBC Community Ratings (15-min Local Cache) ─────────────────
+
+function normalizeSbcMatchKey(text: string): string {
+  return String(text || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9\u4e00-\u9fff+]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function extractRewardDefIds(awards?: SBCRewardMeta[]): number[] {
+  if (!Array.isArray(awards)) return [];
+  const ids: number[] = [];
+  for (const aw of awards) {
+    const defId = aw.rewardPlayer?.definitionId;
+    if (typeof defId === 'number' && Number.isFinite(defId) && defId > 0) {
+      ids.push(defId);
+    }
+  }
+  return ids;
+}
+
+/**
+ * Parses live EasySBC `/sbc-sets?page=1&limit=100` responses (supporting both top-level arrays
+ * and wrapped `{ sets / sbcSets / data / items }` objects).
+ */
+export function parseEasySBCSbcSetsResponse(payload: unknown): SBCCommunityRating[] {
+  if (!payload) return [];
+  let rows: unknown[] = [];
+  if (Array.isArray(payload)) {
+    rows = payload;
+  } else if (typeof payload === 'object') {
+    const root = payload as Record<string, unknown>;
+    const nested = root.data && typeof root.data === 'object' ? (root.data as Record<string, unknown>) : null;
+    const candidate =
+      root.sets ??
+      root.sbcSets ??
+      root.items ??
+      root.results ??
+      (Array.isArray(root.data) ? root.data : null) ??
+      nested?.sets ??
+      nested?.sbcSets ??
+      nested?.items ??
+      nested?.results;
+    if (Array.isArray(candidate)) {
+      rows = candidate;
+    }
+  }
+
+  const now = Date.now();
+  const parsed: SBCCommunityRating[] = [];
+
+  for (const item of rows) {
+    if (!item || typeof item !== 'object') continue;
+    const row = item as Record<string, unknown>;
+    const rawId = row.id ?? row.setId;
+    const setId = rawId !== undefined && rawId !== null ? String(rawId).trim() : '';
+    if (!setId) continue;
+
+    const name = String(row.name ?? row.title ?? '').trim() || `SBC #${setId}`;
+    const slug =
+      typeof row.slug === 'string' && row.slug.trim() ? row.slug.trim() : undefined;
+    const rawImg = row.imageId ?? row.setImageId;
+    const imageId =
+      typeof rawImg === 'string' && rawImg.trim() ? rawImg.trim() : undefined;
+
+    const rewardDefIds: number[] = [];
+    const seenDef = new Set<number>();
+    let rewardMetaScore: number | undefined;
+    const rawRewards = Array.isArray(row.rewards) ? row.rewards : [];
+    for (const rw of rawRewards) {
+      if (!rw || typeof rw !== 'object') continue;
+      const rObj = rw as Record<string, unknown>;
+      const rid = Number(rObj.resourceId ?? rObj.definitionId ?? rObj.itemId ?? 0);
+      if (Number.isFinite(rid) && rid > 0 && !seenDef.has(rid)) {
+        seenDef.add(rid);
+        rewardDefIds.push(rid);
+      }
+      const metaObj =
+        rObj.metaRating && typeof rObj.metaRating === 'object'
+          ? (rObj.metaRating as Record<string, unknown>)
+          : null;
+      const mVal = Number(
+        metaObj?.metarating ?? metaObj?.metaRating ?? (typeof rObj.metaRating === 'number' ? rObj.metaRating : 0)
+      );
+      if (Number.isFinite(mVal) && mVal > 0 && (rewardMetaScore === undefined || mVal > rewardMetaScore)) {
+        rewardMetaScore = Math.round(mVal * 10) / 10;
+      }
+    }
+
+    const upVotes = Math.max(0, Math.round(Number(row.upVotes ?? row.upvotes ?? 0) || 0));
+    const downVotes = Math.max(0, Math.round(Number(row.downVotes ?? row.downvotes ?? 0) || 0));
+    const totalVotes = upVotes + downVotes;
+    const upvotePct = totalVotes > 0 ? Math.round((upVotes / totalVotes) * 100) : 0;
+
+    const rawPs = Number(row.psPrice ?? row.consolePrice ?? 0);
+    const rawPc = Number(row.pcPrice ?? 0);
+    const psPrice = Number.isFinite(rawPs) && rawPs > 0 ? Math.round(rawPs) : null;
+    const pcPrice = Number.isFinite(rawPc) && rawPc > 0 ? Math.round(rawPc) : null;
+
+    const easySbcUrl = slug
+      ? `https://www.easysbc.io/sbc/${encodeURIComponent(slug)}/${encodeURIComponent(setId)}`
+      : 'https://www.easysbc.io/sbc';
+
+    parsed.push({
+      setId,
+      name,
+      slug,
+      imageId,
+      rewardDefIds,
+      upVotes,
+      downVotes,
+      totalVotes,
+      upvotePct,
+      psPrice,
+      pcPrice,
+      rewardMetaScore,
+      easySbcUrl,
+      source: 'easysbc',
+      updatedAt: now,
+    });
+  }
+
+  return parsed;
+}
+
+export interface SBCCommunityLookupQuery {
+  setId?: string;
+  imageId?: string;
+  rewardDefIds?: number[];
+  name?: string;
+  setName?: string;
+}
+
+interface PersistedSBCCommunityCache {
+  updatedAt: number;
+  ratings: SBCCommunityRating[];
+}
+
+export class SBCCommunityService {
+  private ratings: SBCCommunityRating[] = [];
+  private bySetId = new Map<string, SBCCommunityRating>();
+  private byImageId = new Map<string, SBCCommunityRating>();
+  private byRewardDefId = new Map<number, SBCCommunityRating>();
+  private byNameKey = new Map<string, SBCCommunityRating>();
+  private updatedAt = 0;
+  private lastError?: string;
+  private initialized = false;
+  private inFlightSync: Promise<{
+    loaded: number;
+    fromCache: boolean;
+    updatedAt: number;
+    error?: string;
+  }> | null = null;
+  private updateListeners = new Set<() => void>();
+  private fetcher: JsonFetcher;
+
+  constructor(options: { fetcher?: JsonFetcher } = {}) {
+    this.fetcher = options.fetcher ?? httpGetJson;
+  }
+
+  public onUpdate(cb: () => void): () => void {
+    this.updateListeners.add(cb);
+    return () => this.updateListeners.delete(cb);
+  }
+
+  private emitUpdate(): void {
+    for (const cb of Array.from(this.updateListeners)) {
+      try {
+        cb();
+      } catch {
+        // ignore listener errors
+      }
+    }
+  }
+
+  public init(): void {
+    if (this.initialized) return;
+    this.initialized = true;
+    const raw = safeLocalStorageGet(SBC_COMMUNITY_LS_KEY);
+    if (!raw) return;
+    try {
+      const parsed = JSON.parse(raw) as PersistedSBCCommunityCache;
+      if (
+        parsed &&
+        typeof parsed.updatedAt === 'number' &&
+        Array.isArray(parsed.ratings) &&
+        Date.now() - parsed.updatedAt <= SBC_COMMUNITY_STALE_MAX_MS
+      ) {
+        this.rebuildIndexes(parsed.ratings, parsed.updatedAt);
+      }
+    } catch {
+      // ignore corrupt cache
+    }
+  }
+
+  private rebuildIndexes(list: SBCCommunityRating[], updatedAt: number): void {
+    this.ratings = list.slice();
+    this.bySetId.clear();
+    this.byImageId.clear();
+    this.byRewardDefId.clear();
+    this.byNameKey.clear();
+    this.updatedAt = updatedAt;
+
+    for (const r of this.ratings) {
+      if (r.setId) this.bySetId.set(String(r.setId).trim(), r);
+      if (r.imageId) this.byImageId.set(r.imageId.trim(), r);
+      for (const defId of r.rewardDefIds || []) {
+        if (defId > 0 && !this.byRewardDefId.has(defId)) {
+          this.byRewardDefId.set(defId, r);
+        }
+      }
+      const nameKey = normalizeSbcMatchKey(r.name);
+      if (nameKey && !this.byNameKey.has(nameKey)) {
+        this.byNameKey.set(nameKey, r);
+      }
+      if (r.slug) {
+        const slugKey = normalizeSbcMatchKey(r.slug.replace(/-/g, ' '));
+        if (slugKey && !this.byNameKey.has(slugKey)) {
+          this.byNameKey.set(slugKey, r);
+        }
+      }
+    }
+  }
+
+  /**
+   * Directly populates community ratings (used by unit tests, Sandbox preview, and sync).
+   */
+  public setRatings(
+    ratings: SBCCommunityRating[],
+    updatedAt = Date.now(),
+    persist = false
+  ): void {
+    this.rebuildIndexes(ratings, updatedAt);
+    this.lastError = undefined;
+    if (persist) {
+      const payload: PersistedSBCCommunityCache = {
+        updatedAt,
+        ratings: this.ratings,
+      };
+      safeLocalStorageSet(SBC_COMMUNITY_LS_KEY, JSON.stringify(payload));
+    }
+    this.emitUpdate();
+  }
+
+  /**
+   * Fetches all active FC 27 SBC community ratings from EasySBC in ONE unauthenticated GET
+   * request (15-min localStorage + memory cache).
+   */
+  public async syncFromEasySBC(forceRefresh = false): Promise<{
+    loaded: number;
+    fromCache: boolean;
+    updatedAt: number;
+    error?: string;
+  }> {
+    this.init();
+
+    if (
+      !forceRefresh &&
+      this.ratings.length > 0 &&
+      Date.now() - this.updatedAt < SBC_COMMUNITY_TTL_MS
+    ) {
+      return {
+        loaded: this.ratings.length,
+        fromCache: true,
+        updatedAt: this.updatedAt,
+      };
+    }
+
+    if (this.inFlightSync && !forceRefresh) {
+      return this.inFlightSync;
+    }
+
+    const run = (async () => {
+      const urls = [
+        `${EASYSBC_API_PRIMARY}/sbc-sets?page=1&limit=100`,
+        `${EASYSBC_API_FALLBACK}/sbc-sets?page=1&limit=100`,
+      ];
+      try {
+        for (const url of urls) {
+          const payload = await this.fetcher<unknown>(url, 8000, EASYSBC_HEADERS);
+          const parsed = parseEasySBCSbcSetsResponse(payload);
+          if (parsed.length > 0) {
+            const now = Date.now();
+            this.setRatings(parsed, now, true);
+            return {
+              loaded: parsed.length,
+              fromCache: false,
+              updatedAt: now,
+            };
+          }
+        }
+        this.lastError = '未能讀取 EasySBC SBC 社群評分（請確認擴充套件已允許連線 api-fc27.easysbc.io）';
+        this.emitUpdate();
+        return {
+          loaded: this.ratings.length,
+          fromCache: false,
+          updatedAt: this.updatedAt,
+          error: this.lastError,
+        };
+      } catch (err) {
+        this.lastError = String(err);
+        this.emitUpdate();
+        return {
+          loaded: this.ratings.length,
+          fromCache: false,
+          updatedAt: this.updatedAt,
+          error: this.lastError,
+        };
+      }
+    })();
+
+    this.inFlightSync = run;
+    try {
+      return await run;
+    } finally {
+      if (this.inFlightSync === run) {
+        this.inFlightSync = null;
+      }
+    }
+  }
+
+  /**
+   * 4-tier language-independent lookup (works identically in zh-HK / zh-TW / EN Web App):
+   * 1. Exact EA SBC Set ID
+   * 2. Exact EA SBC Image ID
+   * 3. Exact reward player definitionId / resourceId
+   * 4. Normalized English/localized name or slug fallback
+   */
+  public lookup(query: SBCCommunityLookupQuery): SBCCommunityRating | null {
+    if (this.ratings.length === 0) return null;
+
+    if (query.setId) {
+      const hit = this.bySetId.get(String(query.setId).trim());
+      if (hit) return hit;
+    }
+
+    if (query.imageId) {
+      const hit = this.byImageId.get(query.imageId.trim());
+      if (hit) return hit;
+    }
+
+    if (Array.isArray(query.rewardDefIds)) {
+      for (const defId of query.rewardDefIds) {
+        if (defId > 0) {
+          const hit = this.byRewardDefId.get(defId);
+          if (hit) return hit;
+        }
+      }
+    }
+
+    const candidates = [query.setName, query.name].filter(
+      (s): s is string => typeof s === 'string' && s.trim().length > 0
+    );
+    for (const text of candidates) {
+      const key = normalizeSbcMatchKey(text);
+      if (!key) continue;
+      const exact = this.byNameKey.get(key);
+      if (exact) return exact;
+    }
+
+    // Gentle substring fallback for long English titles (e.g. "Premier League POTM Saka" <-> "POTM Saka")
+    for (const text of candidates) {
+      const key = normalizeSbcMatchKey(text);
+      if (key.length < 6) continue;
+      let best: SBCCommunityRating | null = null;
+      let bestLen = 0;
+      for (const r of this.ratings) {
+        const rk = normalizeSbcMatchKey(r.name);
+        if (rk.length < 6) continue;
+        if (key.includes(rk) || rk.includes(key)) {
+          const overlap = Math.min(key.length, rk.length);
+          if (overlap > bestLen) {
+            bestLen = overlap;
+            best = r;
+          }
+        }
+      }
+      if (best) return best;
+    }
+
+    return null;
+  }
+
+  public getStats(): {
+    count: number;
+    updatedAt: number;
+    syncing: boolean;
+    lastError?: string;
+  } {
+    return {
+      count: this.ratings.length,
+      updatedAt: this.updatedAt,
+      syncing: Boolean(this.inFlightSync),
+      lastError: this.lastError,
+    };
+  }
 }
 
 /**
@@ -497,6 +911,23 @@ function formatExpiryFlag(endTime?: number): string | null {
   return null;
 }
 
+function getCommunityMarketPrice(
+  rating: SBCCommunityRating | null | undefined,
+  platform: 'console' | 'pc' = 'console'
+): number | null {
+  if (!rating) return null;
+  const preferred = platform === 'pc' ? rating.pcPrice : rating.psPrice;
+  const fallback = platform === 'pc' ? rating.psPrice : rating.pcPrice;
+  if (preferred && preferred > 0) return preferred;
+  if (fallback && fallback > 0) return fallback;
+  return null;
+}
+
+export interface SBCEvaluationOptions {
+  communityRating?: SBCCommunityRating | null;
+  platform?: 'console' | 'pc';
+}
+
 /**
  * Evaluates an open SBC Challenge (both before and after solving with the user's club/storage).
  */
@@ -505,17 +936,23 @@ export function evaluateSBCChallengeValue(
   solved?: {
     traditional?: TraditionalSolveResult | null;
     streamlined?: StreamlinedSolveResult | null;
-  }
+  },
+  options?: SBCEvaluationOptions
 ): SBCValueAssessment {
   const combinedName = [challenge.setName, challenge.name, challenge.description]
     .filter(Boolean)
     .join(' ');
   const links = getSBCExternalLinks(challenge.setName || challenge.name);
+  const communityRating = options?.communityRating ?? null;
+  const platform = options?.platform ?? 'console';
+  const communityPrice = getCommunityMarketPrice(communityRating, platform);
   const requiresTotw =
     challenge.kind === 'traditional' ? challengeRequiresTotw(challenge.constraints) : false;
 
   const baselineMarketCost = estimateChallengeMarketCost(challenge);
-  let estimatedMarketCost = baselineMarketCost;
+  const multiSegmentCount = Math.max(1, challenge.challengesCount ?? 1);
+  let estimatedMarketCost =
+    communityPrice && multiSegmentCount <= 1 ? communityPrice : baselineMarketCost;
   let personalCashCost: number | null = null;
   let untradeableCoveragePct: number | null = null;
   let storageOrDupUsed = 0;
@@ -549,11 +986,10 @@ export function evaluateSBCChallengeValue(
   }
 
   const rewardInfo = summarizeAwards(challenge.awards, combinedName);
-  const multiSegmentCount = Math.max(1, challenge.challengesCount ?? 1);
-  // If parent set has multiple squads and award is the overall set reward, scale cost context transparently
+  // If parent set has multiple squads and award is the overall set reward, prefer live EasySBC set cost
   const effectiveComparisonCost =
     multiSegmentCount > 1 && (rewardInfo.metaTier || rewardInfo.hasGroupReward)
-      ? estimatedMarketCost * multiSegmentCount
+      ? communityPrice ?? estimatedMarketCost * multiSegmentCount
       : estimatedMarketCost;
 
   const roiRatio =
@@ -564,6 +1000,11 @@ export function evaluateSBCChallengeValue(
   const flags: string[] = [];
   const reasons: string[] = [];
 
+  if (communityRating && communityRating.totalVotes > 0) {
+    flags.push(
+      `${communityRating.upvotePct >= 50 ? '👍' : '👎'} 社群 ${communityRating.upvotePct}% (${communityRating.totalVotes}票)`
+    );
+  }
   if (personalCashCost === 0 && untradeableCoveragePct === 100) {
     flags.push('💰 0金幣可做');
   }
@@ -632,11 +1073,15 @@ export function evaluateSBCChallengeValue(
     } else if (requiresTotw && estimatedMarketCost >= 18_000) {
       verdict = 'situational';
       score = 48;
-      reasons.push('需要交 TOTW 週黑卡，建議先喺 FUT.GG / FUTBIN 核對社群評價');
+      reasons.push('需要交 TOTW 週黑卡，建議先喺 EasySBC / FUT.GG 核對社群評價');
     } else {
       verdict = 'situational';
       score = 55;
-      reasons.push('未能由 EA 獎勵文字直接估算精確回報，可一鍵查 FUT.GG / FUTBIN 社群讚好率');
+      reasons.push(
+        communityRating && communityRating.totalVotes > 0
+          ? 'EA 獎勵未能直接折算金幣，已整合 EasySBC 實時社群投票作參考'
+          : '未能由 EA 獎勵文字直接估算精確回報，可一鍵查 EasySBC / FUT.GG 社群讚好率'
+      );
     }
   }
 
@@ -670,6 +1115,33 @@ export function evaluateSBCChallengeValue(
     reasons.push(`獎勵球員 Meta 僅 ${rewardInfo.metaTier} 級，主要當高分肥料或情懷收藏`);
   }
 
+  // Gentle live community consensus calibration (EasySBC upvotes/downvotes)
+  if (communityRating && communityRating.totalVotes > 0) {
+    reasons.unshift(
+      `EasySBC 社群評分：${communityRating.upvotePct >= 50 ? '👍' : '👎'} ${
+        communityRating.upvotePct
+      }% 好評（${communityRating.upVotes} 讚 / ${communityRating.downVotes} 踩${
+        communityPrice ? ` · 市價約 ${formatCompactPrice(communityPrice)}` : ''
+      }）`
+    );
+    if (communityRating.totalVotes >= 20) {
+      if (communityRating.upvotePct >= 82) {
+        score = Math.min(98, score + 8);
+        if (verdict === 'situational') verdict = 'worth_it';
+      } else if (communityRating.upvotePct >= 68) {
+        score = Math.min(96, score + 4);
+      } else if (communityRating.upvotePct <= 30) {
+        score = Math.max(15, score - 10);
+        if (personalCashCost !== 0) {
+          if (verdict === 'worth_it') verdict = 'situational';
+          else if (verdict === 'situational' && roiRatio === null) verdict = 'skip';
+        }
+      } else if (communityRating.upvotePct <= 45) {
+        score = Math.max(20, score - 5);
+      }
+    }
+  }
+
   const meta = VERDICT_META[verdict];
   return {
     verdict,
@@ -687,7 +1159,9 @@ export function evaluateSBCChallengeValue(
     requiresTotw,
     isLottery: rewardInfo.isLottery,
     flags,
-    reasons: reasons.slice(0, 4),
+    reasons: reasons.slice(0, 5),
+    communityRating,
+    easySbcUrl: communityRating?.easySbcUrl ?? 'https://www.easysbc.io/sbc',
     futGgUrl: links.futGgUrl,
     futbinUrl: links.futbinUrl,
   };
@@ -697,14 +1171,20 @@ export function evaluateSBCChallengeValue(
  * Lightweight evaluator for EA SBC Hub Set Tiles (`UTSBCSetTileView`) where full per-squad
  * constraints may not be loaded yet. Produces a compact badge & hover tooltip instantly.
  */
-export function evaluateSBCSetTileValue(setSummary: SBCSetSummary): SBCValueAssessment {
+export function evaluateSBCSetTileValue(
+  setSummary: SBCSetSummary,
+  options?: SBCEvaluationOptions
+): SBCValueAssessment {
   const combinedText = [setSummary.name, setSummary.description].filter(Boolean).join(' ');
   const links = getSBCExternalLinks(setSummary.name);
+  const communityRating = options?.communityRating ?? null;
+  const platform = options?.platform ?? 'console';
+  const communityPrice = getCommunityMarketPrice(communityRating, platform);
   const rewardInfo = summarizeAwards(setSummary.awards, combinedText);
   const requiresTotw = Boolean(setSummary.requiresTotw);
 
-  // Estimate baseline set cost when exact challenge constraints aren't loaded on the hub yet
-  let estimatedMarketCost: number | null = setSummary.estimatedTotalCost ?? null;
+  // Prefer live EasySBC SBC market cost when available; fallback to EA metadata or heuristics
+  let estimatedMarketCost: number | null = communityPrice ?? setSummary.estimatedTotalCost ?? null;
   if (estimatedMarketCost === null) {
     if (/daily\s*(bronze|silver)\s*upgrade|每日(銅|銀)卡升級/i.test(combinedText)) {
       estimatedMarketCost = 400;
@@ -732,6 +1212,11 @@ export function evaluateSBCSetTileValue(setSummary: SBCSetSummary): SBCValueAsse
   const reasons: string[] = [];
   const flags: string[] = [];
 
+  if (communityRating && communityRating.totalVotes > 0) {
+    flags.push(
+      `${communityRating.upvotePct >= 50 ? '👍' : '👎'} 社群 ${communityRating.upvotePct}% (${communityRating.totalVotes}票)`
+    );
+  }
   if (requiresTotw) flags.push('⚠️ 需 TOTW');
   if (setSummary.repeatable) flags.push('♻️ 可重複');
   if (setSummary.challengesCount > 1) flags.push(`${setSummary.challengesCount} 關`);
@@ -763,7 +1248,7 @@ export function evaluateSBCSetTileValue(setSummary: SBCSetSummary): SBCValueAsse
     } else {
       verdict = 'skip';
       score = 34;
-      reasons.push('預估造價偏高，建議入去睇實際要求或查 FUT.GG / FUTBIN');
+      reasons.push('預估造價偏高，建議入去睇實際要求或查 EasySBC / FUT.GG');
     }
   } else if (rewardInfo.metaTier === 'S' || rewardInfo.metaTier === 'A') {
     verdict = 'worth_it';
@@ -775,6 +1260,30 @@ export function evaluateSBCSetTileValue(setSummary: SBCSetSummary): SBCValueAsse
     reasons.push(`獎勵球員 Meta 僅 ${rewardInfo.metaTier} 級，建議入內對比成本`);
   } else {
     reasons.push('點入挑戰頁可即時計算你用倉庫／不可交易卡嘅實付成本');
+  }
+
+  if (communityRating && communityRating.totalVotes > 0) {
+    reasons.unshift(
+      `EasySBC 社群評分：${communityRating.upvotePct >= 50 ? '👍' : '👎'} ${
+        communityRating.upvotePct
+      }% 好評（${communityRating.upVotes} 讚 / ${communityRating.downVotes} 踩${
+        communityPrice ? ` · 市價約 ${formatCompactPrice(communityPrice)}` : ''
+      }）`
+    );
+    if (communityRating.totalVotes >= 20) {
+      if (communityRating.upvotePct >= 82) {
+        score = Math.min(98, score + 8);
+        if (verdict === 'situational') verdict = 'worth_it';
+      } else if (communityRating.upvotePct >= 68) {
+        score = Math.min(96, score + 4);
+      } else if (communityRating.upvotePct <= 30) {
+        score = Math.max(15, score - 10);
+        if (verdict === 'worth_it') verdict = 'situational';
+        else if (verdict === 'situational' && roiRatio === null) verdict = 'skip';
+      } else if (communityRating.upvotePct <= 45) {
+        score = Math.max(20, score - 5);
+      }
+    }
   }
 
   const meta = VERDICT_META[verdict];
@@ -794,7 +1303,9 @@ export function evaluateSBCSetTileValue(setSummary: SBCSetSummary): SBCValueAsse
     requiresTotw,
     isLottery: rewardInfo.isLottery,
     flags,
-    reasons,
+    reasons: reasons.slice(0, 5),
+    communityRating,
+    easySbcUrl: communityRating?.easySbcUrl ?? 'https://www.easysbc.io/sbc',
     futGgUrl: links.futGgUrl,
     futbinUrl: links.futbinUrl,
   };

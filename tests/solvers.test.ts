@@ -18,12 +18,15 @@ import {
   computeMetaBadge,
   decodeFutggDeltaIds,
   formatCompactPrice,
+  formatPlayablePositions,
   getNonCommonRarityBadge,
+  getPlayablePositions,
   isNonCommonCard,
   MetaRatingService,
   parseEasySBCPlayerResponse,
   PriceService,
 } from '../src/core/cardEnhancer.ts';
+import { normalizePositionCode } from '../src/core/eaMath.ts';
 import {
   analyzeFodderInventory,
   isCommonGoldSilverBronze,
@@ -51,6 +54,8 @@ import {
   estimatePlayerRewardBenchmark,
   evaluateSBCChallengeValue,
   evaluateSBCSetTileValue,
+  parseEasySBCSbcSetsResponse,
+  SBCCommunityService,
 } from '../src/core/sbcValueAnalyzer.ts';
 import { applyTemplate, PRESET_TEMPLATES } from '../src/core/templateEngine.ts';
 import {
@@ -3003,6 +3008,197 @@ test('v1.4.4 Zero-network snapshots, redeem/swapDuplicate Club safety, SBC rewar
     else (globalThis as Record<string, unknown>).window = origWindow;
   }
 });
+
+test('v1.5.0 Playable positions: normalizePositionCode numeric IDs, normalizeEAItem multi-source harvesting, and getPlayablePositions formatting', () => {
+  // Numeric EA position IDs & stringified numbers canonicalize cleanly
+  assert.equal(normalizePositionCode(0), 'GK');
+  assert.equal(normalizePositionCode(4), 'CB');
+  assert.equal(normalizePositionCode(6), 'CB');
+  assert.equal(normalizePositionCode(15), 'CM');
+  assert.equal(normalizePositionCode('25'), 'ST');
+  assert.equal(normalizePositionCode('27'), 'LW');
+  assert.equal(normalizePositionCode('rw'), 'RW');
+
+  const origWindow = (globalThis as Record<string, unknown>).window;
+  (globalThis as Record<string, unknown>).window = {};
+  try {
+    // normalizeEAItem harvests possiblePositions across EA properties + getPossiblePositions() + _staticData, deduped with primary first
+    const item = normalizeEAItem({
+      id: 88101,
+      definitionId: 231747,
+      rating: 91,
+      preferredPosition: 'ST',
+      possiblePositions: ['LW', 23, 'BRICK'], // 23 -> RW
+      getPossiblePositions: () => ['ST', 'LM', '27'], // 27 -> LW (duplicate)
+      alternatePositions: ['CF'],
+      _staticData: {
+        name: 'K. Mbappé',
+        possiblePositions: ['RW', 'LW'],
+      },
+      isPlayer: () => true,
+    });
+    assert.ok(item);
+    assert.equal(item.preferredPosition, 'ST');
+    assert.deepEqual(item.possiblePositions, ['ST', 'LW', 'RW', 'LM', 'CF']);
+
+    const parsed = getPlayablePositions(item);
+    assert.equal(parsed.primary, 'ST');
+    assert.deepEqual(parsed.alternates, ['LW', 'RW', 'LM', 'CF']);
+    assert.equal(formatPlayablePositions(item), 'ST / LW / RW / LM / CF');
+  } finally {
+    if (origWindow === undefined) delete (globalThis as Record<string, unknown>).window;
+    else (globalThis as Record<string, unknown>).window = origWindow;
+  }
+
+  // Single-position card (GK) has empty alternates
+  const gkPos = getPlayablePositions({ preferredPosition: 'GK', possiblePositions: ['GK'] });
+  assert.deepEqual(gkPos, { primary: 'GK', alternates: [], all: ['GK'] });
+  assert.equal(formatPlayablePositions({ preferredPosition: 'GK', possiblePositions: ['GK'] }), 'GK');
+});
+
+test('v1.5.0 EasySBC SBC Community Ratings: parser, 15-min cache, 4-tier language-independent lookup, and verdict calibration', async () => {
+  // 1. Live EasySBC /sbc-sets?page=1&limit=100 top-level array payload
+  const liveArrayPayload = [
+    {
+      id: 335,
+      name: 'Thierno Barry',
+      slug: 'thierno-barry',
+      imageId: '1000179-abfe5148-ad7c',
+      pcPrice: 21500,
+      psPrice: 19200,
+      upVotes: 45,
+      downVotes: 124,
+      rewards: [
+        { type: 'player', resourceId: 117716807, metaRating: { metarating: 81.13 } },
+      ],
+    },
+    {
+      id: 410,
+      name: '84+ x5 Upgrade',
+      slug: '84-x5-upgrade',
+      imageId: '1000222-upgrade-84x5',
+      pcPrice: 29000,
+      psPrice: 26500,
+      upVotes: 340,
+      downVotes: 40,
+      rewards: [{ type: 'pack', resourceId: 0 }],
+    },
+  ];
+
+  const parsed = parseEasySBCSbcSetsResponse(liveArrayPayload);
+  assert.equal(parsed.length, 2);
+  assert.equal(parsed[0].setId, '335');
+  assert.equal(parsed[0].upvotePct, 27); // 45 / 169 = 26.6% -> 27
+  assert.equal(parsed[0].totalVotes, 169);
+  assert.equal(parsed[0].psPrice, 19200);
+  assert.equal(parsed[0].pcPrice, 21500);
+  assert.deepEqual(parsed[0].rewardDefIds, [117716807]);
+  assert.equal(parsed[0].rewardMetaScore, 81.1);
+  assert.equal(parsed[0].easySbcUrl, 'https://www.easysbc.io/sbc/thierno-barry/335');
+
+  // Also supports wrapped `{ sets: [...] }` payload cleanly
+  const wrapped = parseEasySBCSbcSetsResponse({ sets: [liveArrayPayload[1]] });
+  assert.equal(wrapped.length, 1);
+  assert.equal(wrapped[0].upvotePct, 89);
+
+  // 2. SBCCommunityService fetches once with ?page=1&limit=100, caches 15 min, supports force refresh
+  let fetchCalls = 0;
+  let lastUrl = '';
+  const service = new SBCCommunityService({
+    fetcher: async <T>(url: string): Promise<T | null> => {
+      fetchCalls += 1;
+      lastUrl = url;
+      return liveArrayPayload as unknown as T;
+    },
+  });
+
+  const sync1 = await service.syncFromEasySBC(false);
+  assert.equal(sync1.loaded, 2);
+  assert.equal(sync1.fromCache, false);
+  assert.equal(fetchCalls, 1);
+  assert.ok(lastUrl.includes('/sbc-sets?page=1&limit=100'), `Expected page=1&limit=100 in URL, got ${lastUrl}`);
+
+  const sync2 = await service.syncFromEasySBC(false);
+  assert.equal(sync2.fromCache, true);
+  assert.equal(fetchCalls, 1, 'Second sync within 15 min must hit memory cache');
+
+  const syncForce = await service.syncFromEasySBC(true);
+  assert.equal(syncForce.fromCache, false);
+  assert.equal(fetchCalls, 2);
+
+  // 3. 4-tier language-independent matching (works in Traditional Chinese Web App!)
+  const bySetId = service.lookup({ setId: '335', name: '冬日野卡 蒂爾諾·巴里' });
+  assert.equal(bySetId?.setId, '335');
+
+  const byImageId = service.lookup({ imageId: '1000179-abfe5148-ad7c', name: '中文譯名完全不同' });
+  assert.equal(byImageId?.setId, '335');
+
+  const byRewardDefId = service.lookup({ rewardDefIds: [117716807], name: '完全不同中文名' });
+  assert.equal(byRewardDefId?.setId, '335');
+
+  const byName = service.lookup({ setName: '84+ x5 Upgrade' });
+  assert.equal(byName?.setId, '410');
+
+  // 4. normalizeEASBCSet extracts setImageId / imageId
+  const normalizedSet = normalizeEASBCSet(
+    {
+      id: 335,
+      name: '冬日野卡 巴里',
+      setImageId: '1000179-abfe5148-ad7c',
+      challengesCount: 1,
+      challengesCompletedCount: 0,
+      repeatable: false,
+    },
+    {}
+  );
+  assert.equal(normalizedSet.id, '335');
+  assert.equal(normalizedSet.imageId, '1000179-abfe5148-ad7c');
+
+  // 5. Evaluator integration: live PS5/PC market price + community upvote/downvote flags & gentle calibration
+  const tileHigh = evaluateSBCSetTileValue(
+    {
+      id: '410',
+      name: '84+ x5 Upgrade',
+      challengesCount: 1,
+      challengesCompletedCount: 0,
+      repeatable: true,
+      timesCompleted: 0,
+      isCompleted: false,
+      awards: [],
+    },
+    { communityRating: byName, platform: 'pc' }
+  );
+  assert.equal(tileHigh.estimatedMarketCost, 29000, 'Must prefer live EasySBC PC price when platform=pc');
+  assert.equal(tileHigh.communityRating?.upvotePct, 89);
+  assert.equal(tileHigh.easySbcUrl, 'https://www.easysbc.io/sbc/84-x5-upgrade/410');
+  assert.ok(tileHigh.flags.some((f) => f.includes('89%')));
+  assert.ok(tileHigh.reasons[0].includes('340 讚 / 40 踩'));
+
+  const chLow: TraditionalSBCChallenge = {
+    kind: 'traditional',
+    id: 'ch-335',
+    setId: '335',
+    name: 'Thierno Barry',
+    formationName: '4-4-2',
+    formation: ['GK', 'LB', 'CB', 'CB', 'RB', 'LM', 'CM', 'CM', 'RM', 'ST', 'ST'],
+    brickIndices: [],
+    existingPlayers: new Array(11).fill(null),
+    constraints: [{ requirementKey: 'TEAM_RATING', scope: 'GREATER', count: 0, eligibilityValues: [83] }],
+  };
+  const evalWithoutComm = evaluateSBCChallengeValue(chLow);
+  const evalWithLowComm = evaluateSBCChallengeValue(chLow, undefined, {
+    communityRating: bySetId,
+    platform: 'console',
+  });
+  assert.equal(evalWithLowComm.estimatedMarketCost, 19200, 'Must prefer live EasySBC PS5 price on console');
+  assert.ok(
+    evalWithLowComm.score < evalWithoutComm.score,
+    `27% community rating should lower score (${evalWithLowComm.score} < ${evalWithoutComm.score})`
+  );
+  assert.equal(evalWithLowComm.verdict, 'skip');
+  assert.ok(evalWithLowComm.flags.some((f) => f.includes('27%')));
+});
+
 
 
 

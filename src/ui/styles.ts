@@ -991,6 +991,9 @@ export const PLUGIN_CSS = `
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 6px;
 }
+.fc27e-ext-links.has-3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
 .fc27e-ext-link {
   display: inline-flex;
   align-items: center;
@@ -1010,5 +1013,119 @@ export const PLUGIN_CSS = `
   background: rgba(14, 165, 233, 0.22);
   border-color: rgba(56, 189, 248, 0.75);
   color: #fff;
+}
+
+/* ─── Card Overlay Playable Positions Stack (v1.5.0) ───────────────────────── */
+.fc27e-pos-stack {
+  position: absolute;
+  top: 28px;
+  right: 3px;
+  z-index: 5;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 2px;
+  pointer-events: auto;
+  cursor: help;
+}
+.fc27e-pos-chip {
+  display: inline-block;
+  padding: 0 3.5px;
+  border-radius: 3px;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-size: 8.5px;
+  font-weight: 800;
+  line-height: 12px;
+  letter-spacing: 0.02em;
+  background: rgba(15, 23, 42, 0.9);
+  color: #e2e8f0;
+  border: 1px solid rgba(148, 163, 184, 0.5);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.55);
+  white-space: nowrap;
+}
+.fc27e-pos-chip.is-primary {
+  background: rgba(2, 132, 199, 0.94);
+  color: #f0f9ff;
+  border-color: rgba(125, 211, 252, 0.85);
+}
+.fc27e-pos-chip.is-more {
+  background: rgba(51, 65, 85, 0.94);
+  color: #fde68a;
+  border-color: rgba(251, 191, 36, 0.65);
+}
+.fc27e-pos-inline {
+  font-size: 10px;
+  font-weight: 700;
+  color: #7dd3fc;
+  margin-left: 3px;
+}
+
+/* ─── SBC Community Rating Pill & Verdict Bar (v1.5.0) ─────────────────────── */
+.fc27e-sbc-comm-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 800;
+  line-height: 15px;
+  font-variant-numeric: tabular-nums;
+  border: 1px solid rgba(255, 255, 255, 0.25);
+}
+.fc27e-sbc-comm-pill.is-high {
+  background: rgba(6, 78, 59, 0.95);
+  color: #6ee7b7;
+  border-color: rgba(52, 211, 153, 0.72);
+}
+.fc27e-sbc-comm-pill.is-mid {
+  background: rgba(120, 53, 15, 0.95);
+  color: #fde68a;
+  border-color: rgba(251, 191, 36, 0.68);
+}
+.fc27e-sbc-comm-pill.is-low {
+  background: rgba(127, 29, 29, 0.95);
+  color: #fecaca;
+  border-color: rgba(248, 113, 113, 0.72);
+}
+
+.fc27e-comm-box {
+  margin-bottom: 7px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: #0b1120;
+  border: 1px solid rgba(148, 163, 184, 0.2);
+}
+.fc27e-comm-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  margin-bottom: 5px;
+}
+.fc27e-comm-pct {
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+}
+.fc27e-comm-pct.is-high { color: #34d399; }
+.fc27e-comm-pct.is-mid { color: #fbbf24; }
+.fc27e-comm-pct.is-low { color: #f87171; }
+.fc27e-comm-votes {
+  font-size: 10px;
+  color: #94a3b8;
+  font-variant-numeric: tabular-nums;
+}
+.fc27e-comm-bar-track {
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(239, 68, 68, 0.45);
+  overflow: hidden;
+}
+.fc27e-comm-bar-up {
+  height: 100%;
+  border-radius: 999px 0 0 999px;
+  background: linear-gradient(90deg, #059669, #34d399);
+  transition: width 0.25s ease;
 }
 `;

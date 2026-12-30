@@ -2,6 +2,7 @@ import {
   computeMetaBadge,
   decorateCardElement,
   formatCompactPrice,
+  formatPlayablePositions,
   getNonCommonRarityBadge,
   type MetaRatingService,
   type PriceService,
@@ -33,6 +34,8 @@ import {
 import {
   evaluateSBCChallengeValue,
   evaluateSBCSetTileValue,
+  extractRewardDefIds,
+  type SBCCommunityService,
 } from '../core/sbcValueAnalyzer';
 import { applyTemplate, type TemplateStore } from '../core/templateEngine';
 import {
@@ -103,6 +106,7 @@ export interface AppUIDeps {
   lockManager: LockManager;
   priceService: PriceService;
   metaRatingService?: MetaRatingService;
+  sbcCommunityService?: SBCCommunityService;
   templateStore: TemplateStore;
   actionQueue: ActionQueue;
   settings: PluginSettings;
@@ -149,6 +153,7 @@ export class AppUI {
   private unsubscribeLock: (() => void) | null = null;
   private unsubscribePrices: (() => void) | null = null;
   private unsubscribeMeta: (() => void) | null = null;
+  private unsubscribeSbcCommunity: (() => void) | null = null;
   private decoratedCards = new WeakMap<HTMLElement, NormalizedPlayerItem>();
   private decoratedSbcTiles = new WeakMap<HTMLElement, SBCSetSummary>();
   private fodderRarityFilter: FodderRarityFilter = 'standard_gsb';
@@ -281,6 +286,20 @@ export class AppUI {
         this.updateExternalDataStatsDom();
       }) ?? null;
 
+    this.unsubscribeSbcCommunity =
+      this.deps.sbcCommunityService?.onUpdate(() => {
+        this.redecorateVisibleCards();
+        this.updateExternalDataStatsDom();
+        if (this.isOpen && this.activeTab === 'sbc') {
+          const activeEl = document.activeElement as HTMLElement | null;
+          const editingInput =
+            activeEl && (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA');
+          if (!editingInput) {
+            void this.renderDrawer();
+          }
+        }
+      }) ?? null;
+
     this.keyHandler = (e: KeyboardEvent) => {
       if (!this.deps.settings.enableKeyboardShortcuts) return;
       if (!e.altKey) return;
@@ -357,6 +376,8 @@ export class AppUI {
     this.unsubscribePrices = null;
     this.unsubscribeMeta?.();
     this.unsubscribeMeta = null;
+    this.unsubscribeSbcCommunity?.();
+    this.unsubscribeSbcCommunity = null;
     this.fab = null;
     this.drawer = null;
   }
@@ -965,6 +986,11 @@ export class AppUI {
       pendingCount: 0,
       draining: false,
     };
+    const commStats = this.deps.sbcCommunityService?.getStats() ?? {
+      count: 0,
+      updatedAt: 0,
+      syncing: false,
+    };
     const r2AgeMin =
       r2Stats.updatedAt > 0
         ? Math.max(0, Math.round((Date.now() - r2Stats.updatedAt) / 60_000))
@@ -979,7 +1005,20 @@ export class AppUI {
     const metaStatusText = `已快取 ${metaStats.cachedCount.toLocaleString()} 張（7 日有效${
       metaStats.pendingCount > 0 ? ` · 抓取中 ${metaStats.pendingCount}` : ''
     }）`;
-    return `<div>💰 FUT.GG 市價：<strong>${r2StatusText}</strong></div><div>🏅 EasySBC 評分：<strong>${metaStatusText}</strong></div>`;
+    const commAgeMin =
+      commStats.updatedAt > 0
+        ? Math.max(0, Math.round((Date.now() - commStats.updatedAt) / 60_000))
+        : null;
+    const commStatusText = commStats.syncing
+      ? '同步中...'
+      : commStats.count > 0
+      ? `已載入 ${commStats.count} 個活躍 SBC（15 分鐘快取${
+          commAgeMin !== null ? ` · ${commAgeMin === 0 ? '剛剛' : `${commAgeMin} 分鐘前`}` : ''
+        }）`
+      : commStats.lastError
+      ? '同步失敗（可手動重試）'
+      : '尚未同步';
+    return `<div>💰 FUT.GG 市價：<strong>${r2StatusText}</strong></div><div>🏅 EasySBC 球員 Meta：<strong>${metaStatusText}</strong></div><div>🗳️ EasySBC SBC 社群評分：<strong>${commStatusText}</strong></div>`;
   }
 
   private updateExternalDataStatsDom(): void {
@@ -1000,6 +1039,7 @@ export class AppUI {
       lockManager: this.deps.lockManager,
       preciousThreshold: this.deps.settings.protection.maxCardPrice,
       showBadges: this.deps.settings.showCardBadges,
+      showPositions: this.deps.settings.showCardPositions,
       allowExternalMetaFetch:
         !this.deps.bridge.isMock && this.deps.settings.autoFetchMetaRatings,
       onLockToggle: (it, locked) => {
@@ -1032,13 +1072,27 @@ export class AppUI {
       return;
     }
 
-    const assessment = evaluateSBCSetTileValue(setSummary);
+    const communityRating =
+      this.deps.sbcCommunityService?.lookup({
+        setId: setSummary.id,
+        imageId: setSummary.imageId,
+        rewardDefIds: extractRewardDefIds(setSummary.awards),
+        name: setSummary.name,
+      }) ?? null;
+    const assessment = evaluateSBCSetTileValue(setSummary, {
+      communityRating,
+      platform: this.deps.settings.pricePlatform,
+    });
     rootEl.classList.add('fc27e-sbc-tile-host');
 
     const badge = document.createElement('div');
     badge.className = `fc27e-sbc-tile-badge is-${assessment.verdict}`;
     badge.dataset.sbcVerdict = assessment.verdict;
     badge.dataset.sbcScore = String(assessment.score);
+    if (communityRating && communityRating.totalVotes > 0) {
+      badge.dataset.sbcCommunityPct = String(communityRating.upvotePct);
+      badge.dataset.sbcCommunityVotes = String(communityRating.totalVotes);
+    }
 
     const subText = assessment.requiresTotw
       ? 'TOTW'
@@ -1051,6 +1105,22 @@ export class AppUI {
     const labelSpan = document.createElement('span');
     labelSpan.textContent = assessment.badgeText;
     badge.appendChild(labelSpan);
+
+    if (communityRating && communityRating.totalVotes > 0) {
+      const tierCls =
+        communityRating.upvotePct >= 75
+          ? 'is-high'
+          : communityRating.upvotePct >= 50
+          ? 'is-mid'
+          : 'is-low';
+      const commSpan = document.createElement('span');
+      commSpan.className = `fc27e-sbc-comm-pill ${tierCls}`;
+      commSpan.dataset.commPct = String(communityRating.upvotePct);
+      commSpan.textContent = `${communityRating.upvotePct >= 50 ? '👍' : '👎'}${
+        communityRating.upvotePct
+      }%`;
+      badge.appendChild(commSpan);
+    }
 
     if (subText) {
       const subSpan = document.createElement('span');
@@ -1067,8 +1137,23 @@ export class AppUI {
           : ''
       }`,
     ];
+    if (communityRating && communityRating.totalVotes > 0) {
+      tipLines.push(
+        `EasySBC 社群評分：${communityRating.upvotePct >= 50 ? '👍' : '👎'} ${
+          communityRating.upvotePct
+        }% 好評（${communityRating.upVotes} 讚 / ${communityRating.downVotes} 踩 · 共 ${
+          communityRating.totalVotes
+        } 票）`
+      );
+    }
     if (assessment.estimatedMarketCost) {
-      tipLines.push(`預估成本：~${formatCompactPrice(assessment.estimatedMarketCost)}`);
+      tipLines.push(
+        `預估成本：~${formatCompactPrice(assessment.estimatedMarketCost)}${
+          communityRating && (communityRating.psPrice || communityRating.pcPrice)
+            ? `（EasySBC ${this.deps.settings.pricePlatform === 'pc' ? 'PC' : 'PS5'} 實時）`
+            : ''
+        }`
+      );
     }
     if (assessment.flags.length > 0) {
       tipLines.push(`標籤：${assessment.flags.join(' · ')}`);
@@ -2457,6 +2542,15 @@ export class AppUI {
       return `<span class="fc27e-row" style="gap:3px;">${rarityHtml}${utBadge}${tlBadge}${origin}</span>`;
     };
 
+    const lookupChallengeCommunity = (ch: SBCChallenge) =>
+      this.deps.sbcCommunityService?.lookup({
+        setId: ch.setId,
+        imageId: ch.setImageId,
+        rewardDefIds: extractRewardDefIds(ch.awards),
+        setName: ch.setName,
+        name: ch.name,
+      }) ?? null;
+
     const renderVerdictCardHtml = (assessment: SBCValueAssessment): string => {
       const marketStr =
         assessment.estimatedMarketCost !== null
@@ -2491,6 +2585,24 @@ export class AppUI {
           ? '球員強度'
           : '獎勵估值';
 
+      const comm = assessment.communityRating;
+      let communityBoxHtml = '';
+      if (comm && comm.totalVotes > 0) {
+        const tierCls =
+          comm.upvotePct >= 75 ? 'is-high' : comm.upvotePct >= 50 ? 'is-mid' : 'is-low';
+        const emoji = comm.upvotePct >= 50 ? '👍' : '👎';
+        communityBoxHtml = `
+          <div class="fc27e-comm-box" data-el="sbc-community-box" data-comm-pct="${comm.upvotePct}" data-comm-votes="${comm.totalVotes}">
+            <div class="fc27e-comm-head">
+              <span>🗳️ 社群評分 <span class="fc27e-comm-pct ${tierCls}">${emoji} ${comm.upvotePct}% 好評</span></span>
+              <span class="fc27e-comm-votes">${comm.upVotes}👍 / ${comm.downVotes}👎 · 共 ${comm.totalVotes} 票</span>
+            </div>
+            <div class="fc27e-comm-bar-track" title="EasySBC 實時社群投票：${comm.upVotes} 讚 / ${comm.downVotes} 踩">
+              <div class="fc27e-comm-bar-up" style="width:${Math.max(0, Math.min(100, comm.upvotePct))}%"></div>
+            </div>
+          </div>`;
+      }
+
       const flagsHtml =
         assessment.flags.length > 0
           ? `<div class="fc27e-verdict-flags">${assessment.flags
@@ -2505,6 +2617,8 @@ export class AppUI {
               .join('')}</ul>`
           : '';
 
+      const easySbcUrl = assessment.easySbcUrl || 'https://www.easysbc.io/sbc';
+
       return `
         <div class="fc27e-card fc27e-verdict-card is-${assessment.verdict}" data-el="sbc-verdict-card" data-verdict="${assessment.verdict}">
           <div class="fc27e-verdict-head">
@@ -2514,6 +2628,7 @@ export class AppUI {
             </div>
             <span class="fc27e-verdict-score" data-el="verdict-score">${assessment.score}/100</span>
           </div>
+          ${communityBoxHtml}
           <div class="fc27e-verdict-metrics">
             <div class="fc27e-stat"><div class="fc27e-stat-val">${marketStr}</div><div class="fc27e-stat-lbl">預估市價</div></div>
             <div class="fc27e-stat">${cashValHtml}${cashLblHtml}</div>
@@ -2522,9 +2637,10 @@ export class AppUI {
           <div class="fc27e-verdict-reward">🎁 <strong>獎勵：</strong>${esc(assessment.rewardSummary)}</div>
           ${flagsHtml}
           ${reasonsHtml}
-          <div class="fc27e-ext-links">
-            <a class="fc27e-ext-link" href="${esc(assessment.futGgUrl)}" target="_blank" rel="noopener noreferrer" data-ext-link="futgg">🌐 FUT.GG 查評價</a>
-            <a class="fc27e-ext-link" href="${esc(assessment.futbinUrl)}" target="_blank" rel="noopener noreferrer" data-ext-link="futbin">📊 FUTBIN 查讚好率</a>
+          <div class="fc27e-ext-links has-3">
+            <a class="fc27e-ext-link" href="${esc(easySbcUrl)}" target="_blank" rel="noopener noreferrer" data-ext-link="easysbc">⚡ EasySBC</a>
+            <a class="fc27e-ext-link" href="${esc(assessment.futGgUrl)}" target="_blank" rel="noopener noreferrer" data-ext-link="futgg">🌐 FUT.GG</a>
+            <a class="fc27e-ext-link" href="${esc(assessment.futbinUrl)}" target="_blank" rel="noopener noreferrer" data-ext-link="futbin">📊 FUTBIN</a>
           </div>
         </div>`;
     };
@@ -2534,7 +2650,14 @@ export class AppUI {
       const ev = this.lastTradResult?.evaluation;
       const activePlan = this.tradPlans.find((p) => p.id === this.selectedPlanId);
       const tradVerdictHtml = renderVerdictCardHtml(
-        evaluateSBCChallengeValue(trad, { traditional: this.lastTradResult })
+        evaluateSBCChallengeValue(
+          trad,
+          { traditional: this.lastTradResult },
+          {
+            communityRating: lookupChallengeCommunity(trad),
+            platform: this.deps.settings.pricePlatform,
+          }
+        )
       );
       const sbsCost =
         this.lastTradResult?.totalStreamlinedScore ??
@@ -2588,6 +2711,7 @@ export class AppUI {
         ? this.lastTradResult.squad
             .map((p, i) => {
               if (!p) return '';
+              const pPosText = formatPlayablePositions(p);
               const pickerOpen = this.openSwapPickerSlot === i;
               let pickerHtml = '';
               if (pickerOpen) {
@@ -2616,7 +2740,7 @@ export class AppUI {
                           <button type="button" class="fc27e-swap-option" data-pick-trad-slot="${i}" data-pick-trad-id="${c.player.id}">
                             <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
                               <strong>${c.player.rating}</strong> ${esc(c.player.name)}
-                              <span style="color:#94a3b8;font-size:10px;">${c.player.preferredPosition}${
+                              <span class="fc27e-pos-inline">${esc(formatPlayablePositions(c.player))}${
                                 c.inPosition ? '·對位' : ''
                               }</span>
                             </span>
@@ -2636,8 +2760,8 @@ export class AppUI {
                   </div>`;
               }
               return `<div class="fc27e-player-row" data-squad-slot="${i}">
-                <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
-                  <strong>${trad.formation[i]}</strong> ${esc(p.name)} (${p.rating})
+                <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="可打位置：${esc(pPosText)}">
+                  <strong>${trad.formation[i]}</strong> ${esc(p.name)} (${p.rating})<span class="fc27e-pos-inline">${esc(pPosText)}</span>
                 </span>
                 <span class="fc27e-row" style="gap:3px;flex-shrink:0;">
                   ${renderBadges(p)}
@@ -2724,7 +2848,14 @@ export class AppUI {
       const preview = this.lastStreamResult;
       const activePlan = this.streamPlans.find((p) => p.id === this.selectedPlanId);
       const streamVerdictHtml = renderVerdictCardHtml(
-        evaluateSBCChallengeValue(st, { streamlined: preview })
+        evaluateSBCChallengeValue(
+          st,
+          { streamlined: preview },
+          {
+            communityRating: lookupChallengeCommunity(st),
+            platform: this.deps.settings.pricePlatform,
+          }
+        )
       );
       const poolBadgeHtml =
         this.lastPoolCount !== null
@@ -2774,6 +2905,7 @@ export class AppUI {
       const streamRowsHtml = preview
         ? preview.selectedItems
             .map((p, idx) => {
+              const pPosText = formatPlayablePositions(p);
               const pickerOpen = this.openSwapPickerSlot === idx;
               let pickerHtml = '';
               if (pickerOpen) {
@@ -2802,6 +2934,7 @@ export class AppUI {
                           <button type="button" class="fc27e-swap-option" data-pick-stream-idx="${idx}" data-pick-stream-id="${c.player.id}">
                             <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
                               <strong>${c.player.rating}</strong> ${esc(c.player.name)}
+                              <span class="fc27e-pos-inline">${esc(formatPlayablePositions(c.player))}</span>
                             </span>
                             <span class="fc27e-row" style="gap:3px;flex-shrink:0;">
                               ${renderBadges(c.player)}
@@ -2815,8 +2948,8 @@ export class AppUI {
                   </div>`;
               }
               return `<div class="fc27e-player-row" data-stream-slot="${idx}">
-                <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
-                  ${esc(p.name)} (${p.rating})
+                <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="可打位置：${esc(pPosText)}">
+                  ${esc(p.name)} (${p.rating})<span class="fc27e-pos-inline">${esc(pPosText)}</span>
                 </span>
                 <span class="fc27e-row" style="gap:3px;flex-shrink:0;">
                   ${renderBadges(p)}
@@ -3137,7 +3270,7 @@ export class AppUI {
           <span data-el="lock-count-title">手動鎖定名單 (${this.deps.lockManager.getStats().itemCount})</span>
           <button type="button" class="fc27e-btn fc27e-btn-sm" data-el="clear-locks">清空鎖定</button>
         </div>
-        <input class="fc27e-input" data-el="lock-search" placeholder="搜尋球員名稱或 OVR..." value="${this.lockSearch.replace(/"/g, '&quot;')}" style="margin-bottom:8px;" />
+        <input class="fc27e-input" data-el="lock-search" placeholder="搜尋球員名稱、OVR 或位置（如 RW / CAM）..." value="${this.lockSearch.replace(/"/g, '&quot;')}" style="margin-bottom:8px;" />
         <div data-el="lock-list"></div>
       </div>
     `;
@@ -3154,7 +3287,8 @@ export class AppUI {
           (it) =>
             !query ||
             it.name.toLowerCase().includes(query) ||
-            String(it.rating).includes(query)
+            String(it.rating).includes(query) ||
+            formatPlayablePositions(it).toLowerCase().includes(query)
         )
         .sort((a, b) => b.rating - a.rating)
         .slice(0, 35);
@@ -3163,6 +3297,7 @@ export class AppUI {
         .map((item) => {
           const locked = this.deps.lockManager.isLocked(item);
           const reason = getProtectionReason(item, p, this.deps.lockManager, activeIds);
+          const posText = formatPlayablePositions(item);
           const meta = this.deps.metaRatingService
             ? this.deps.metaRatingService.getDisplayMeta(item)
             : (() => {
@@ -3187,8 +3322,8 @@ export class AppUI {
           const priceLabel = `${price.isEstimated ? '~' : ''}${formatCompactPrice(price.price, price.isExtinct)}`;
           return `<div class="fc27e-player-row">
             <div style="min-width:0;">
-              <div style="font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
-                [${metaLabel}] ${item.name} (${item.rating}) ${item.preferredPosition}
+              <div style="font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="可打位置：${posText}">
+                [${metaLabel}] ${item.name} (${item.rating})<span class="fc27e-pos-inline">${posText}</span>
               </div>
               <div style="font-size:10px;color:${reason ? '#fca5a5' : '#34d399'};display:flex;align-items:center;gap:4px;flex-wrap:wrap;">
                 ${rarityHtml}
@@ -3428,6 +3563,7 @@ export class AppUI {
           <span class="fc27e-chip">EasySBC + FUT.GG</span>
         </div>
         <label class="fc27e-toggle-row"><span>自動抓取 EasySBC 權威 Meta 評分（7 日本地快取）</span><input type="checkbox" data-s="autoFetchMetaRatings" ${s.autoFetchMetaRatings ? 'checked' : ''} /></label>
+        <label class="fc27e-toggle-row"><span>自動同步 EasySBC SBC 社群評分（15 分鐘快取）</span><input type="checkbox" data-s="autoFetchSbcCommunity" ${s.autoFetchSbcCommunity ? 'checked' : ''} /></label>
         <label class="fc27e-toggle-row"><span>自動同步 FUT.GG 全庫實時市價（R2 公開源）</span><input type="checkbox" data-s="autoFetchPrices" ${s.autoFetchPrices ? 'checked' : ''} /></label>
         <div style="font-size:10px;color:#94a3b8;margin:6px 0 4px;">市價平台（套用於卡面、SBC 求解、肥料估值與高價鎖）</div>
         <div class="fc27e-seg-toggle" role="tablist" aria-label="市價平台選擇" style="margin-bottom:8px;">
@@ -3438,8 +3574,9 @@ export class AppUI {
           ${this.formatExternalDataStatsHtml()}
         </div>
         <div class="fc27e-row">
-          <button type="button" class="fc27e-btn fc27e-btn-primary fc27e-btn-sm" data-el="btn-sync-r2">💰 立即刷新 FUT.GG 市價</button>
-          <button type="button" class="fc27e-btn fc27e-btn-sm" data-el="btn-clear-meta">🗑️ 清除 EasySBC 快取</button>
+          <button type="button" class="fc27e-btn fc27e-btn-primary fc27e-btn-sm" data-el="btn-sync-r2">💰 刷新 FUT.GG 市價</button>
+          <button type="button" class="fc27e-btn fc27e-btn-sm" data-el="btn-sync-sbc-comm">🗳️ 刷新 SBC 社群評分</button>
+          <button type="button" class="fc27e-btn fc27e-btn-sm" data-el="btn-clear-meta">🗑️ 清除 Meta 快取</button>
         </div>
       </div>
       <div class="fc27e-card">
@@ -3448,6 +3585,7 @@ export class AppUI {
         <label class="fc27e-toggle-row"><span>優先消耗重複卡與 SBC 倉庫</span><input type="checkbox" data-s="preferStorageAndDuplicates" ${s.preferStorageAndDuplicates ? 'checked' : ''} /></label>
         <label class="fc27e-toggle-row"><span>SBC／搬卡／棄置時即時同步本地快取（免背景重掃球會）</span><input type="checkbox" data-s="autoRefreshPool" ${s.autoRefreshPool ? 'checked' : ''} /></label>
         <label class="fc27e-toggle-row"><span>顯示卡面徽章 / 價格及 SBC 評級標籤</span><input type="checkbox" data-s="showCardBadges" ${s.showCardBadges ? 'checked' : ''} /></label>
+        <label class="fc27e-toggle-row"><span>卡面顯示球員可打位置（主位 + 副位）</span><input type="checkbox" data-s="showCardPositions" ${s.showCardPositions ? 'checked' : ''} /></label>
         <label class="fc27e-toggle-row"><span>啟用鍵盤快捷鍵（Alt+S / T / D / P）</span><input type="checkbox" data-s="enableKeyboardShortcuts" ${s.enableKeyboardShortcuts ? 'checked' : ''} /></label>
         <div class="fc27e-toggle-row">
           <span>每分鐘操作上限（防 Softban）</span>
@@ -3550,6 +3688,22 @@ export class AppUI {
       }
       void this.renderDrawer();
     });
+    body.querySelector('[data-el="btn-sync-sbc-comm"]')?.addEventListener('click', async () => {
+      if (!this.deps.sbcCommunityService) return;
+      if (this.deps.bridge.isMock) {
+        this.showToast('模擬模式下已預載示範 SBC 社群評分', 'info');
+        return;
+      }
+      this.showToast('正在同步 EasySBC 活躍 SBC 社群評分...', 'info');
+      const res = await this.deps.sbcCommunityService.syncFromEasySBC(true);
+      if (res.error) {
+        this.showToast(`EasySBC SBC 社群評分同步失敗：${res.error}`, 'warning');
+      } else {
+        this.redecorateVisibleCards();
+        this.showToast(`✅ 已同步 ${res.loaded} 個活躍 SBC 社群評分`, 'success');
+      }
+      void this.renderDrawer();
+    });
     body.querySelector('[data-el="btn-clear-meta"]')?.addEventListener('click', async () => {
       if (!this.deps.metaRatingService) return;
       await this.deps.metaRatingService.clearCache();
@@ -3573,11 +3727,18 @@ export class AppUI {
         } else {
           const checked = (input as HTMLInputElement).checked;
           (this.deps.settings as unknown as Record<string, unknown>)[key] = checked;
-          if (key === 'showCardBadges' || key === 'autoFetchMetaRatings') {
+          if (
+            key === 'showCardBadges' ||
+            key === 'showCardPositions' ||
+            key === 'autoFetchMetaRatings'
+          ) {
             this.redecorateVisibleCards();
           }
           if (key === 'autoFetchPrices' && checked && !this.deps.bridge.isMock) {
             void this.deps.priceService.syncFromFutggR2(false);
+          }
+          if (key === 'autoFetchSbcCommunity' && checked && !this.deps.bridge.isMock) {
+            void this.deps.sbcCommunityService?.syncFromEasySBC(false);
           }
         }
         this.persistSettings();
