@@ -1,4 +1,4 @@
-export const PLUGIN_VERSION = '2.1.1';
+export const PLUGIN_VERSION = '2.1.2';
 export type ConnectionStatus = 'live' | 'sandbox' | 'disconnected';
 export const REPO_HOMEPAGE_URL = 'https://github.com/xsonwong/fc27-companion-enhancer';
 export const USERSCRIPT_DOWNLOAD_URL =
@@ -623,6 +623,10 @@ export interface CompanionBridge {
     challenge: TraditionalSBCChallenge,
     squad: (NormalizedPlayerItem | null)[]
   ): Promise<{ success: boolean; message: string }>;
+  selectStreamlinedItems?(
+    challenge: StreamlinedSBCChallenge,
+    items: NormalizedPlayerItem[]
+  ): Promise<{ success: boolean; selectedCount: number; message: string }>;
   submitStreamlinedItems(
     challenge: StreamlinedSBCChallenge,
     items: NormalizedPlayerItem[]

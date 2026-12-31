@@ -525,9 +525,14 @@ export class MockEABridge implements CompanionBridge {
     return this.challenges.slice();
   }
 
+  public selectedStreamlinedItemIds: number[] = [];
+
   public async selectChallenge(id: string): Promise<SBCChallenge | null> {
     const found = this.challenges.find((c) => c.id === id);
-    if (found) this.currentChallengeId = found.id;
+    if (found) {
+      this.currentChallengeId = found.id;
+      this.selectedStreamlinedItemIds = [];
+    }
     return found ?? null;
   }
 
@@ -560,6 +565,35 @@ export class MockEABridge implements CompanionBridge {
     };
   }
 
+  public async selectStreamlinedItems(
+    challenge: StreamlinedSBCChallenge,
+    items: NormalizedPlayerItem[]
+  ): Promise<{ success: boolean; selectedCount: number; message: string }> {
+    if (items.some((p) => Boolean(p && p.isTransferList))) {
+      return {
+        success: false,
+        selectedCount: 0,
+        message:
+          '不可直接用轉會名單（Transfer List）球員勾選 SBC；請只使用球會／SBC 倉庫球員，提交後再將轉會名單同卡送返球會',
+      };
+    }
+    this.selectedStreamlinedItemIds = items
+      .filter((p): p is NormalizedPlayerItem => Boolean(p && p.id > 0))
+      .map((p) => p.id);
+    if (this.selectedStreamlinedItemIds.length === 0) {
+      return {
+        success: true,
+        selectedCount: 0,
+        message: `已清空「${challenge.name}」Streamlined 勾選`,
+      };
+    }
+    return {
+      success: true,
+      selectedCount: this.selectedStreamlinedItemIds.length,
+      message: `已自動勾選 ${this.selectedStreamlinedItemIds.length} 位球員到「${challenge.name}」`,
+    };
+  }
+
   public async submitStreamlinedItems(
     challenge: StreamlinedSBCChallenge,
     items: NormalizedPlayerItem[]
@@ -577,6 +611,7 @@ export class MockEABridge implements CompanionBridge {
     this.storagePlayers = this.storagePlayers.filter((p) => !ids.has(p.id));
     this.unassignedPlayers = this.unassignedPlayers.filter((p) => !ids.has(p.id));
     this.clubPlayers = this.clubPlayers.filter((p) => !ids.has(p.id));
+    this.selectedStreamlinedItemIds = [];
 
     const newScore = challenge.currentScore + added;
     const idx = this.challenges.findIndex((c) => c.id === challenge.id);

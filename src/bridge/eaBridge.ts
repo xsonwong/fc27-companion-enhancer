@@ -1777,49 +1777,97 @@ export class RealEABridge implements CompanionBridge {
   } | null {
     const pw = getPageWindow();
     try {
-      const root =
-        pw._appMain?._rootViewController ?? safeCall(pw.getAppMain?.(), 'getRootViewController');
-      if (!root) return null;
-
-      // DFS walk across controller tree (covers both Traditional SBC & FC 27 UTOneClickSBCWorkAreaViewController)
-      const stack: any[] = [root];
-      const seen = new Set<any>();
+      const controllers = collectMountedControllers(pw, true);
       let foundSet: any = null;
-      for (let steps = 0; stack.length && steps < 400; steps++) {
-        const ctrl = stack.pop();
-        if (!ctrl || seen.has(ctrl)) continue;
-        seen.add(ctrl);
+      let bestWorkAreaCtrl: any = null;
+      let bestWorkAreaScore = 0;
+      let workAreaChallenge: any = null;
+      let workAreaSet: any = null;
+      let streamlinedChallenge: any = null;
+      let streamlinedSet: any = null;
+      let fallbackChallenge: any = null;
+      let fallbackSet: any = null;
 
+      for (const ctrl of controllers) {
+        if (!ctrl || typeof ctrl !== 'object') continue;
         const ctrlSet = ctrl._sbcSet ?? ctrl.sbcSet ?? ctrl._set ?? ctrl.set;
-        if (ctrlSet && typeof ctrlSet === 'object' && (ctrlSet.awards || ctrlSet.challengesCount || ctrlSet.name)) {
+        if (
+          ctrlSet &&
+          typeof ctrlSet === 'object' &&
+          (ctrlSet.awards || ctrlSet.challengesCount || ctrlSet.name)
+        ) {
           foundSet = ctrlSet;
         }
 
-        const vm = safeCall(ctrl, 'getViewModel') ?? ctrl._viewModel;
-        const isOneClick =
-          vm &&
-          typeof vm.selectItem === 'function' &&
-          typeof vm.getSelectionLimit === 'function';
-        if (isOneClick && safeCall(ctrl, 'isViewDisplayed') !== false) {
-          const ch = ctrl._challenge ?? ctrl.challenge ?? vm.challenge ?? vm._challenge;
-          if (ch) return { challenge: ch, workAreaCtrl: ctrl, sbcSet: ctrlSet ?? foundSet };
+        const vm = getControllerViewModel(ctrl);
+        const view = safeCall(ctrl, 'getView') ?? ctrl._view ?? ctrl.view;
+        const ch =
+          ctrl._challenge ??
+          ctrl.challenge ??
+          ctrl._sbcChallenge ??
+          ctrl.sbcChallenge ??
+          vm?.challenge ??
+          vm?._challenge ??
+          safeCall(vm, 'getChallenge') ??
+          view?.challenge ??
+          view?._challenge;
+
+        const oneClickScore = scoreOneClickController(ctrl);
+        if (oneClickScore > bestWorkAreaScore) {
+          bestWorkAreaScore = oneClickScore;
+          bestWorkAreaCtrl = ctrl;
+          if (isLikelyChallengeObject(ch)) {
+            workAreaChallenge = ch;
+            workAreaSet = ctrlSet ?? foundSet;
+          }
+        } else if (oneClickScore > 0 && !workAreaChallenge && isLikelyChallengeObject(ch)) {
+          workAreaChallenge = ch;
+          workAreaSet = ctrlSet ?? foundSet;
         }
 
-        const ch = ctrl._challenge ?? ctrl.challenge ?? vm?.challenge;
-        if (ch && (ch.eligibilityRequirements || typeof ch.scoreRequirement === 'number')) {
-          return { challenge: ch, sbcSet: ctrlSet ?? foundSet };
-        }
-
-        for (const next of [
-          ctrl.currentController,
-          ctrl.rightController,
-          ctrl.leftController,
-          ctrl.presentedViewController,
-          ...(Array.isArray(ctrl.childViewControllers) ? ctrl.childViewControllers : []),
-        ]) {
-          if (next && !seen.has(next)) stack.push(next);
+        if (isLikelyChallengeObject(ch)) {
+          if (isLikelyStreamlinedChallengeObj(ch) && !streamlinedChallenge) {
+            streamlinedChallenge = ch;
+            streamlinedSet = ctrlSet ?? foundSet;
+          }
+          if (!fallbackChallenge) {
+            fallbackChallenge = ch;
+            fallbackSet = ctrlSet ?? foundSet;
+          }
         }
       }
+
+      // Also check latest mounted One-Click view captured by prototype hook if tree walk missed challenge
+      const lastView = pw.__FC27E_LAST_ONE_CLICK_VIEW__;
+      const lastViewRoot =
+        lastView && (safeCall(lastView, 'getRootElement') ?? lastView.__root ?? lastView._root);
+      const lastViewAlive = Boolean(lastView && (!lastViewRoot || lastViewRoot.isConnected !== false));
+      if (lastViewAlive && !workAreaChallenge && !streamlinedChallenge) {
+        const lastVm =
+          safeCall(lastView, 'getViewModel') ?? lastView._viewModel ?? lastView.viewModel;
+        const viewCh =
+          lastView.challenge ??
+          lastView._challenge ??
+          lastVm?.challenge ??
+          lastVm?._challenge ??
+          safeCall(lastVm, 'getChallenge');
+        if (isLikelyChallengeObject(viewCh)) {
+          streamlinedChallenge = viewCh;
+        }
+      }
+
+      const challenge = workAreaChallenge ?? streamlinedChallenge ?? fallbackChallenge;
+      if (!challenge) return null;
+      const winningSet =
+        (challenge === workAreaChallenge ? workAreaSet : null) ??
+        (challenge === streamlinedChallenge ? streamlinedSet : null) ??
+        fallbackSet ??
+        foundSet;
+      return {
+        challenge,
+        workAreaCtrl: bestWorkAreaCtrl ?? undefined,
+        sbcSet: winningSet ?? undefined,
+      };
     } catch {
       // ignore
     }
@@ -1891,16 +1939,39 @@ export class RealEABridge implements CompanionBridge {
     };
 
     // Detect FC 27 Streamlined / One-Click Score-Target SBC
-    const targetScoreNum = Number(raw.scoreRequirement ?? raw.targetScore);
+    const vm = getControllerViewModel(resolved.workAreaCtrl);
+    const targetScoreNum = Number(
+      raw.scoreRequirement ??
+        raw.targetScore ??
+        raw.requiredScore ??
+        raw.scoreTarget ??
+        safeCall(vm, 'getTargetScore') ??
+        vm?.targetScore ??
+        vm?.scoreRequirement
+    );
     if (
       raw.isStreamlined ||
-      raw.challengeType === 'STREAMLINED' ||
+      raw.isOneClick ||
+      String(raw.challengeType ?? '').toUpperCase() === 'STREAMLINED' ||
       resolved.workAreaCtrl ||
       (Number.isFinite(targetScoreNum) && targetScoreNum > 0)
     ) {
-      const vm = safeCall(resolved.workAreaCtrl, 'getViewModel') ?? resolved.workAreaCtrl?._viewModel;
       const limit = Number(
-        safeCall(vm, 'getSelectionLimit') ?? raw.maxSubmitBatch ?? 15
+        safeCall(vm, 'getSelectionLimit') ??
+          safeCall(resolved.workAreaCtrl, 'getSelectionLimit') ??
+          vm?.selectionLimit ??
+          raw.maxSubmitBatch ??
+          15
+      );
+      const currentScoreRaw = Number(
+        raw.submittedScore ??
+          raw.currentScore ??
+          raw.progressScore ??
+          safeCall(vm, 'getCurrentScore') ??
+          safeCall(vm, 'getSubmittedScore') ??
+          vm?.currentScore ??
+          vm?.submittedScore ??
+          0
       );
       const streamlined: StreamlinedSBCChallenge = {
         kind: 'streamlined',
@@ -1908,7 +1979,7 @@ export class RealEABridge implements CompanionBridge {
         name: String(raw.name ?? 'Streamlined SBC'),
         ...sharedMeta,
         targetScore: Number.isFinite(targetScoreNum) && targetScoreNum > 0 ? targetScoreNum : 1000,
-        currentScore: Number(raw.submittedScore ?? raw.currentScore ?? raw.progressScore ?? 0),
+        currentScore: Number.isFinite(currentScoreRaw) && currentScoreRaw >= 0 ? currentScoreRaw : 0,
         minRating: typeof raw.minRating === 'number' ? raw.minRating : undefined,
         maxRating: typeof raw.maxRating === 'number' ? raw.maxRating : undefined,
         maxSubmitBatch: Number.isFinite(limit) && limit > 0 ? limit : 15,
@@ -2085,6 +2156,838 @@ export class RealEABridge implements CompanionBridge {
     }
   }
 
+  private refreshStreamlinedViews(pw: any, ctrls: any[], vms: any[], views: any[]): void {
+    try {
+      const notified = new Set<any>();
+      const notifyObs = (obs: any, payload?: any) => {
+        if (!obs || typeof obs !== 'object' || notified.has(obs)) return;
+        if (typeof obs.notify === 'function') {
+          notified.add(obs);
+          safeCall(obs, 'notify', payload);
+        }
+      };
+
+      const obsNames = [
+        'onSelectionChange',
+        'onSelectionChanged',
+        'onSelectedItemsChange',
+        'onSelectedItemsChanged',
+        'onItemsSelected',
+        'onScoreChange',
+        'onDataChange',
+        'onChange',
+      ];
+      for (const vm of vms) {
+        for (const fn of ['recalculateScore', 'recalculate', 'updateScore', 'updateProgress', 'updateState', 'refresh']) {
+          if (typeof vm?.[fn] === 'function') safeCall(vm, fn);
+        }
+        const payload = safeCall(vm, 'getSelectedItems') ?? vm?.selectedItems ?? vm?._selectedItems;
+        for (const obsName of obsNames) notifyObs(vm?.[obsName], payload);
+      }
+
+      const allCtrls = new Set<any>(ctrls);
+      for (const c of collectMountedControllers(pw, true)) {
+        const clsName = String(c?.className ?? c?.constructor?.name ?? '');
+        if (scoreOneClickController(c) > 0 || /OneClickSBC|StreamlinedSBC/i.test(clsName)) {
+          allCtrls.add(c);
+        }
+      }
+
+      const allViews = new Set<any>(views);
+      for (const ctrl of allCtrls) {
+        for (const obsName of obsNames) notifyObs(ctrl?.[obsName]);
+        for (const fn of [
+          'updateSelection',
+          'onSelectionChanged',
+          'updateSubmitButton',
+          'updateProgress',
+          'updateScore',
+          'updateView',
+          'renderView',
+          'refresh',
+        ]) {
+          if (typeof ctrl?.[fn] === 'function') safeCall(ctrl, fn);
+        }
+        const v = safeCall(ctrl, 'getView') ?? ctrl?._view ?? ctrl?.view;
+        if (v) allViews.add(v);
+      }
+
+      for (const view of allViews) {
+        if (!view || typeof view !== 'object') continue;
+        for (const fn of [
+          'updateSelection',
+          'updateSubmitButton',
+          'updateProgress',
+          'updateScore',
+          'updateView',
+          'update',
+          'refresh',
+          'renderRows',
+        ]) {
+          if (typeof view[fn] === 'function') safeCall(view, fn);
+        }
+        if (typeof view.render === 'function' && view.render.length === 0) {
+          safeCall(view, 'render');
+        }
+        for (const listKey of ['listView', '_listView', 'itemListView', '_itemListView', 'paginatedListView', '_paginatedListView']) {
+          const lv = view[listKey];
+          if (!lv || typeof lv !== 'object') continue;
+          for (const fn of ['updateSelection', 'updateView', 'refresh', 'renderRows', 'update']) {
+            if (typeof lv[fn] === 'function') safeCall(lv, fn);
+          }
+        }
+      }
+    } catch {
+      // Never disrupt EA Streamlined SBC screen lifecycle
+    }
+  }
+
+  public async selectStreamlinedItems(
+    challenge: StreamlinedSBCChallenge,
+    items: NormalizedPlayerItem[]
+  ): Promise<{ success: boolean; selectedCount: number; message: string }> {
+    const pw = getPageWindow();
+    const wrapped = challenge.rawChallenge as any;
+
+    try {
+      if (items.some((p) => Boolean(p && p.isTransferList))) {
+        return {
+          success: false,
+          selectedCount: 0,
+          message:
+            '不可直接用轉會名單（Transfer List）球員勾選 SBC；請只使用球會／SBC 倉庫球員，提交後再將轉會名單同卡送返球會',
+        };
+      }
+
+      // 1. Discover ALL currently mounted Streamlined / One-Click controllers, views & viewModels
+      const freshResolved = this.resolveCurrentRawChallenge();
+      const ctrlCandidates: Array<{ ctrl: any; score: number }> = [];
+      const seenCtrls = new Set<any>();
+      const addCtrl = (ctrl: any, bonus = 0) => {
+        if (!ctrl || typeof ctrl !== 'object' || seenCtrls.has(ctrl)) return;
+        if (isControllerViewDisconnected(ctrl) || safeCall(ctrl, 'isViewDisplayed') === false) return;
+        seenCtrls.add(ctrl);
+        ctrlCandidates.push({ ctrl, score: scoreOneClickController(ctrl) + bonus });
+      };
+
+      addCtrl(freshResolved?.workAreaCtrl, 5);
+      addCtrl(wrapped?.workAreaCtrl, 3);
+      for (const c of collectMountedControllers(pw, true)) {
+        if (scoreOneClickController(c) > 0) addCtrl(c, 0);
+      }
+      addCtrl(pw.__FC27E_LAST_ONE_CLICK_CTRL__, 1);
+
+      ctrlCandidates.sort((a, b) => b.score - a.score);
+      const ctrls = ctrlCandidates.map((c) => c.ctrl);
+
+      const views: any[] = [];
+      const seenViews = new Set<any>();
+      const addView = (v: any) => {
+        if (!v || typeof v !== 'object' || seenViews.has(v)) return;
+        const rootEl = safeCall(v, 'getRootElement') ?? v.__root ?? v._root;
+        if (rootEl && rootEl.isConnected === false) return;
+        seenViews.add(v);
+        views.push(v);
+      };
+      for (const c of ctrls) addView(safeCall(c, 'getView') ?? c._view ?? c.view);
+      addView(pw.__FC27E_LAST_ONE_CLICK_VIEW__);
+
+      const vms: any[] = [];
+      const seenVms = new Set<any>();
+      const addVm = (vm: any) => {
+        if (!vm || typeof vm !== 'object' || seenVms.has(vm)) return;
+        seenVms.add(vm);
+        vms.push(vm);
+      };
+      for (const c of ctrls) addVm(getControllerViewModel(c));
+      for (const v of views) {
+        addVm(safeCall(v, 'getViewModel') ?? v._viewModel ?? v.viewModel ?? v.viewmodel);
+      }
+
+      // 2. Build live UTItemEntity + RowView + RowDOM index from mounted Streamlined UI
+      interface LiveStreamlinedTarget {
+        raw?: any;
+        rowViews: any[];
+        rowEls: HTMLElement[];
+      }
+      const liveMap = new Map<number, LiveStreamlinedTarget>();
+      const allRowViews: any[] = [];
+      const allRowEls: HTMLElement[] = [];
+      const seenRowViews = new Set<any>();
+      const seenRowEls = new Set<HTMLElement>();
+
+      const getOrCreateTarget = (id: number): LiveStreamlinedTarget => {
+        let entry = liveMap.get(id);
+        if (!entry) {
+          entry = { rowViews: [], rowEls: [] };
+          liveMap.set(id, entry);
+        }
+        return entry;
+      };
+
+      const extractEntity = (obj: any): any => {
+        if (!obj || typeof obj !== 'object') return null;
+        const inner =
+          safeCall(obj, 'getData') ??
+          safeCall(obj, 'getItem') ??
+          obj.data ??
+          obj._data ??
+          obj.item ??
+          obj._item ??
+          obj._itemView?.data ??
+          obj._itemView?._data ??
+          obj;
+        return inner && typeof inner === 'object' ? inner : null;
+      };
+
+      const extractEntityId = (entry: any): number => {
+        if (typeof entry === 'number') return Number.isFinite(entry) && entry > 0 ? entry : 0;
+        if (typeof entry === 'string' && /^\d+$/.test(entry.trim())) {
+          const n = Number(entry.trim());
+          return Number.isFinite(n) && n > 0 ? n : 0;
+        }
+        if (!entry || typeof entry !== 'object') return 0;
+        const inner = extractEntity(entry);
+        const n = Number(inner?.id ?? inner?.itemId ?? entry.id ?? entry.itemId ?? 0);
+        return Number.isFinite(n) && n > 0 ? n : 0;
+      };
+
+      const registerRawEntity = (ent: any) => {
+        if (!ent || typeof ent !== 'object') return;
+        const id = Number(ent.id ?? ent.itemId ?? 0);
+        if (!Number.isFinite(id) || id <= 0) return;
+        const t = getOrCreateTarget(id);
+        if (!t.raw) t.raw = ent;
+      };
+
+      const registerRowView = (rv: any) => {
+        if (!rv || typeof rv !== 'object' || seenRowViews.has(rv)) return;
+        seenRowViews.add(rv);
+        allRowViews.push(rv);
+        const ent = extractEntity(rv);
+        const id = extractEntityId(ent);
+        if (id > 0) {
+          const t = getOrCreateTarget(id);
+          if (ent && ent !== rv && !t.raw) t.raw = ent;
+          else if (ent && !t.raw && (ent.definitionId || ent.resourceId || ent.rating)) t.raw = ent;
+          if (!t.rowViews.includes(rv)) t.rowViews.push(rv);
+          const el = (safeCall(rv, 'getRootElement') ?? rv.__root ?? rv._root) as HTMLElement | undefined;
+          if (el && typeof el === 'object' && typeof (el as any).click === 'function') {
+            if (!t.rowEls.includes(el)) t.rowEls.push(el);
+            if (!seenRowEls.has(el)) {
+              seenRowEls.add(el);
+              allRowEls.push(el);
+            }
+          }
+        }
+      };
+
+      const registerIterableEntities = (src: any) => {
+        if (!src) return;
+        if (Array.isArray(src)) {
+          for (const el of src) registerRawEntity(el);
+        } else if (src instanceof Set) {
+          for (const el of src.values()) registerRawEntity(el);
+        } else if (src instanceof Map) {
+          for (const el of src.values()) registerRawEntity(el);
+        }
+      };
+
+      const visitedContainers = new Set<any>();
+      const scanContainer = (obj: any, depth: number) => {
+        if (!obj || typeof obj !== 'object' || visitedContainers.has(obj) || depth > 2) return;
+        visitedContainers.add(obj);
+
+        for (const fn of ['getItems', 'getAllItems', 'getEligibleItems', 'getAvailableItems', 'getData']) {
+          registerIterableEntities(safeCall(obj, fn));
+        }
+        for (const prop of [
+          'items',
+          '_items',
+          'eligibleItems',
+          '_eligibleItems',
+          'availableItems',
+          '_availableItems',
+          'itemsById',
+          '_itemsById',
+          '_itemMap',
+          'data',
+          '_data',
+        ]) {
+          registerIterableEntities(obj[prop]);
+        }
+
+        for (const fn of ['getListRows', 'getRows', 'getRowViews', 'getItemViews', 'getSubviews', 'getSubViews']) {
+          const rows = safeCall(obj, fn);
+          if (Array.isArray(rows)) {
+            for (const rv of rows) registerRowView(rv);
+          }
+        }
+        for (const prop of [
+          'listRows',
+          '_listRows',
+          'rows',
+          '_rows',
+          'itemViews',
+          '_itemViews',
+          'subviews',
+          '_subviews',
+          '__rows',
+        ]) {
+          const rows = obj[prop];
+          if (Array.isArray(rows)) {
+            for (const rv of rows) registerRowView(rv);
+          }
+        }
+
+        for (const childKey of [
+          'listView',
+          '_listView',
+          'itemListView',
+          '_itemListView',
+          'paginatedListView',
+          '_paginatedListView',
+          'listViewController',
+          '_listViewController',
+          'workAreaView',
+          '_workAreaView',
+          'clubListView',
+          'storageListView',
+        ]) {
+          if (obj[childKey] && typeof obj[childKey] === 'object') {
+            scanContainer(obj[childKey], depth + 1);
+          }
+        }
+      };
+
+      for (const vm of vms) scanContainer(vm, 0);
+      for (const ctrl of ctrls) scanContainer(ctrl, 0);
+      for (const view of views) scanContainer(view, 0);
+
+      // Scan rendered DOM cards inside Streamlined roots tagged by UTPlayerItemView hook or EA attributes
+      const domRoots: HTMLElement[] = [];
+      const seenDomRoots = new Set<HTMLElement>();
+      const pushDomRoot = (el: any) => {
+        if (!el || typeof el.querySelectorAll !== 'function' || seenDomRoots.has(el)) return;
+        if (el.isConnected === false) return;
+        seenDomRoots.add(el);
+        domRoots.push(el);
+      };
+      for (const v of views) pushDomRoot(safeCall(v, 'getRootElement') ?? v.__root ?? v._root);
+      if (typeof document !== 'undefined') {
+        document
+          .querySelectorAll<HTMLElement>(
+            '.ut-one-click-sbc-work-area-view, .ut-one-click-sbc-view, .ut-streamlined-sbc-view'
+          )
+          .forEach((el) => pushDomRoot(el));
+      }
+      for (const domRoot of domRoots) {
+        domRoot
+          .querySelectorAll<HTMLElement>('[data-fc27e-item-id], [data-item-id]')
+          .forEach((cardEl) => {
+            const rawId =
+              cardEl.getAttribute('data-fc27e-item-id') || cardEl.getAttribute('data-item-id') || '';
+            const id = Number(rawId);
+            if (!Number.isFinite(id) || id <= 0) return;
+            const clickable =
+              (cardEl.closest?.(
+                '.listFUTItem, li, .ut-item-row, .ut-one-click-sbc-item, [role="listitem"], [role="option"]'
+              ) as HTMLElement | null) ?? cardEl;
+            const t = getOrCreateTarget(id);
+            if (!t.rowEls.includes(clickable)) t.rowEls.push(clickable);
+            if (!seenRowEls.has(clickable)) {
+              seenRowEls.add(clickable);
+              allRowEls.push(clickable);
+            }
+          });
+      }
+
+      const isRowElSelected = (el: HTMLElement | undefined): boolean => {
+        if (!el) return false;
+        if (el.classList?.contains('selected') || el.classList?.contains('is-selected')) return true;
+        if (el.getAttribute?.('aria-selected') === 'true') return true;
+        const cb = el.querySelector?.('input[type="checkbox"]') as HTMLInputElement | null;
+        return Boolean(cb?.checked);
+      };
+
+      const readSelectionSnapshot = (): {
+        hasReadableState: boolean;
+        selectedIds: Set<number>;
+        selectedEntries: any[];
+      } => {
+        let hasReadableState = false;
+        const selectedIds = new Set<number>();
+        const selectedEntries: any[] = [];
+        const seenEntryIds = new Set<number>();
+
+        const addEntry = (val: any, fallbackKey?: string) => {
+          if (val === false || val === null || val === undefined) return;
+          const id = extractEntityId(val) || (fallbackKey && /^\d+$/.test(fallbackKey) ? Number(fallbackKey) : 0);
+          if (id > 0) {
+            selectedIds.add(id);
+            if (!seenEntryIds.has(id)) {
+              seenEntryIds.add(id);
+              selectedEntries.push(typeof val === 'object' ? val : liveMap.get(id)?.raw ?? id);
+            }
+          }
+        };
+
+        const ingestSource = (src: any) => {
+          if (src === undefined || src === null) return;
+          if (Array.isArray(src)) {
+            hasReadableState = true;
+            for (const el of src) addEntry(el);
+          } else if (src instanceof Set) {
+            hasReadableState = true;
+            for (const el of src.values()) addEntry(el);
+          } else if (src instanceof Map) {
+            hasReadableState = true;
+            for (const [k, v] of src.entries()) {
+              addEntry(v && typeof v === 'object' ? v : k, String(k));
+            }
+          } else if (typeof src === 'object') {
+            hasReadableState = true;
+            const directId = Number(src.id ?? src.itemId ?? 0);
+            if (directId > 0 && (src.definitionId || src.resourceId)) {
+              addEntry(src);
+            } else {
+              for (const [k, v] of Object.entries(src)) addEntry(v, k);
+            }
+          }
+        };
+
+        for (const obj of [...vms, ...ctrls]) {
+          ingestSource(safeCall(obj, 'getSelectedItems'));
+          ingestSource(obj?.selectedItems);
+          ingestSource(obj?._selectedItems);
+          ingestSource(safeCall(obj, 'getSelectedItemIds'));
+          ingestSource(obj?.selectedItemIds);
+          ingestSource(obj?._selectedItemIds);
+        }
+
+        if (!hasReadableState) {
+          for (const rv of allRowViews) {
+            if (
+              safeCall(rv, 'isSelected') === true ||
+              rv?.selected === true ||
+              rv?._selected === true
+            ) {
+              const ent = extractEntity(rv);
+              addEntry(ent ?? rv);
+            }
+          }
+          for (const [id, target] of liveMap.entries()) {
+            if (target.rowEls.some((el) => isRowElSelected(el))) {
+              selectedIds.add(id);
+            }
+          }
+        }
+
+        return { hasReadableState, selectedIds, selectedEntries };
+      };
+
+      const apiTargets = [...vms, ...ctrls];
+      const hasAnyJsSelectionApi = apiTargets.some((t) =>
+        hasAnyFunction(t, [
+          'selectItem',
+          'selectItemById',
+          'addSelectedItem',
+          'addSelectedItemById',
+          'addItem',
+          'setItemSelected',
+          'onItemSelected',
+          'onSelectItem',
+          'setSelectedItems',
+          'selectItems',
+          'setSelectedItemIds',
+          'toggleItemSelection',
+          'toggleItem',
+          'toggleSelection',
+          'toggleItemById',
+        ])
+      );
+      const hasRowHandler = ctrls.some((c) =>
+        hasAnyFunction(c, ['_onRowSelected', 'onRowSelected', '_onItemSelected', 'handleRowClick'])
+      );
+      const hasDomFallback = allRowEls.length > 0;
+
+      if (!hasAnyJsSelectionApi && !hasRowHandler && !hasDomFallback) {
+        return {
+          success: false,
+          selectedCount: 0,
+          message:
+            '未偵測到 EA Streamlined 選卡控制器（請先進入 Streamlined SBC 選卡畫面並確認球員列表已載入）',
+        };
+      }
+
+      // 3. Clear any stale selection cleanly before applying the new plan
+      let clearedViaBulk = false;
+      for (const target of apiTargets) {
+        for (const clearFn of [
+          'clearSelection',
+          'deselectAll',
+          'deselectAllItems',
+          'unselectAll',
+          'resetSelection',
+          'clearSelectedItems',
+          'removeAllSelectedItems',
+        ]) {
+          if (typeof target?.[clearFn] === 'function') {
+            safeCall(target, clearFn);
+            clearedViaBulk = true;
+            break;
+          }
+        }
+        if (clearedViaBulk) break;
+      }
+
+      let afterClearSnap = readSelectionSnapshot();
+      if (afterClearSnap.selectedIds.size > 0) {
+        // Fallback bulk reset via empty array setter
+        for (const target of apiTargets) {
+          if (typeof target?.setSelectedItems === 'function') {
+            safeCall(target, 'setSelectedItems', []);
+            break;
+          }
+          if (typeof target?.selectItems === 'function') {
+            safeCall(target, 'selectItems', []);
+            break;
+          }
+          if (typeof target?.setSelectedItemIds === 'function') {
+            safeCall(target, 'setSelectedItemIds', []);
+            break;
+          }
+        }
+        afterClearSnap = readSelectionSnapshot();
+      }
+
+      if (afterClearSnap.selectedIds.size > 0) {
+        // Fallback per-item deselect / toggle off for leftover selected items
+        for (const entry of afterClearSnap.selectedEntries) {
+          const entryId = extractEntityId(entry);
+          const argObj = typeof entry === 'object' ? entry : liveMap.get(entryId)?.raw;
+          let handled = false;
+          for (const target of apiTargets) {
+            for (const deselFn of ['deselectItem', 'unselectItem', 'removeSelectedItem', 'removeItem']) {
+              if (argObj && typeof target?.[deselFn] === 'function') {
+                safeCall(target, deselFn, argObj);
+                handled = true;
+                break;
+              }
+            }
+            if (!handled && argObj && typeof target?.setItemSelected === 'function') {
+              safeCall(target, 'setItemSelected', argObj, false);
+              handled = true;
+            }
+            if (!handled) {
+              for (const togFn of ['toggleItemSelection', 'toggleItem', 'toggleSelection']) {
+                if (argObj && typeof target?.[togFn] === 'function') {
+                  safeCall(target, togFn, argObj);
+                  handled = true;
+                  break;
+                }
+              }
+            }
+            if (!handled && entryId > 0 && typeof target?.toggleItemById === 'function') {
+              safeCall(target, 'toggleItemById', entryId);
+              handled = true;
+            }
+            if (handled) break;
+          }
+        }
+      }
+
+      // If no JS selection API exists, also uncheck currently selected DOM rows
+      if (!hasAnyJsSelectionApi) {
+        for (const el of allRowEls) {
+          if (isRowElSelected(el)) {
+            const cb = el.querySelector?.('input[type="checkbox"]') as HTMLInputElement | null;
+            if (cb && cb.checked) cb.click();
+            else el.click();
+          }
+        }
+      }
+
+      for (const rv of allRowViews) {
+        if (
+          typeof rv?.setSelected === 'function' &&
+          (safeCall(rv, 'isSelected') === true || rv.selected === true || rv._selected === true)
+        ) {
+          safeCall(rv, 'setSelected', false);
+        }
+      }
+
+      // Early return on Clear (items.length === 0)
+      if (items.length === 0) {
+        recordSavedSBCSquad(pw, challenge.id, []);
+        this.refreshStreamlinedViews(pw, ctrls, vms, views);
+        return {
+          success: true,
+          selectedCount: 0,
+          message: '已清空 EA Streamlined SBC 勾選',
+        };
+      }
+
+      // 4. Select each target item using layered native strategies (live entity preferred over cached rawRef)
+      const invokedIds = new Set<number>();
+      const getCandidateArgs = (it: NormalizedPlayerItem): any[] => {
+        const liveRaw = liveMap.get(it.id)?.raw;
+        const args: any[] = [];
+        if (liveRaw) args.push(liveRaw);
+        if (it.rawRef && it.rawRef !== liveRaw) args.push(it.rawRef);
+        return args;
+      };
+
+      const isAlreadySelected = (id: number): boolean => {
+        const snap = readSelectionSnapshot();
+        if (snap.hasReadableState) return snap.selectedIds.has(id);
+        return invokedIds.has(id);
+      };
+
+      const callAndCheck = (
+        target: any,
+        fnName: string,
+        itemId: number,
+        callArgs: any[]
+      ): boolean => {
+        try {
+          const ret = target[fnName](...callArgs);
+          if (ret === false) return false;
+          const snap = readSelectionSnapshot();
+          if (snap.hasReadableState) {
+            if (snap.selectedIds.has(itemId)) {
+              invokedIds.add(itemId);
+              return true;
+            }
+            return false;
+          }
+          invokedIds.add(itemId);
+          return true;
+        } catch {
+          return false;
+        }
+      };
+
+      // Layer 1: Explicit per-item select APIs (selectItem / addSelectedItem / addItem / setItemSelected / onItemSelected / *ById)
+      const explicitObjFns = ['selectItem', 'addSelectedItem', 'addItem', 'onItemSelected', 'onSelectItem'];
+      const explicitIdFns = ['selectItemById', 'addSelectedItemById'];
+      for (const it of items) {
+        if (it.id <= 0 || isAlreadySelected(it.id)) continue;
+        const entityArgs = getCandidateArgs(it);
+        let picked = false;
+        for (const target of apiTargets) {
+          for (const fn of explicitObjFns) {
+            if (typeof target?.[fn] !== 'function') continue;
+            for (const ent of entityArgs) {
+              if (callAndCheck(target, fn, it.id, [ent])) {
+                picked = true;
+                break;
+              }
+            }
+            if (picked) break;
+          }
+          if (!picked && typeof target?.setItemSelected === 'function') {
+            for (const ent of entityArgs) {
+              if (callAndCheck(target, 'setItemSelected', it.id, [ent, true])) {
+                picked = true;
+                break;
+              }
+            }
+          }
+          if (!picked) {
+            for (const fn of explicitIdFns) {
+              if (typeof target?.[fn] !== 'function') continue;
+              if (callAndCheck(target, fn, it.id, [it.id])) {
+                picked = true;
+                break;
+              }
+            }
+          }
+          if (picked) break;
+        }
+      }
+
+      // Layer 2: Batch select APIs (setSelectedItems / selectItems / setSelectedItemIds) if items still remain unselected
+      const remainingAfterL1 = items.filter((it) => it.id > 0 && !isAlreadySelected(it.id));
+      if (remainingAfterL1.length > 0) {
+        const allEntities = items
+          .map((it) => liveMap.get(it.id)?.raw ?? it.rawRef)
+          .filter(Boolean);
+        const allIds = items.map((it) => it.id).filter((id) => id > 0);
+        for (const target of apiTargets) {
+          let batchCalled = false;
+          for (const fn of ['setSelectedItems', 'selectItems']) {
+            if (allEntities.length > 0 && typeof target?.[fn] === 'function') {
+              try {
+                const ret = target[fn](allEntities);
+                if (ret !== false) batchCalled = true;
+              } catch {
+                // try next
+              }
+              if (batchCalled) break;
+            }
+          }
+          if (!batchCalled && allIds.length > 0 && typeof target?.setSelectedItemIds === 'function') {
+            try {
+              const ret = target.setSelectedItemIds(allIds);
+              if (ret !== false) batchCalled = true;
+            } catch {
+              // ignore
+            }
+          }
+          if (batchCalled) {
+            const snap = readSelectionSnapshot();
+            if (snap.hasReadableState) {
+              for (const id of allIds) {
+                if (snap.selectedIds.has(id)) invokedIds.add(id);
+              }
+            } else {
+              for (const id of allIds) invokedIds.add(id);
+            }
+            break;
+          }
+        }
+      }
+
+      // Layer 3: Toggle APIs (only for items NOT already selected, so we never double-toggle!)
+      const toggleObjFns = ['toggleItemSelection', 'toggleItem', 'toggleSelection'];
+      for (const it of items) {
+        if (it.id <= 0 || isAlreadySelected(it.id)) continue;
+        const entityArgs = getCandidateArgs(it);
+        let toggled = false;
+        for (const target of apiTargets) {
+          for (const fn of toggleObjFns) {
+            if (typeof target?.[fn] !== 'function') continue;
+            for (const ent of entityArgs) {
+              if (callAndCheck(target, fn, it.id, [ent])) {
+                toggled = true;
+                break;
+              }
+            }
+            if (toggled) break;
+          }
+          if (!toggled && typeof target?.toggleItemById === 'function') {
+            if (callAndCheck(target, 'toggleItemById', it.id, [it.id])) {
+              toggled = true;
+            }
+          }
+          if (toggled) break;
+        }
+      }
+
+      // Layer 4: Controller row-selection handler (_onRowSelected / onRowSelected) for still-unselected items
+      for (const it of items) {
+        if (it.id <= 0 || isAlreadySelected(it.id)) continue;
+        const rvs = liveMap.get(it.id)?.rowViews ?? [];
+        if (rvs.length === 0) continue;
+        let tapped = false;
+        for (const ctrl of ctrls) {
+          for (const fn of ['_onRowSelected', 'onRowSelected', '_onItemSelected', 'handleRowClick']) {
+            if (typeof ctrl?.[fn] !== 'function') continue;
+            for (const rv of rvs) {
+              if (callAndCheck(ctrl, fn, it.id, [rv])) {
+                tapped = true;
+                break;
+              }
+            }
+            if (tapped) break;
+          }
+          if (tapped) break;
+        }
+      }
+
+      // Layer 5: DOM row / checkbox click fallback for still-unselected rendered items
+      for (const it of items) {
+        if (it.id <= 0 || isAlreadySelected(it.id)) continue;
+        const els = liveMap.get(it.id)?.rowEls ?? [];
+        for (const el of els) {
+          if (isRowElSelected(el)) {
+            invokedIds.add(it.id);
+            break;
+          }
+          const cb = el.querySelector?.('input[type="checkbox"]') as HTMLInputElement | null;
+          if (cb && !cb.checked) cb.click();
+          else el.click();
+          if (isRowElSelected(el) || readSelectionSnapshot().selectedIds.has(it.id)) {
+            invokedIds.add(it.id);
+            break;
+          }
+        }
+      }
+
+      // Sync visual selection flag on matched rowViews for selected items
+      const postSelectSnap = readSelectionSnapshot();
+      for (const it of items) {
+        const isPicked = postSelectSnap.hasReadableState
+          ? postSelectSnap.selectedIds.has(it.id)
+          : invokedIds.has(it.id);
+        if (!isPicked) continue;
+        for (const rv of liveMap.get(it.id)?.rowViews ?? []) {
+          if (
+            typeof rv?.setSelected === 'function' &&
+            safeCall(rv, 'isSelected') !== true &&
+            rv.selected !== true
+          ) {
+            safeCall(rv, 'setSelected', true);
+          }
+        }
+      }
+
+      // 5. Notify EA observables and refresh One-Click SBC views/score/submit button
+      this.refreshStreamlinedViews(pw, ctrls, vms, views);
+
+      // 6. Verify actual selection count and report truthfully
+      const finalSnap = readSelectionSnapshot();
+      const targetIds = items.map((p) => p.id).filter((id) => id > 0);
+      const selectedIds = finalSnap.hasReadableState
+        ? targetIds.filter((id) => finalSnap.selectedIds.has(id))
+        : targetIds.filter((id) => invokedIds.has(id) || finalSnap.selectedIds.has(id));
+
+      if (selectedIds.length === 0) {
+        return {
+          success: false,
+          selectedCount: 0,
+          message:
+            '已計算方案，但未能於 EA Streamlined 畫面勾選球員（請確認已進入 Streamlined 選卡畫面並載入球員列表，或捲動列表後再試）',
+        };
+      }
+
+      recordSavedSBCSquad(pw, challenge.id, selectedIds);
+      const unblockCount = items.filter(
+        (p) =>
+          Boolean(
+            p &&
+              selectedIds.includes(p.id) &&
+              !p.isStorage &&
+              !p.isUnassigned &&
+              !p.isTransferList &&
+              p.hasTransferListDuplicate
+          )
+      ).length;
+
+      let message: string;
+      if (selectedIds.length < items.length) {
+        message = `已喺 EA 畫面勾選 ${selectedIds.length}/${items.length} 位球員（其餘球員可能未載入於目前分頁，請捲動列表或切換篩選後再試）`;
+      } else if (unblockCount > 0) {
+        message = `已喺 EA 畫面自動勾選 ${selectedIds.length} 位球員（含 ${unblockCount} 位轉會同卡，提交後會自動送返球會）`;
+      } else {
+        message = `已喺 EA 畫面自動勾選 ${selectedIds.length} 位球員，確認後即可按 Submit 提交`;
+      }
+
+      return {
+        success: true,
+        selectedCount: selectedIds.length,
+        message,
+      };
+    } catch (err) {
+      return {
+        success: false,
+        selectedCount: 0,
+        message: `自動勾選錯誤：${String(err)}`,
+      };
+    }
+  }
+
   public async submitStreamlinedItems(
     challenge: StreamlinedSBCChallenge,
     items: NormalizedPlayerItem[]
@@ -2104,34 +3007,13 @@ export class RealEABridge implements CompanionBridge {
         };
       }
 
-      // Safe mode: clear stale selection then select items inside EA's native One-Click SBC screen
-      const vm = safeCall(workAreaCtrl, 'getViewModel') ?? workAreaCtrl?._viewModel;
-      if (vm && typeof vm.selectItem === 'function') {
-        if (typeof vm.clearSelection === 'function') safeCall(vm, 'clearSelection');
-        else if (typeof vm.deselectAll === 'function') safeCall(vm, 'deselectAll');
-        else if (typeof vm.resetSelection === 'function') safeCall(vm, 'resetSelection');
-
-        const selectedIds: number[] = [];
-        for (const it of items) {
-          if (it.rawRef) {
-            safeCall(vm, 'selectItem', it.rawRef);
-            if (it.id > 0) selectedIds.push(it.id);
-          }
-        }
-        recordSavedSBCSquad(pw, challenge.id, selectedIds);
-        safeCall(workAreaCtrl, 'refresh');
-        safeCall(workAreaCtrl, 'updateView');
-        safeCall(workAreaCtrl, 'renderView');
-        const unblockCount = items.filter(
-          (p) => Boolean(p && !p.isStorage && !p.isUnassigned && !p.isTransferList && p.hasTransferListDuplicate)
-        ).length;
+      // Safe mode: select items inside EA's native One-Click SBC screen so the user reviews & clicks Submit manually
+      const selRes = await this.selectStreamlinedItems(challenge, items);
+      if (selRes.success && selRes.selectedCount > 0) {
         return {
           success: true,
           newScore: challenge.currentScore,
-          message:
-            unblockCount > 0
-              ? `已喺 EA 畫面勾選 ${selectedIds.length} 位球員（含 ${unblockCount} 位轉會同卡，提交後會自動送返球會）`
-              : `已喺 EA 畫面勾選 ${selectedIds.length} 位球員，請自行檢查後按提交`,
+          message: selRes.message,
         };
       }
 
@@ -2160,7 +3042,7 @@ export class RealEABridge implements CompanionBridge {
       return {
         success: false,
         newScore: challenge.currentScore,
-        message: '請喺 EA 原生 Streamlined 畫面確認已選球員後手動提交',
+        message: selRes.message || '請喺 EA 原生 Streamlined 畫面確認已選球員後手動提交',
       };
     } catch (err) {
       return {
@@ -2707,7 +3589,141 @@ function markEAItemPilesDirty(
   }
 }
 
-function collectMountedControllers(pw: any): any[] {
+function isControllerViewDisconnected(ctrl: any): boolean {
+  try {
+    const view = safeCall(ctrl, 'getView') ?? ctrl?._view ?? ctrl?.view;
+    if (!view) return false;
+    const rootEl = safeCall(view, 'getRootElement') ?? view.__root ?? view._root;
+    return Boolean(rootEl && rootEl.isConnected === false);
+  } catch {
+    return false;
+  }
+}
+
+function getControllerViewModel(ctrl: any): any {
+  if (!ctrl || typeof ctrl !== 'object') return null;
+  const direct =
+    safeCall(ctrl, 'getViewModel') ?? ctrl._viewModel ?? ctrl.viewModel ?? ctrl.viewmodel;
+  if (direct && typeof direct === 'object') return direct;
+  const view = safeCall(ctrl, 'getView') ?? ctrl._view ?? ctrl.view;
+  if (view && typeof view === 'object') {
+    const fromView =
+      safeCall(view, 'getViewModel') ?? view._viewModel ?? view.viewModel ?? view.viewmodel;
+    if (fromView && typeof fromView === 'object') return fromView;
+  }
+  return null;
+}
+
+function hasAnyFunction(obj: any, names: string[]): boolean {
+  if (!obj || typeof obj !== 'object') return false;
+  return names.some((n) => typeof obj[n] === 'function');
+}
+
+function isLikelyChallengeObject(ch: any): boolean {
+  if (!ch || typeof ch !== 'object') return false;
+  if (Array.isArray(ch.eligibilityRequirements)) return true;
+  if (
+    typeof ch.scoreRequirement === 'number' ||
+    typeof ch.targetScore === 'number' ||
+    typeof ch.requiredScore === 'number' ||
+    typeof ch.scoreTarget === 'number'
+  ) {
+    return true;
+  }
+  if (
+    ch.isStreamlined === true ||
+    ch.isOneClick === true ||
+    String(ch.challengeType ?? '').toUpperCase() === 'STREAMLINED'
+  ) {
+    return true;
+  }
+  if (
+    ch.squad &&
+    typeof ch.squad === 'object' &&
+    (typeof ch.squad.getPlayers === 'function' || Array.isArray(ch.squad._players))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function isLikelyStreamlinedChallengeObj(ch: any): boolean {
+  if (!ch || typeof ch !== 'object') return false;
+  const targetNum = Number(
+    ch.scoreRequirement ?? ch.targetScore ?? ch.requiredScore ?? ch.scoreTarget
+  );
+  return Boolean(
+    ch.isStreamlined === true ||
+      ch.isOneClick === true ||
+      String(ch.challengeType ?? '').toUpperCase() === 'STREAMLINED' ||
+      (Number.isFinite(targetNum) && targetNum > 0)
+  );
+}
+
+function scoreOneClickController(ctrl: any): number {
+  if (!ctrl || typeof ctrl !== 'object') return 0;
+  if (safeCall(ctrl, 'isViewDisplayed') === false) return 0;
+  if (isControllerViewDisconnected(ctrl)) return 0;
+
+  const clsName = String(ctrl.className ?? ctrl.constructor?.name ?? '');
+  const view = safeCall(ctrl, 'getView') ?? ctrl._view ?? ctrl.view;
+  const viewClsName = String(view?.className ?? view?.constructor?.name ?? '');
+  const vm = getControllerViewModel(ctrl);
+  const selectFns = [
+    'selectItem',
+    'selectItems',
+    'setSelectedItems',
+    'addSelectedItem',
+    'addItem',
+    'toggleItemSelection',
+    'toggleItem',
+    'toggleSelection',
+    'setItemSelected',
+    'selectItemById',
+    'toggleItemById',
+  ];
+  const stateFns = ['getSelectionLimit', 'getSelectedItems', 'getSelectedItemIds'];
+
+  let score = 0;
+  if (/OneClickSBCWorkArea|StreamlinedSBCWorkArea/i.test(clsName)) score += 12;
+  else if (/OneClickSBC|StreamlinedSBC/i.test(clsName)) score += 7;
+  if (/OneClickSBCWorkArea|StreamlinedSBCWorkArea/i.test(viewClsName)) score += 10;
+  else if (/OneClickSBC|StreamlinedSBC/i.test(viewClsName)) score += 5;
+
+  const vmHasSelect = hasAnyFunction(vm, selectFns);
+  const ctrlHasSelect = hasAnyFunction(ctrl, [...selectFns, 'onItemSelected', 'onSelectItem']);
+  const vmHasState =
+    hasAnyFunction(vm, stateFns) ||
+    Boolean(vm && (vm.selectedItems || vm._selectedItems || vm.selectedItemIds || vm._selectedItemIds));
+  const ctrlHasState =
+    hasAnyFunction(ctrl, stateFns) ||
+    Boolean(ctrl.selectedItems || ctrl._selectedItems || ctrl.selectedItemIds || ctrl._selectedItemIds);
+
+  if (vmHasSelect) score += 10;
+  if (ctrlHasSelect) score += 7;
+  if (vmHasState) score += 5;
+  if (ctrlHasState) score += 4;
+
+  // Avoid matching generic list controllers that only have an unrelated addItem/selectedItems
+  if (score > 0 && !/OneClickSBC|StreamlinedSBC/i.test(`${clsName} ${viewClsName}`)) {
+    const ch =
+      ctrl._challenge ??
+      ctrl.challenge ??
+      ctrl._sbcChallenge ??
+      vm?.challenge ??
+      vm?._challenge ??
+      view?.challenge;
+    const hasStreamlinedHint =
+      isLikelyStreamlinedChallengeObj(ch) ||
+      hasAnyFunction(vm, ['getSelectionLimit']) ||
+      hasAnyFunction(ctrl, ['getSelectionLimit']);
+    if (!hasStreamlinedHint) return 0;
+  }
+
+  return score;
+}
+
+function collectMountedControllers(pw: any, includeViewless = false): any[] {
   const mounted: any[] = [];
   const seen = new Set<any>();
 
@@ -2720,17 +3736,19 @@ function collectMountedControllers(pw: any): any[] {
   const traverse = (start: any) => {
     if (!start) return;
     const stack: any[] = [start];
-    for (let steps = 0; stack.length && steps < 400; steps++) {
+    for (let steps = 0; stack.length && steps < 500; steps++) {
       const ctrl = stack.pop();
       if (!ctrl || seen.has(ctrl)) continue;
       seen.add(ctrl);
 
-      const view = safeCall(ctrl, 'getView') ?? ctrl._view;
+      const view = safeCall(ctrl, 'getView') ?? ctrl._view ?? ctrl.view;
       if (view) {
-        const rootEl = safeCall(view, 'getRootElement') ?? view.__root;
+        const rootEl = safeCall(view, 'getRootElement') ?? view.__root ?? view._root;
         if (!rootEl || rootEl.isConnected !== false) {
           mounted.push(ctrl);
         }
+      } else if (includeViewless && safeCall(ctrl, 'isViewDisplayed') !== false) {
+        mounted.push(ctrl);
       }
 
       pushNext(stack, safeCall(ctrl, 'getPresentedViewController'));
@@ -2742,6 +3760,14 @@ function collectMountedControllers(pw: any): any[] {
       pushNext(stack, safeCall(ctrl, 'getCurrentController'));
       pushNext(stack, ctrl.currentController);
       pushNext(stack, ctrl._currentController);
+      pushNext(stack, safeCall(ctrl, 'getTopViewController'));
+      pushNext(stack, ctrl.topViewController);
+      pushNext(stack, ctrl._topViewController);
+      pushNext(stack, safeCall(ctrl, 'getWorkAreaController'));
+      pushNext(stack, ctrl.workAreaController);
+      pushNext(stack, ctrl._workAreaController);
+      pushNext(stack, ctrl.workAreaViewController);
+      pushNext(stack, ctrl._workAreaViewController);
       pushNext(stack, ctrl.listViewController);
       pushNext(stack, ctrl._listViewController);
       pushNext(stack, ctrl.leftController);
@@ -2750,12 +3776,26 @@ function collectMountedControllers(pw: any): any[] {
       pushNext(stack, ctrl._rightController);
       pushNext(stack, ctrl.detailViewController);
       pushNext(stack, ctrl._detailViewController);
+      pushNext(stack, ctrl.contentViewController);
+      pushNext(stack, ctrl._contentViewController);
+      pushNext(stack, ctrl.sbcViewController);
+      pushNext(stack, ctrl._sbcViewController);
+      pushNext(stack, ctrl.searchViewController);
+      pushNext(stack, ctrl._searchViewController);
+      pushNext(stack, ctrl.clubViewController);
+      pushNext(stack, ctrl._clubViewController);
 
-      const children =
-        (Array.isArray(ctrl.childViewControllers) ? ctrl.childViewControllers : null) ??
-        (Array.isArray(ctrl._childViewControllers) ? ctrl._childViewControllers : null);
-      if (children) {
-        for (const ch of children) pushNext(stack, ch);
+      for (const list of [
+        ctrl.childViewControllers,
+        ctrl._childViewControllers,
+        ctrl.viewControllers,
+        ctrl._viewControllers,
+        ctrl.subViewControllers,
+        ctrl._subViewControllers,
+      ]) {
+        if (Array.isArray(list)) {
+          for (const ch of list) pushNext(stack, ch);
+        }
       }
     }
   };
@@ -2771,6 +3811,15 @@ function collectMountedControllers(pw: any): any[] {
     // Prioritize the active screen branch first, then walk full tree for split/nested views
     if (active) traverse(active);
     if (root) traverse(root);
+    const lastOneClick = pw?.__FC27E_LAST_ONE_CLICK_CTRL__;
+    if (
+      lastOneClick &&
+      typeof lastOneClick === 'object' &&
+      !isControllerViewDisconnected(lastOneClick) &&
+      safeCall(lastOneClick, 'isViewDisplayed') !== false
+    ) {
+      traverse(lastOneClick);
+    }
   } catch {
     // ignore
   }
@@ -3384,6 +4433,9 @@ export function installEAPrototypeHooks(handlersRef: { current: CardHookHandlers
       try {
         const root = this.__mainViewDiv || this.__root || this.getRootElement?.();
         if (root && item && Number(item.definitionId ?? item.id ?? 0) > 0) {
+          if (typeof root.setAttribute === 'function' && Number(item.id ?? 0) > 0) {
+            root.setAttribute('data-fc27e-item-id', String(item.id));
+          }
           pw.__FC27E_HOOK_HANDLERS__?.current?.onRenderCard(root, normalizeEAItem(item));
         }
       } catch {
@@ -3484,20 +4536,49 @@ export function installEAPrototypeHooks(handlersRef: { current: CardHookHandlers
     }
   }
 
-  if (pw.UTOneClickSBCWorkAreaView?.prototype) {
-    for (const method of ['init', 'render']) {
-      hookOnce(pw.UTOneClickSBCWorkAreaView.prototype, method, (orig) => function (this: any, ...args: any[]) {
-        const res = orig.apply(this, args);
-        try {
-          const root = this.getRootElement?.() || this.__root;
-          if (root) {
-            pw.__FC27E_HOOK_HANDLERS__?.current?.onSBCPanelReady(root);
+  for (const ViewCtor of [pw.UTOneClickSBCWorkAreaView, pw.UTStreamlinedSBCWorkAreaView]) {
+    if (ViewCtor?.prototype) {
+      for (const method of ['init', 'render', 'updateView', 'setViewModel']) {
+        hookOnce(ViewCtor.prototype, method, (orig) => function (this: any, ...args: any[]) {
+          const res = orig.apply(this, args);
+          try {
+            pw.__FC27E_LAST_ONE_CLICK_VIEW__ = this;
+            const delegateCtrl =
+              this._delegate ?? this.delegate ?? this._controller ?? this.controller;
+            if (delegateCtrl && typeof delegateCtrl === 'object') {
+              pw.__FC27E_LAST_ONE_CLICK_CTRL__ = delegateCtrl;
+            }
+            const root = this.getRootElement?.() || this.__root;
+            if (root && (method === 'init' || method === 'render')) {
+              pw.__FC27E_HOOK_HANDLERS__?.current?.onSBCPanelReady(root);
+            }
+          } catch {
+            // ignore
           }
-        } catch {
-          // ignore
-        }
-        return res;
-      });
+          return res;
+        });
+      }
+    }
+  }
+
+  for (const CtrlCtor of [
+    pw.UTOneClickSBCWorkAreaViewController,
+    pw.UTOneClickSBCViewController,
+    pw.UTOneClickSBCSplitViewController,
+    pw.UTStreamlinedSBCWorkAreaViewController,
+    pw.UTStreamlinedSBCViewController,
+  ]) {
+    if (CtrlCtor?.prototype) {
+      for (const method of ['init', 'viewDidAppear', 'viewWillAppear', 'renderView', 'updateView']) {
+        hookOnce(CtrlCtor.prototype, method, (orig) => function (this: any, ...args: any[]) {
+          try {
+            pw.__FC27E_LAST_ONE_CLICK_CTRL__ = this;
+          } catch {
+            // ignore
+          }
+          return orig.apply(this, args);
+        });
+      }
     }
   }
 

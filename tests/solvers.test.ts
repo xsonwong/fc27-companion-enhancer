@@ -3685,6 +3685,285 @@ test('v2.1.1 Cold-login first-SBC fix: awaits Club.getStats before Club.search, 
   }
 });
 
+test('v2.1.2 Streamlined SBC native selection: full controller-tree workAreaCtrl discovery, live entity resolution, stale clear, toggle/batch/row-click fallbacks, and Transfer List guard', async () => {
+  const origWindow = (globalThis as Record<string, unknown>).window;
+
+  const makeNormalized = (id: number, rating: number, rawRef: any, extra: Record<string, any> = {}) => ({
+    id,
+    definitionId: 50000 + id,
+    baseId: 50000 + id,
+    name: `Player ${id}`,
+    rating,
+    quality: 'gold' as const,
+    rarityId: 1,
+    groups: [],
+    isSpecial: false,
+    holographic: 'none' as const,
+    preferredPosition: 'CM',
+    possiblePositions: ['CM'],
+    teamId: 10,
+    normalizedClubId: 10,
+    leagueId: 13,
+    nationId: 14,
+    isIcon: false,
+    isHero: false,
+    isTradeable: false,
+    isDuplicate: false,
+    isStorage: false,
+    isUnassigned: false,
+    loans: -1,
+    isTimeLimited: false,
+    sourceTag: 'UT' as const,
+    marketPrice: 1200,
+    stats: {
+      pace: 75,
+      shooting: 75,
+      passing: 75,
+      dribbling: 75,
+      defending: 75,
+      physicality: 75,
+      skillMoves: 3,
+      weakFoot: 3,
+      playStylesPlusCount: 0,
+    },
+    rawRef,
+    ...extra,
+  });
+
+  // --- Scenario 1: Parent controller holds _challenge BEFORE child UTOneClickSBCWorkAreaViewController ---
+  // Child VM strictly requires live entity references from its own listRows (simulating EA entity identity checks)
+  const liveA = { id: 8101, definitionId: 58101, rating: 84, __live: true };
+  const liveB = { id: 8102, definitionId: 58102, rating: 85, __live: true };
+  const staleRaw = { id: 8999, definitionId: 58999, rating: 82, __live: true };
+  const liveList = [liveA, liveB, staleRaw];
+
+  const rowViewA = {
+    data: liveA,
+    selected: false,
+    isSelected() { return this.selected; },
+    setSelected(v: boolean) { this.selected = v; },
+  };
+  const rowViewB = {
+    data: liveB,
+    selected: false,
+    isSelected() { return this.selected; },
+    setSelected(v: boolean) { this.selected = v; },
+  };
+
+  let selectedRefs: any[] = [staleRaw];
+  let notifyCount = 0;
+  let workAreaUpdateCount = 0;
+  let parentSubmitUpdateCount = 0;
+
+  const vm1 = {
+    _items: liveList,
+    getSelectionLimit: () => 12,
+    getSelectedItems: () => selectedRefs.slice(),
+    clearSelection: () => {
+      selectedRefs = [];
+    },
+    selectItem: (ent: any) => {
+      // Strictly reject detached Club.search clones; only accept live entity reference!
+      if (!liveList.includes(ent)) return false;
+      if (!selectedRefs.includes(ent)) selectedRefs.push(ent);
+      return true;
+    },
+    onSelectionChanged: {
+      notify: () => {
+        notifyCount += 1;
+      },
+    },
+  };
+
+  const childWorkAreaCtrl = {
+    className: 'UTOneClickSBCWorkAreaViewController',
+    isViewDisplayed: () => true,
+    getViewModel: () => vm1,
+    getView: () => ({
+      listView: { listRows: [rowViewA, rowViewB] },
+    }),
+    updateView: () => {
+      workAreaUpdateCount += 1;
+    },
+  };
+
+  const rawChallenge = {
+    id: 8801,
+    name: 'FC 27 Streamlined POTM',
+    scoreRequirement: 500,
+    submittedScore: 100,
+    isStreamlined: true,
+  };
+
+  const parentSbcCtrl = {
+    className: 'UTOneClickSBCViewController',
+    _challenge: rawChallenge,
+    _workAreaController: childWorkAreaCtrl,
+    updateSubmitButton: () => {
+      parentSubmitUpdateCount += 1;
+    },
+  };
+
+  const fakeWin: Record<string, any> = {
+    _appMain: {
+      _rootViewController: {
+        presentedViewController: parentSbcCtrl,
+      },
+    },
+  };
+
+  (globalThis as Record<string, unknown>).window = fakeWin;
+  try {
+    const bridge = new RealEABridge();
+
+    // 1a. Full-tree discovery MUST find BOTH challenge AND child workAreaCtrl despite parent holding _challenge first
+    const ch = await bridge.getCurrentChallenge();
+    assert.ok(ch && ch.kind === 'streamlined', 'Must detect Streamlined challenge');
+    assert.equal(ch.id, '8801');
+    assert.equal(ch.targetScore, 500);
+    assert.equal(ch.currentScore, 100);
+    assert.equal(ch.maxSubmitBatch, 12, 'Must read getSelectionLimit from child workAreaCtrl VM');
+    assert.equal(
+      (ch.rawChallenge as any)?.workAreaCtrl,
+      childWorkAreaCtrl,
+      'Must preserve child workAreaCtrl instead of short-circuiting on parent controller'
+    );
+
+    // 1b. Detached Club.search clones MUST resolve to liveA/liveB, clear stale 8999, select both, and refresh views
+    const detachedA = makeNormalized(8101, 84, { id: 8101, definitionId: 58101, rating: 84, __detached: true });
+    const detachedB = makeNormalized(8102, 85, { id: 8102, definitionId: 58102, rating: 85, __detached: true });
+    const selRes = await bridge.selectStreamlinedItems(ch, [detachedA, detachedB]);
+    assert.equal(selRes.success, true, `Expected live selection success, got: ${selRes.message}`);
+    assert.equal(selRes.selectedCount, 2);
+    assert.deepEqual(selectedRefs, [liveA, liveB], 'Must clear stale item and select exact live EA entity references');
+    assert.equal(rowViewA.selected, true, 'RowView visual selected state must be synced');
+    assert.equal(rowViewB.selected, true);
+    assert.ok(notifyCount >= 1, 'VM onSelectionChanged observable must be notified');
+    assert.ok(workAreaUpdateCount >= 1, 'workAreaCtrl.updateView must be triggered');
+    assert.ok(parentSubmitUpdateCount >= 1, 'Parent controller updateSubmitButton must be triggered');
+
+    // 1c. Empty array clears EA native selection cleanly
+    const clearRes = await bridge.selectStreamlinedItems(ch, []);
+    assert.equal(clearRes.success, true);
+    assert.equal(clearRes.selectedCount, 0);
+    assert.deepEqual(selectedRefs, [], 'Clearing with [] must empty VM selectedItems');
+
+    // 1d. Transfer List items MUST be strictly rejected
+    const tlCard = makeNormalized(8103, 86, { id: 8103 }, { isTransferList: true, sourceTag: 'TL' });
+    const tlReject = await bridge.selectStreamlinedItems(ch, [tlCard]);
+    assert.equal(tlReject.success, false);
+    assert.equal(tlReject.selectedCount, 0);
+    assert.ok(tlReject.message.includes('Transfer List'));
+
+    // --- Scenario 2: toggleItemSelection-only VM (no selectItem, no clearSelection) ---
+    const tLive1 = { id: 8201, definitionId: 58201, rating: 84 };
+    const tLive2 = { id: 8202, definitionId: 58202, rating: 85 };
+    const tStale = { id: 8299, definitionId: 58299, rating: 82 };
+    const toggleSelected = new Set<any>([tStale]);
+    const toggleCalls: number[] = [];
+    const toggleVm = {
+      items: [tLive1, tLive2, tStale],
+      getSelectionLimit: () => 15,
+      getSelectedItems: () => Array.from(toggleSelected),
+      toggleItemSelection: (ent: any) => {
+        toggleCalls.push(ent.id);
+        if (toggleSelected.has(ent)) toggleSelected.delete(ent);
+        else toggleSelected.add(ent);
+      },
+    };
+    parentSbcCtrl._workAreaController = {
+      className: 'UTOneClickSBCWorkAreaViewController',
+      isViewDisplayed: () => true,
+      getViewModel: () => toggleVm,
+    } as any;
+    const chToggle = await bridge.getCurrentChallenge();
+    assert.ok(chToggle && chToggle.kind === 'streamlined');
+    const toggleRes = await bridge.selectStreamlinedItems(chToggle, [
+      makeNormalized(8201, 84, { id: 8201 }),
+      makeNormalized(8202, 85, { id: 8202 }),
+    ]);
+    assert.equal(toggleRes.success, true, `Toggle VM should succeed: ${toggleRes.message}`);
+    assert.equal(toggleRes.selectedCount, 2);
+    assert.deepEqual(
+      Array.from(toggleSelected).map((x: any) => x.id).sort(),
+      [8201, 8202],
+      'Toggle VM must unselect stale 8299 and select 8201 & 8202 exactly once without double-toggling'
+    );
+    assert.deepEqual(toggleCalls, [8299, 8201, 8202]);
+
+    // --- Scenario 3: Batch setSelectedItems-only VM ---
+    let batchSelected: any[] = [];
+    const batchVm = {
+      items: [tLive1, tLive2],
+      getSelectionLimit: () => 15,
+      getSelectedItems: () => batchSelected,
+      setSelectedItems: (arr: any[]) => {
+        batchSelected = arr.slice();
+      },
+    };
+    parentSbcCtrl._workAreaController = {
+      className: 'UTOneClickSBCWorkAreaViewController',
+      isViewDisplayed: () => true,
+      getViewModel: () => batchVm,
+    } as any;
+    const chBatch = await bridge.getCurrentChallenge();
+    assert.ok(chBatch && chBatch.kind === 'streamlined');
+    const batchRes = await bridge.selectStreamlinedItems(chBatch, [
+      makeNormalized(8201, 84, { id: 8201 }),
+      makeNormalized(8202, 85, { id: 8202 }),
+    ]);
+    assert.equal(batchRes.success, true);
+    assert.equal(batchRes.selectedCount, 2);
+    assert.deepEqual(batchSelected, [tLive1, tLive2]);
+
+    // --- Scenario 4: Pure DOM row click fallback when JS VM selection methods are absent ---
+    const makeFakeRowEl = (id: number, initiallySelected: boolean) => {
+      const classes = new Set<string>(initiallySelected ? ['listFUTItem', 'selected'] : ['listFUTItem']);
+      const el: any = {
+        isConnected: true,
+        classList: {
+          contains: (c: string) => classes.has(c),
+        },
+        getAttribute: (attr: string) => (attr === 'data-fc27e-item-id' ? String(id) : null),
+        querySelector: () => null,
+        closest: () => el,
+        click: () => {
+          if (classes.has('selected')) classes.delete('selected');
+          else classes.add('selected');
+        },
+      };
+      return el;
+    };
+    const domRowStale = makeFakeRowEl(8399, true);
+    const domRow1 = makeFakeRowEl(8301, false);
+    const domRow2 = makeFakeRowEl(8302, false);
+    const fakeRootEl = {
+      isConnected: true,
+      querySelectorAll: () => [domRowStale, domRow1, domRow2],
+    };
+    parentSbcCtrl._workAreaController = {
+      className: 'UTOneClickSBCWorkAreaViewController',
+      isViewDisplayed: () => true,
+      getView: () => ({ getRootElement: () => fakeRootEl }),
+    } as any;
+    const chDom = await bridge.getCurrentChallenge();
+    assert.ok(chDom && chDom.kind === 'streamlined');
+    const domRes = await bridge.selectStreamlinedItems(chDom, [
+      makeNormalized(8301, 84, undefined),
+      makeNormalized(8302, 85, undefined),
+    ]);
+    assert.equal(domRes.success, true, `DOM click fallback must succeed: ${domRes.message}`);
+    assert.equal(domRes.selectedCount, 2);
+    assert.equal(domRowStale.classList.contains('selected'), false, 'Stale DOM row must be deselected');
+    assert.equal(domRow1.classList.contains('selected'), true, 'Target DOM row 8301 must be selected');
+    assert.equal(domRow2.classList.contains('selected'), true, 'Target DOM row 8302 must be selected');
+  } finally {
+    if (origWindow === undefined) delete (globalThis as Record<string, unknown>).window;
+    else (globalThis as Record<string, unknown>).window = origWindow;
+  }
+});
+
+
 
 
 

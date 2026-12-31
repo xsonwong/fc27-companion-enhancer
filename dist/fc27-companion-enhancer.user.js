@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FC 27 Companion Enhancer (SBC 一鍵填陣 / fut.to 卡面增強)
 // @namespace    https://github.com/xsonwong/fc27-companion-enhancer
-// @version      2.1.1
+// @version      2.1.2
 // @description  EA SPORTS FC 27 Web App / Companion 插件：支援傳統 11 人及 FC 27 Streamlined 分數制一鍵 SBC、SBC 性價比「值唔值得做」評級與 FUT.GG/FUTBIN 快速查評、條件模板、卡面價格/Meta 徽章、Holographic/主力防呆鎖定、Fodder 庫存分析及重複卡整理。
 // @author       FC 27 Community
 // @license      MIT
@@ -1709,39 +1709,66 @@
     resolveCurrentRawChallenge() {
       const pw = getPageWindow();
       try {
-        const root = pw._appMain?._rootViewController ?? safeCall(pw.getAppMain?.(), "getRootViewController");
-        if (!root) return null;
-        const stack = [root];
-        const seen = /* @__PURE__ */ new Set();
+        const controllers = collectMountedControllers(pw, true);
         let foundSet = null;
-        for (let steps = 0; stack.length && steps < 400; steps++) {
-          const ctrl = stack.pop();
-          if (!ctrl || seen.has(ctrl)) continue;
-          seen.add(ctrl);
+        let bestWorkAreaCtrl = null;
+        let bestWorkAreaScore = 0;
+        let workAreaChallenge = null;
+        let workAreaSet = null;
+        let streamlinedChallenge = null;
+        let streamlinedSet = null;
+        let fallbackChallenge = null;
+        let fallbackSet = null;
+        for (const ctrl of controllers) {
+          if (!ctrl || typeof ctrl !== "object") continue;
           const ctrlSet = ctrl._sbcSet ?? ctrl.sbcSet ?? ctrl._set ?? ctrl.set;
           if (ctrlSet && typeof ctrlSet === "object" && (ctrlSet.awards || ctrlSet.challengesCount || ctrlSet.name)) {
             foundSet = ctrlSet;
           }
-          const vm = safeCall(ctrl, "getViewModel") ?? ctrl._viewModel;
-          const isOneClick = vm && typeof vm.selectItem === "function" && typeof vm.getSelectionLimit === "function";
-          if (isOneClick && safeCall(ctrl, "isViewDisplayed") !== false) {
-            const ch2 = ctrl._challenge ?? ctrl.challenge ?? vm.challenge ?? vm._challenge;
-            if (ch2) return { challenge: ch2, workAreaCtrl: ctrl, sbcSet: ctrlSet ?? foundSet };
+          const vm = getControllerViewModel(ctrl);
+          const view = safeCall(ctrl, "getView") ?? ctrl._view ?? ctrl.view;
+          const ch = ctrl._challenge ?? ctrl.challenge ?? ctrl._sbcChallenge ?? ctrl.sbcChallenge ?? vm?.challenge ?? vm?._challenge ?? safeCall(vm, "getChallenge") ?? view?.challenge ?? view?._challenge;
+          const oneClickScore = scoreOneClickController(ctrl);
+          if (oneClickScore > bestWorkAreaScore) {
+            bestWorkAreaScore = oneClickScore;
+            bestWorkAreaCtrl = ctrl;
+            if (isLikelyChallengeObject(ch)) {
+              workAreaChallenge = ch;
+              workAreaSet = ctrlSet ?? foundSet;
+            }
+          } else if (oneClickScore > 0 && !workAreaChallenge && isLikelyChallengeObject(ch)) {
+            workAreaChallenge = ch;
+            workAreaSet = ctrlSet ?? foundSet;
           }
-          const ch = ctrl._challenge ?? ctrl.challenge ?? vm?.challenge;
-          if (ch && (ch.eligibilityRequirements || typeof ch.scoreRequirement === "number")) {
-            return { challenge: ch, sbcSet: ctrlSet ?? foundSet };
-          }
-          for (const next of [
-            ctrl.currentController,
-            ctrl.rightController,
-            ctrl.leftController,
-            ctrl.presentedViewController,
-            ...Array.isArray(ctrl.childViewControllers) ? ctrl.childViewControllers : []
-          ]) {
-            if (next && !seen.has(next)) stack.push(next);
+          if (isLikelyChallengeObject(ch)) {
+            if (isLikelyStreamlinedChallengeObj(ch) && !streamlinedChallenge) {
+              streamlinedChallenge = ch;
+              streamlinedSet = ctrlSet ?? foundSet;
+            }
+            if (!fallbackChallenge) {
+              fallbackChallenge = ch;
+              fallbackSet = ctrlSet ?? foundSet;
+            }
           }
         }
+        const lastView = pw.__FC27E_LAST_ONE_CLICK_VIEW__;
+        const lastViewRoot = lastView && (safeCall(lastView, "getRootElement") ?? lastView.__root ?? lastView._root);
+        const lastViewAlive = Boolean(lastView && (!lastViewRoot || lastViewRoot.isConnected !== false));
+        if (lastViewAlive && !workAreaChallenge && !streamlinedChallenge) {
+          const lastVm = safeCall(lastView, "getViewModel") ?? lastView._viewModel ?? lastView.viewModel;
+          const viewCh = lastView.challenge ?? lastView._challenge ?? lastVm?.challenge ?? lastVm?._challenge ?? safeCall(lastVm, "getChallenge");
+          if (isLikelyChallengeObject(viewCh)) {
+            streamlinedChallenge = viewCh;
+          }
+        }
+        const challenge = workAreaChallenge ?? streamlinedChallenge ?? fallbackChallenge;
+        if (!challenge) return null;
+        const winningSet = (challenge === workAreaChallenge ? workAreaSet : null) ?? (challenge === streamlinedChallenge ? streamlinedSet : null) ?? fallbackSet ?? foundSet;
+        return {
+          challenge,
+          workAreaCtrl: bestWorkAreaCtrl ?? void 0,
+          sbcSet: winningSet ?? void 0
+        };
       } catch {
       }
       return null;
@@ -1783,11 +1810,16 @@
         challengesCount: setSummary?.challengesCount,
         endTime: (typeof raw.endTime === "number" && raw.endTime > 0 ? raw.endTime : void 0) ?? setSummary?.endTime
       };
-      const targetScoreNum = Number(raw.scoreRequirement ?? raw.targetScore);
-      if (raw.isStreamlined || raw.challengeType === "STREAMLINED" || resolved.workAreaCtrl || Number.isFinite(targetScoreNum) && targetScoreNum > 0) {
-        const vm = safeCall(resolved.workAreaCtrl, "getViewModel") ?? resolved.workAreaCtrl?._viewModel;
+      const vm = getControllerViewModel(resolved.workAreaCtrl);
+      const targetScoreNum = Number(
+        raw.scoreRequirement ?? raw.targetScore ?? raw.requiredScore ?? raw.scoreTarget ?? safeCall(vm, "getTargetScore") ?? vm?.targetScore ?? vm?.scoreRequirement
+      );
+      if (raw.isStreamlined || raw.isOneClick || String(raw.challengeType ?? "").toUpperCase() === "STREAMLINED" || resolved.workAreaCtrl || Number.isFinite(targetScoreNum) && targetScoreNum > 0) {
         const limit = Number(
-          safeCall(vm, "getSelectionLimit") ?? raw.maxSubmitBatch ?? 15
+          safeCall(vm, "getSelectionLimit") ?? safeCall(resolved.workAreaCtrl, "getSelectionLimit") ?? vm?.selectionLimit ?? raw.maxSubmitBatch ?? 15
+        );
+        const currentScoreRaw = Number(
+          raw.submittedScore ?? raw.currentScore ?? raw.progressScore ?? safeCall(vm, "getCurrentScore") ?? safeCall(vm, "getSubmittedScore") ?? vm?.currentScore ?? vm?.submittedScore ?? 0
         );
         const streamlined = {
           kind: "streamlined",
@@ -1795,7 +1827,7 @@
           name: String(raw.name ?? "Streamlined SBC"),
           ...sharedMeta,
           targetScore: Number.isFinite(targetScoreNum) && targetScoreNum > 0 ? targetScoreNum : 1e3,
-          currentScore: Number(raw.submittedScore ?? raw.currentScore ?? raw.progressScore ?? 0),
+          currentScore: Number.isFinite(currentScoreRaw) && currentScoreRaw >= 0 ? currentScoreRaw : 0,
           minRating: typeof raw.minRating === "number" ? raw.minRating : void 0,
           maxRating: typeof raw.maxRating === "number" ? raw.maxRating : void 0,
           maxSubmitBatch: Number.isFinite(limit) && limit > 0 ? limit : 15,
@@ -1921,6 +1953,705 @@
         return { success: false, message: `\u5132\u5B58\u932F\u8AA4\uFF1A${String(err)}` };
       }
     }
+    refreshStreamlinedViews(pw, ctrls, vms, views) {
+      try {
+        const notified = /* @__PURE__ */ new Set();
+        const notifyObs = (obs, payload) => {
+          if (!obs || typeof obs !== "object" || notified.has(obs)) return;
+          if (typeof obs.notify === "function") {
+            notified.add(obs);
+            safeCall(obs, "notify", payload);
+          }
+        };
+        const obsNames = [
+          "onSelectionChange",
+          "onSelectionChanged",
+          "onSelectedItemsChange",
+          "onSelectedItemsChanged",
+          "onItemsSelected",
+          "onScoreChange",
+          "onDataChange",
+          "onChange"
+        ];
+        for (const vm of vms) {
+          for (const fn of ["recalculateScore", "recalculate", "updateScore", "updateProgress", "updateState", "refresh"]) {
+            if (typeof vm?.[fn] === "function") safeCall(vm, fn);
+          }
+          const payload = safeCall(vm, "getSelectedItems") ?? vm?.selectedItems ?? vm?._selectedItems;
+          for (const obsName of obsNames) notifyObs(vm?.[obsName], payload);
+        }
+        const allCtrls = new Set(ctrls);
+        for (const c of collectMountedControllers(pw, true)) {
+          const clsName = String(c?.className ?? c?.constructor?.name ?? "");
+          if (scoreOneClickController(c) > 0 || /OneClickSBC|StreamlinedSBC/i.test(clsName)) {
+            allCtrls.add(c);
+          }
+        }
+        const allViews = new Set(views);
+        for (const ctrl of allCtrls) {
+          for (const obsName of obsNames) notifyObs(ctrl?.[obsName]);
+          for (const fn of [
+            "updateSelection",
+            "onSelectionChanged",
+            "updateSubmitButton",
+            "updateProgress",
+            "updateScore",
+            "updateView",
+            "renderView",
+            "refresh"
+          ]) {
+            if (typeof ctrl?.[fn] === "function") safeCall(ctrl, fn);
+          }
+          const v = safeCall(ctrl, "getView") ?? ctrl?._view ?? ctrl?.view;
+          if (v) allViews.add(v);
+        }
+        for (const view of allViews) {
+          if (!view || typeof view !== "object") continue;
+          for (const fn of [
+            "updateSelection",
+            "updateSubmitButton",
+            "updateProgress",
+            "updateScore",
+            "updateView",
+            "update",
+            "refresh",
+            "renderRows"
+          ]) {
+            if (typeof view[fn] === "function") safeCall(view, fn);
+          }
+          if (typeof view.render === "function" && view.render.length === 0) {
+            safeCall(view, "render");
+          }
+          for (const listKey of ["listView", "_listView", "itemListView", "_itemListView", "paginatedListView", "_paginatedListView"]) {
+            const lv = view[listKey];
+            if (!lv || typeof lv !== "object") continue;
+            for (const fn of ["updateSelection", "updateView", "refresh", "renderRows", "update"]) {
+              if (typeof lv[fn] === "function") safeCall(lv, fn);
+            }
+          }
+        }
+      } catch {
+      }
+    }
+    async selectStreamlinedItems(challenge, items) {
+      const pw = getPageWindow();
+      const wrapped = challenge.rawChallenge;
+      try {
+        if (items.some((p) => Boolean(p && p.isTransferList))) {
+          return {
+            success: false,
+            selectedCount: 0,
+            message: "\u4E0D\u53EF\u76F4\u63A5\u7528\u8F49\u6703\u540D\u55AE\uFF08Transfer List\uFF09\u7403\u54E1\u52FE\u9078 SBC\uFF1B\u8ACB\u53EA\u4F7F\u7528\u7403\u6703\uFF0FSBC \u5009\u5EAB\u7403\u54E1\uFF0C\u63D0\u4EA4\u5F8C\u518D\u5C07\u8F49\u6703\u540D\u55AE\u540C\u5361\u9001\u8FD4\u7403\u6703"
+          };
+        }
+        const freshResolved = this.resolveCurrentRawChallenge();
+        const ctrlCandidates = [];
+        const seenCtrls = /* @__PURE__ */ new Set();
+        const addCtrl = (ctrl, bonus = 0) => {
+          if (!ctrl || typeof ctrl !== "object" || seenCtrls.has(ctrl)) return;
+          if (isControllerViewDisconnected(ctrl) || safeCall(ctrl, "isViewDisplayed") === false) return;
+          seenCtrls.add(ctrl);
+          ctrlCandidates.push({ ctrl, score: scoreOneClickController(ctrl) + bonus });
+        };
+        addCtrl(freshResolved?.workAreaCtrl, 5);
+        addCtrl(wrapped?.workAreaCtrl, 3);
+        for (const c of collectMountedControllers(pw, true)) {
+          if (scoreOneClickController(c) > 0) addCtrl(c, 0);
+        }
+        addCtrl(pw.__FC27E_LAST_ONE_CLICK_CTRL__, 1);
+        ctrlCandidates.sort((a, b) => b.score - a.score);
+        const ctrls = ctrlCandidates.map((c) => c.ctrl);
+        const views = [];
+        const seenViews = /* @__PURE__ */ new Set();
+        const addView = (v) => {
+          if (!v || typeof v !== "object" || seenViews.has(v)) return;
+          const rootEl = safeCall(v, "getRootElement") ?? v.__root ?? v._root;
+          if (rootEl && rootEl.isConnected === false) return;
+          seenViews.add(v);
+          views.push(v);
+        };
+        for (const c of ctrls) addView(safeCall(c, "getView") ?? c._view ?? c.view);
+        addView(pw.__FC27E_LAST_ONE_CLICK_VIEW__);
+        const vms = [];
+        const seenVms = /* @__PURE__ */ new Set();
+        const addVm = (vm) => {
+          if (!vm || typeof vm !== "object" || seenVms.has(vm)) return;
+          seenVms.add(vm);
+          vms.push(vm);
+        };
+        for (const c of ctrls) addVm(getControllerViewModel(c));
+        for (const v of views) {
+          addVm(safeCall(v, "getViewModel") ?? v._viewModel ?? v.viewModel ?? v.viewmodel);
+        }
+        const liveMap = /* @__PURE__ */ new Map();
+        const allRowViews = [];
+        const allRowEls = [];
+        const seenRowViews = /* @__PURE__ */ new Set();
+        const seenRowEls = /* @__PURE__ */ new Set();
+        const getOrCreateTarget = (id) => {
+          let entry = liveMap.get(id);
+          if (!entry) {
+            entry = { rowViews: [], rowEls: [] };
+            liveMap.set(id, entry);
+          }
+          return entry;
+        };
+        const extractEntity = (obj) => {
+          if (!obj || typeof obj !== "object") return null;
+          const inner = safeCall(obj, "getData") ?? safeCall(obj, "getItem") ?? obj.data ?? obj._data ?? obj.item ?? obj._item ?? obj._itemView?.data ?? obj._itemView?._data ?? obj;
+          return inner && typeof inner === "object" ? inner : null;
+        };
+        const extractEntityId = (entry) => {
+          if (typeof entry === "number") return Number.isFinite(entry) && entry > 0 ? entry : 0;
+          if (typeof entry === "string" && /^\d+$/.test(entry.trim())) {
+            const n2 = Number(entry.trim());
+            return Number.isFinite(n2) && n2 > 0 ? n2 : 0;
+          }
+          if (!entry || typeof entry !== "object") return 0;
+          const inner = extractEntity(entry);
+          const n = Number(inner?.id ?? inner?.itemId ?? entry.id ?? entry.itemId ?? 0);
+          return Number.isFinite(n) && n > 0 ? n : 0;
+        };
+        const registerRawEntity = (ent) => {
+          if (!ent || typeof ent !== "object") return;
+          const id = Number(ent.id ?? ent.itemId ?? 0);
+          if (!Number.isFinite(id) || id <= 0) return;
+          const t = getOrCreateTarget(id);
+          if (!t.raw) t.raw = ent;
+        };
+        const registerRowView = (rv) => {
+          if (!rv || typeof rv !== "object" || seenRowViews.has(rv)) return;
+          seenRowViews.add(rv);
+          allRowViews.push(rv);
+          const ent = extractEntity(rv);
+          const id = extractEntityId(ent);
+          if (id > 0) {
+            const t = getOrCreateTarget(id);
+            if (ent && ent !== rv && !t.raw) t.raw = ent;
+            else if (ent && !t.raw && (ent.definitionId || ent.resourceId || ent.rating)) t.raw = ent;
+            if (!t.rowViews.includes(rv)) t.rowViews.push(rv);
+            const el = safeCall(rv, "getRootElement") ?? rv.__root ?? rv._root;
+            if (el && typeof el === "object" && typeof el.click === "function") {
+              if (!t.rowEls.includes(el)) t.rowEls.push(el);
+              if (!seenRowEls.has(el)) {
+                seenRowEls.add(el);
+                allRowEls.push(el);
+              }
+            }
+          }
+        };
+        const registerIterableEntities = (src) => {
+          if (!src) return;
+          if (Array.isArray(src)) {
+            for (const el of src) registerRawEntity(el);
+          } else if (src instanceof Set) {
+            for (const el of src.values()) registerRawEntity(el);
+          } else if (src instanceof Map) {
+            for (const el of src.values()) registerRawEntity(el);
+          }
+        };
+        const visitedContainers = /* @__PURE__ */ new Set();
+        const scanContainer = (obj, depth) => {
+          if (!obj || typeof obj !== "object" || visitedContainers.has(obj) || depth > 2) return;
+          visitedContainers.add(obj);
+          for (const fn of ["getItems", "getAllItems", "getEligibleItems", "getAvailableItems", "getData"]) {
+            registerIterableEntities(safeCall(obj, fn));
+          }
+          for (const prop of [
+            "items",
+            "_items",
+            "eligibleItems",
+            "_eligibleItems",
+            "availableItems",
+            "_availableItems",
+            "itemsById",
+            "_itemsById",
+            "_itemMap",
+            "data",
+            "_data"
+          ]) {
+            registerIterableEntities(obj[prop]);
+          }
+          for (const fn of ["getListRows", "getRows", "getRowViews", "getItemViews", "getSubviews", "getSubViews"]) {
+            const rows = safeCall(obj, fn);
+            if (Array.isArray(rows)) {
+              for (const rv of rows) registerRowView(rv);
+            }
+          }
+          for (const prop of [
+            "listRows",
+            "_listRows",
+            "rows",
+            "_rows",
+            "itemViews",
+            "_itemViews",
+            "subviews",
+            "_subviews",
+            "__rows"
+          ]) {
+            const rows = obj[prop];
+            if (Array.isArray(rows)) {
+              for (const rv of rows) registerRowView(rv);
+            }
+          }
+          for (const childKey of [
+            "listView",
+            "_listView",
+            "itemListView",
+            "_itemListView",
+            "paginatedListView",
+            "_paginatedListView",
+            "listViewController",
+            "_listViewController",
+            "workAreaView",
+            "_workAreaView",
+            "clubListView",
+            "storageListView"
+          ]) {
+            if (obj[childKey] && typeof obj[childKey] === "object") {
+              scanContainer(obj[childKey], depth + 1);
+            }
+          }
+        };
+        for (const vm of vms) scanContainer(vm, 0);
+        for (const ctrl of ctrls) scanContainer(ctrl, 0);
+        for (const view of views) scanContainer(view, 0);
+        const domRoots = [];
+        const seenDomRoots = /* @__PURE__ */ new Set();
+        const pushDomRoot = (el) => {
+          if (!el || typeof el.querySelectorAll !== "function" || seenDomRoots.has(el)) return;
+          if (el.isConnected === false) return;
+          seenDomRoots.add(el);
+          domRoots.push(el);
+        };
+        for (const v of views) pushDomRoot(safeCall(v, "getRootElement") ?? v.__root ?? v._root);
+        if (typeof document !== "undefined") {
+          document.querySelectorAll(
+            ".ut-one-click-sbc-work-area-view, .ut-one-click-sbc-view, .ut-streamlined-sbc-view"
+          ).forEach((el) => pushDomRoot(el));
+        }
+        for (const domRoot of domRoots) {
+          domRoot.querySelectorAll("[data-fc27e-item-id], [data-item-id]").forEach((cardEl) => {
+            const rawId = cardEl.getAttribute("data-fc27e-item-id") || cardEl.getAttribute("data-item-id") || "";
+            const id = Number(rawId);
+            if (!Number.isFinite(id) || id <= 0) return;
+            const clickable = cardEl.closest?.(
+              '.listFUTItem, li, .ut-item-row, .ut-one-click-sbc-item, [role="listitem"], [role="option"]'
+            ) ?? cardEl;
+            const t = getOrCreateTarget(id);
+            if (!t.rowEls.includes(clickable)) t.rowEls.push(clickable);
+            if (!seenRowEls.has(clickable)) {
+              seenRowEls.add(clickable);
+              allRowEls.push(clickable);
+            }
+          });
+        }
+        const isRowElSelected = (el) => {
+          if (!el) return false;
+          if (el.classList?.contains("selected") || el.classList?.contains("is-selected")) return true;
+          if (el.getAttribute?.("aria-selected") === "true") return true;
+          const cb = el.querySelector?.('input[type="checkbox"]');
+          return Boolean(cb?.checked);
+        };
+        const readSelectionSnapshot = () => {
+          let hasReadableState = false;
+          const selectedIds2 = /* @__PURE__ */ new Set();
+          const selectedEntries = [];
+          const seenEntryIds = /* @__PURE__ */ new Set();
+          const addEntry = (val, fallbackKey) => {
+            if (val === false || val === null || val === void 0) return;
+            const id = extractEntityId(val) || (fallbackKey && /^\d+$/.test(fallbackKey) ? Number(fallbackKey) : 0);
+            if (id > 0) {
+              selectedIds2.add(id);
+              if (!seenEntryIds.has(id)) {
+                seenEntryIds.add(id);
+                selectedEntries.push(typeof val === "object" ? val : liveMap.get(id)?.raw ?? id);
+              }
+            }
+          };
+          const ingestSource = (src) => {
+            if (src === void 0 || src === null) return;
+            if (Array.isArray(src)) {
+              hasReadableState = true;
+              for (const el of src) addEntry(el);
+            } else if (src instanceof Set) {
+              hasReadableState = true;
+              for (const el of src.values()) addEntry(el);
+            } else if (src instanceof Map) {
+              hasReadableState = true;
+              for (const [k, v] of src.entries()) {
+                addEntry(v && typeof v === "object" ? v : k, String(k));
+              }
+            } else if (typeof src === "object") {
+              hasReadableState = true;
+              const directId = Number(src.id ?? src.itemId ?? 0);
+              if (directId > 0 && (src.definitionId || src.resourceId)) {
+                addEntry(src);
+              } else {
+                for (const [k, v] of Object.entries(src)) addEntry(v, k);
+              }
+            }
+          };
+          for (const obj of [...vms, ...ctrls]) {
+            ingestSource(safeCall(obj, "getSelectedItems"));
+            ingestSource(obj?.selectedItems);
+            ingestSource(obj?._selectedItems);
+            ingestSource(safeCall(obj, "getSelectedItemIds"));
+            ingestSource(obj?.selectedItemIds);
+            ingestSource(obj?._selectedItemIds);
+          }
+          if (!hasReadableState) {
+            for (const rv of allRowViews) {
+              if (safeCall(rv, "isSelected") === true || rv?.selected === true || rv?._selected === true) {
+                const ent = extractEntity(rv);
+                addEntry(ent ?? rv);
+              }
+            }
+            for (const [id, target] of liveMap.entries()) {
+              if (target.rowEls.some((el) => isRowElSelected(el))) {
+                selectedIds2.add(id);
+              }
+            }
+          }
+          return { hasReadableState, selectedIds: selectedIds2, selectedEntries };
+        };
+        const apiTargets = [...vms, ...ctrls];
+        const hasAnyJsSelectionApi = apiTargets.some(
+          (t) => hasAnyFunction(t, [
+            "selectItem",
+            "selectItemById",
+            "addSelectedItem",
+            "addSelectedItemById",
+            "addItem",
+            "setItemSelected",
+            "onItemSelected",
+            "onSelectItem",
+            "setSelectedItems",
+            "selectItems",
+            "setSelectedItemIds",
+            "toggleItemSelection",
+            "toggleItem",
+            "toggleSelection",
+            "toggleItemById"
+          ])
+        );
+        const hasRowHandler = ctrls.some(
+          (c) => hasAnyFunction(c, ["_onRowSelected", "onRowSelected", "_onItemSelected", "handleRowClick"])
+        );
+        const hasDomFallback = allRowEls.length > 0;
+        if (!hasAnyJsSelectionApi && !hasRowHandler && !hasDomFallback) {
+          return {
+            success: false,
+            selectedCount: 0,
+            message: "\u672A\u5075\u6E2C\u5230 EA Streamlined \u9078\u5361\u63A7\u5236\u5668\uFF08\u8ACB\u5148\u9032\u5165 Streamlined SBC \u9078\u5361\u756B\u9762\u4E26\u78BA\u8A8D\u7403\u54E1\u5217\u8868\u5DF2\u8F09\u5165\uFF09"
+          };
+        }
+        let clearedViaBulk = false;
+        for (const target of apiTargets) {
+          for (const clearFn of [
+            "clearSelection",
+            "deselectAll",
+            "deselectAllItems",
+            "unselectAll",
+            "resetSelection",
+            "clearSelectedItems",
+            "removeAllSelectedItems"
+          ]) {
+            if (typeof target?.[clearFn] === "function") {
+              safeCall(target, clearFn);
+              clearedViaBulk = true;
+              break;
+            }
+          }
+          if (clearedViaBulk) break;
+        }
+        let afterClearSnap = readSelectionSnapshot();
+        if (afterClearSnap.selectedIds.size > 0) {
+          for (const target of apiTargets) {
+            if (typeof target?.setSelectedItems === "function") {
+              safeCall(target, "setSelectedItems", []);
+              break;
+            }
+            if (typeof target?.selectItems === "function") {
+              safeCall(target, "selectItems", []);
+              break;
+            }
+            if (typeof target?.setSelectedItemIds === "function") {
+              safeCall(target, "setSelectedItemIds", []);
+              break;
+            }
+          }
+          afterClearSnap = readSelectionSnapshot();
+        }
+        if (afterClearSnap.selectedIds.size > 0) {
+          for (const entry of afterClearSnap.selectedEntries) {
+            const entryId = extractEntityId(entry);
+            const argObj = typeof entry === "object" ? entry : liveMap.get(entryId)?.raw;
+            let handled = false;
+            for (const target of apiTargets) {
+              for (const deselFn of ["deselectItem", "unselectItem", "removeSelectedItem", "removeItem"]) {
+                if (argObj && typeof target?.[deselFn] === "function") {
+                  safeCall(target, deselFn, argObj);
+                  handled = true;
+                  break;
+                }
+              }
+              if (!handled && argObj && typeof target?.setItemSelected === "function") {
+                safeCall(target, "setItemSelected", argObj, false);
+                handled = true;
+              }
+              if (!handled) {
+                for (const togFn of ["toggleItemSelection", "toggleItem", "toggleSelection"]) {
+                  if (argObj && typeof target?.[togFn] === "function") {
+                    safeCall(target, togFn, argObj);
+                    handled = true;
+                    break;
+                  }
+                }
+              }
+              if (!handled && entryId > 0 && typeof target?.toggleItemById === "function") {
+                safeCall(target, "toggleItemById", entryId);
+                handled = true;
+              }
+              if (handled) break;
+            }
+          }
+        }
+        if (!hasAnyJsSelectionApi) {
+          for (const el of allRowEls) {
+            if (isRowElSelected(el)) {
+              const cb = el.querySelector?.('input[type="checkbox"]');
+              if (cb && cb.checked) cb.click();
+              else el.click();
+            }
+          }
+        }
+        for (const rv of allRowViews) {
+          if (typeof rv?.setSelected === "function" && (safeCall(rv, "isSelected") === true || rv.selected === true || rv._selected === true)) {
+            safeCall(rv, "setSelected", false);
+          }
+        }
+        if (items.length === 0) {
+          recordSavedSBCSquad(pw, challenge.id, []);
+          this.refreshStreamlinedViews(pw, ctrls, vms, views);
+          return {
+            success: true,
+            selectedCount: 0,
+            message: "\u5DF2\u6E05\u7A7A EA Streamlined SBC \u52FE\u9078"
+          };
+        }
+        const invokedIds = /* @__PURE__ */ new Set();
+        const getCandidateArgs = (it) => {
+          const liveRaw = liveMap.get(it.id)?.raw;
+          const args = [];
+          if (liveRaw) args.push(liveRaw);
+          if (it.rawRef && it.rawRef !== liveRaw) args.push(it.rawRef);
+          return args;
+        };
+        const isAlreadySelected = (id) => {
+          const snap = readSelectionSnapshot();
+          if (snap.hasReadableState) return snap.selectedIds.has(id);
+          return invokedIds.has(id);
+        };
+        const callAndCheck = (target, fnName, itemId, callArgs) => {
+          try {
+            const ret = target[fnName](...callArgs);
+            if (ret === false) return false;
+            const snap = readSelectionSnapshot();
+            if (snap.hasReadableState) {
+              if (snap.selectedIds.has(itemId)) {
+                invokedIds.add(itemId);
+                return true;
+              }
+              return false;
+            }
+            invokedIds.add(itemId);
+            return true;
+          } catch {
+            return false;
+          }
+        };
+        const explicitObjFns = ["selectItem", "addSelectedItem", "addItem", "onItemSelected", "onSelectItem"];
+        const explicitIdFns = ["selectItemById", "addSelectedItemById"];
+        for (const it of items) {
+          if (it.id <= 0 || isAlreadySelected(it.id)) continue;
+          const entityArgs = getCandidateArgs(it);
+          let picked = false;
+          for (const target of apiTargets) {
+            for (const fn of explicitObjFns) {
+              if (typeof target?.[fn] !== "function") continue;
+              for (const ent of entityArgs) {
+                if (callAndCheck(target, fn, it.id, [ent])) {
+                  picked = true;
+                  break;
+                }
+              }
+              if (picked) break;
+            }
+            if (!picked && typeof target?.setItemSelected === "function") {
+              for (const ent of entityArgs) {
+                if (callAndCheck(target, "setItemSelected", it.id, [ent, true])) {
+                  picked = true;
+                  break;
+                }
+              }
+            }
+            if (!picked) {
+              for (const fn of explicitIdFns) {
+                if (typeof target?.[fn] !== "function") continue;
+                if (callAndCheck(target, fn, it.id, [it.id])) {
+                  picked = true;
+                  break;
+                }
+              }
+            }
+            if (picked) break;
+          }
+        }
+        const remainingAfterL1 = items.filter((it) => it.id > 0 && !isAlreadySelected(it.id));
+        if (remainingAfterL1.length > 0) {
+          const allEntities = items.map((it) => liveMap.get(it.id)?.raw ?? it.rawRef).filter(Boolean);
+          const allIds = items.map((it) => it.id).filter((id) => id > 0);
+          for (const target of apiTargets) {
+            let batchCalled = false;
+            for (const fn of ["setSelectedItems", "selectItems"]) {
+              if (allEntities.length > 0 && typeof target?.[fn] === "function") {
+                try {
+                  const ret = target[fn](allEntities);
+                  if (ret !== false) batchCalled = true;
+                } catch {
+                }
+                if (batchCalled) break;
+              }
+            }
+            if (!batchCalled && allIds.length > 0 && typeof target?.setSelectedItemIds === "function") {
+              try {
+                const ret = target.setSelectedItemIds(allIds);
+                if (ret !== false) batchCalled = true;
+              } catch {
+              }
+            }
+            if (batchCalled) {
+              const snap = readSelectionSnapshot();
+              if (snap.hasReadableState) {
+                for (const id of allIds) {
+                  if (snap.selectedIds.has(id)) invokedIds.add(id);
+                }
+              } else {
+                for (const id of allIds) invokedIds.add(id);
+              }
+              break;
+            }
+          }
+        }
+        const toggleObjFns = ["toggleItemSelection", "toggleItem", "toggleSelection"];
+        for (const it of items) {
+          if (it.id <= 0 || isAlreadySelected(it.id)) continue;
+          const entityArgs = getCandidateArgs(it);
+          let toggled = false;
+          for (const target of apiTargets) {
+            for (const fn of toggleObjFns) {
+              if (typeof target?.[fn] !== "function") continue;
+              for (const ent of entityArgs) {
+                if (callAndCheck(target, fn, it.id, [ent])) {
+                  toggled = true;
+                  break;
+                }
+              }
+              if (toggled) break;
+            }
+            if (!toggled && typeof target?.toggleItemById === "function") {
+              if (callAndCheck(target, "toggleItemById", it.id, [it.id])) {
+                toggled = true;
+              }
+            }
+            if (toggled) break;
+          }
+        }
+        for (const it of items) {
+          if (it.id <= 0 || isAlreadySelected(it.id)) continue;
+          const rvs = liveMap.get(it.id)?.rowViews ?? [];
+          if (rvs.length === 0) continue;
+          let tapped = false;
+          for (const ctrl of ctrls) {
+            for (const fn of ["_onRowSelected", "onRowSelected", "_onItemSelected", "handleRowClick"]) {
+              if (typeof ctrl?.[fn] !== "function") continue;
+              for (const rv of rvs) {
+                if (callAndCheck(ctrl, fn, it.id, [rv])) {
+                  tapped = true;
+                  break;
+                }
+              }
+              if (tapped) break;
+            }
+            if (tapped) break;
+          }
+        }
+        for (const it of items) {
+          if (it.id <= 0 || isAlreadySelected(it.id)) continue;
+          const els = liveMap.get(it.id)?.rowEls ?? [];
+          for (const el of els) {
+            if (isRowElSelected(el)) {
+              invokedIds.add(it.id);
+              break;
+            }
+            const cb = el.querySelector?.('input[type="checkbox"]');
+            if (cb && !cb.checked) cb.click();
+            else el.click();
+            if (isRowElSelected(el) || readSelectionSnapshot().selectedIds.has(it.id)) {
+              invokedIds.add(it.id);
+              break;
+            }
+          }
+        }
+        const postSelectSnap = readSelectionSnapshot();
+        for (const it of items) {
+          const isPicked = postSelectSnap.hasReadableState ? postSelectSnap.selectedIds.has(it.id) : invokedIds.has(it.id);
+          if (!isPicked) continue;
+          for (const rv of liveMap.get(it.id)?.rowViews ?? []) {
+            if (typeof rv?.setSelected === "function" && safeCall(rv, "isSelected") !== true && rv.selected !== true) {
+              safeCall(rv, "setSelected", true);
+            }
+          }
+        }
+        this.refreshStreamlinedViews(pw, ctrls, vms, views);
+        const finalSnap = readSelectionSnapshot();
+        const targetIds = items.map((p) => p.id).filter((id) => id > 0);
+        const selectedIds = finalSnap.hasReadableState ? targetIds.filter((id) => finalSnap.selectedIds.has(id)) : targetIds.filter((id) => invokedIds.has(id) || finalSnap.selectedIds.has(id));
+        if (selectedIds.length === 0) {
+          return {
+            success: false,
+            selectedCount: 0,
+            message: "\u5DF2\u8A08\u7B97\u65B9\u6848\uFF0C\u4F46\u672A\u80FD\u65BC EA Streamlined \u756B\u9762\u52FE\u9078\u7403\u54E1\uFF08\u8ACB\u78BA\u8A8D\u5DF2\u9032\u5165 Streamlined \u9078\u5361\u756B\u9762\u4E26\u8F09\u5165\u7403\u54E1\u5217\u8868\uFF0C\u6216\u6372\u52D5\u5217\u8868\u5F8C\u518D\u8A66\uFF09"
+          };
+        }
+        recordSavedSBCSquad(pw, challenge.id, selectedIds);
+        const unblockCount = items.filter(
+          (p) => Boolean(
+            p && selectedIds.includes(p.id) && !p.isStorage && !p.isUnassigned && !p.isTransferList && p.hasTransferListDuplicate
+          )
+        ).length;
+        let message;
+        if (selectedIds.length < items.length) {
+          message = `\u5DF2\u55BA EA \u756B\u9762\u52FE\u9078 ${selectedIds.length}/${items.length} \u4F4D\u7403\u54E1\uFF08\u5176\u9918\u7403\u54E1\u53EF\u80FD\u672A\u8F09\u5165\u65BC\u76EE\u524D\u5206\u9801\uFF0C\u8ACB\u6372\u52D5\u5217\u8868\u6216\u5207\u63DB\u7BE9\u9078\u5F8C\u518D\u8A66\uFF09`;
+        } else if (unblockCount > 0) {
+          message = `\u5DF2\u55BA EA \u756B\u9762\u81EA\u52D5\u52FE\u9078 ${selectedIds.length} \u4F4D\u7403\u54E1\uFF08\u542B ${unblockCount} \u4F4D\u8F49\u6703\u540C\u5361\uFF0C\u63D0\u4EA4\u5F8C\u6703\u81EA\u52D5\u9001\u8FD4\u7403\u6703\uFF09`;
+        } else {
+          message = `\u5DF2\u55BA EA \u756B\u9762\u81EA\u52D5\u52FE\u9078 ${selectedIds.length} \u4F4D\u7403\u54E1\uFF0C\u78BA\u8A8D\u5F8C\u5373\u53EF\u6309 Submit \u63D0\u4EA4`;
+        }
+        return {
+          success: true,
+          selectedCount: selectedIds.length,
+          message
+        };
+      } catch (err) {
+        return {
+          success: false,
+          selectedCount: 0,
+          message: `\u81EA\u52D5\u52FE\u9078\u932F\u8AA4\uFF1A${String(err)}`
+        };
+      }
+    }
     async submitStreamlinedItems(challenge, items) {
       const pw = getPageWindow();
       const wrapped = challenge.rawChallenge;
@@ -1934,29 +2665,12 @@
             message: "\u4E0D\u53EF\u76F4\u63A5\u7528\u8F49\u6703\u540D\u55AE\uFF08Transfer List\uFF09\u7403\u54E1\u63D0\u4EA4 SBC\uFF1B\u8ACB\u53EA\u4F7F\u7528\u7403\u6703\uFF0FSBC \u5009\u5EAB\u7403\u54E1\uFF0C\u63D0\u4EA4\u5F8C\u518D\u5C07\u8F49\u6703\u540D\u55AE\u540C\u5361\u9001\u8FD4\u7403\u6703"
           };
         }
-        const vm = safeCall(workAreaCtrl, "getViewModel") ?? workAreaCtrl?._viewModel;
-        if (vm && typeof vm.selectItem === "function") {
-          if (typeof vm.clearSelection === "function") safeCall(vm, "clearSelection");
-          else if (typeof vm.deselectAll === "function") safeCall(vm, "deselectAll");
-          else if (typeof vm.resetSelection === "function") safeCall(vm, "resetSelection");
-          const selectedIds = [];
-          for (const it of items) {
-            if (it.rawRef) {
-              safeCall(vm, "selectItem", it.rawRef);
-              if (it.id > 0) selectedIds.push(it.id);
-            }
-          }
-          recordSavedSBCSquad(pw, challenge.id, selectedIds);
-          safeCall(workAreaCtrl, "refresh");
-          safeCall(workAreaCtrl, "updateView");
-          safeCall(workAreaCtrl, "renderView");
-          const unblockCount = items.filter(
-            (p) => Boolean(p && !p.isStorage && !p.isUnassigned && !p.isTransferList && p.hasTransferListDuplicate)
-          ).length;
+        const selRes = await this.selectStreamlinedItems(challenge, items);
+        if (selRes.success && selRes.selectedCount > 0) {
           return {
             success: true,
             newScore: challenge.currentScore,
-            message: unblockCount > 0 ? `\u5DF2\u55BA EA \u756B\u9762\u52FE\u9078 ${selectedIds.length} \u4F4D\u7403\u54E1\uFF08\u542B ${unblockCount} \u4F4D\u8F49\u6703\u540C\u5361\uFF0C\u63D0\u4EA4\u5F8C\u6703\u81EA\u52D5\u9001\u8FD4\u7403\u6703\uFF09` : `\u5DF2\u55BA EA \u756B\u9762\u52FE\u9078 ${selectedIds.length} \u4F4D\u7403\u54E1\uFF0C\u8ACB\u81EA\u884C\u6AA2\u67E5\u5F8C\u6309\u63D0\u4EA4`
+            message: selRes.message
           };
         }
         if (pw.services?.SBC?.submitStreamlinedChallenge && raw) {
@@ -1984,7 +2698,7 @@
         return {
           success: false,
           newScore: challenge.currentScore,
-          message: "\u8ACB\u55BA EA \u539F\u751F Streamlined \u756B\u9762\u78BA\u8A8D\u5DF2\u9078\u7403\u54E1\u5F8C\u624B\u52D5\u63D0\u4EA4"
+          message: selRes.message || "\u8ACB\u55BA EA \u539F\u751F Streamlined \u756B\u9762\u78BA\u8A8D\u5DF2\u9078\u7403\u54E1\u5F8C\u624B\u52D5\u63D0\u4EA4"
         };
       } catch (err) {
         return {
@@ -2383,7 +3097,97 @@
       }
     }
   }
-  function collectMountedControllers(pw) {
+  function isControllerViewDisconnected(ctrl) {
+    try {
+      const view = safeCall(ctrl, "getView") ?? ctrl?._view ?? ctrl?.view;
+      if (!view) return false;
+      const rootEl = safeCall(view, "getRootElement") ?? view.__root ?? view._root;
+      return Boolean(rootEl && rootEl.isConnected === false);
+    } catch {
+      return false;
+    }
+  }
+  function getControllerViewModel(ctrl) {
+    if (!ctrl || typeof ctrl !== "object") return null;
+    const direct = safeCall(ctrl, "getViewModel") ?? ctrl._viewModel ?? ctrl.viewModel ?? ctrl.viewmodel;
+    if (direct && typeof direct === "object") return direct;
+    const view = safeCall(ctrl, "getView") ?? ctrl._view ?? ctrl.view;
+    if (view && typeof view === "object") {
+      const fromView = safeCall(view, "getViewModel") ?? view._viewModel ?? view.viewModel ?? view.viewmodel;
+      if (fromView && typeof fromView === "object") return fromView;
+    }
+    return null;
+  }
+  function hasAnyFunction(obj, names) {
+    if (!obj || typeof obj !== "object") return false;
+    return names.some((n) => typeof obj[n] === "function");
+  }
+  function isLikelyChallengeObject(ch) {
+    if (!ch || typeof ch !== "object") return false;
+    if (Array.isArray(ch.eligibilityRequirements)) return true;
+    if (typeof ch.scoreRequirement === "number" || typeof ch.targetScore === "number" || typeof ch.requiredScore === "number" || typeof ch.scoreTarget === "number") {
+      return true;
+    }
+    if (ch.isStreamlined === true || ch.isOneClick === true || String(ch.challengeType ?? "").toUpperCase() === "STREAMLINED") {
+      return true;
+    }
+    if (ch.squad && typeof ch.squad === "object" && (typeof ch.squad.getPlayers === "function" || Array.isArray(ch.squad._players))) {
+      return true;
+    }
+    return false;
+  }
+  function isLikelyStreamlinedChallengeObj(ch) {
+    if (!ch || typeof ch !== "object") return false;
+    const targetNum = Number(
+      ch.scoreRequirement ?? ch.targetScore ?? ch.requiredScore ?? ch.scoreTarget
+    );
+    return Boolean(
+      ch.isStreamlined === true || ch.isOneClick === true || String(ch.challengeType ?? "").toUpperCase() === "STREAMLINED" || Number.isFinite(targetNum) && targetNum > 0
+    );
+  }
+  function scoreOneClickController(ctrl) {
+    if (!ctrl || typeof ctrl !== "object") return 0;
+    if (safeCall(ctrl, "isViewDisplayed") === false) return 0;
+    if (isControllerViewDisconnected(ctrl)) return 0;
+    const clsName = String(ctrl.className ?? ctrl.constructor?.name ?? "");
+    const view = safeCall(ctrl, "getView") ?? ctrl._view ?? ctrl.view;
+    const viewClsName = String(view?.className ?? view?.constructor?.name ?? "");
+    const vm = getControllerViewModel(ctrl);
+    const selectFns = [
+      "selectItem",
+      "selectItems",
+      "setSelectedItems",
+      "addSelectedItem",
+      "addItem",
+      "toggleItemSelection",
+      "toggleItem",
+      "toggleSelection",
+      "setItemSelected",
+      "selectItemById",
+      "toggleItemById"
+    ];
+    const stateFns = ["getSelectionLimit", "getSelectedItems", "getSelectedItemIds"];
+    let score = 0;
+    if (/OneClickSBCWorkArea|StreamlinedSBCWorkArea/i.test(clsName)) score += 12;
+    else if (/OneClickSBC|StreamlinedSBC/i.test(clsName)) score += 7;
+    if (/OneClickSBCWorkArea|StreamlinedSBCWorkArea/i.test(viewClsName)) score += 10;
+    else if (/OneClickSBC|StreamlinedSBC/i.test(viewClsName)) score += 5;
+    const vmHasSelect = hasAnyFunction(vm, selectFns);
+    const ctrlHasSelect = hasAnyFunction(ctrl, [...selectFns, "onItemSelected", "onSelectItem"]);
+    const vmHasState = hasAnyFunction(vm, stateFns) || Boolean(vm && (vm.selectedItems || vm._selectedItems || vm.selectedItemIds || vm._selectedItemIds));
+    const ctrlHasState = hasAnyFunction(ctrl, stateFns) || Boolean(ctrl.selectedItems || ctrl._selectedItems || ctrl.selectedItemIds || ctrl._selectedItemIds);
+    if (vmHasSelect) score += 10;
+    if (ctrlHasSelect) score += 7;
+    if (vmHasState) score += 5;
+    if (ctrlHasState) score += 4;
+    if (score > 0 && !/OneClickSBC|StreamlinedSBC/i.test(`${clsName} ${viewClsName}`)) {
+      const ch = ctrl._challenge ?? ctrl.challenge ?? ctrl._sbcChallenge ?? vm?.challenge ?? vm?._challenge ?? view?.challenge;
+      const hasStreamlinedHint = isLikelyStreamlinedChallengeObj(ch) || hasAnyFunction(vm, ["getSelectionLimit"]) || hasAnyFunction(ctrl, ["getSelectionLimit"]);
+      if (!hasStreamlinedHint) return 0;
+    }
+    return score;
+  }
+  function collectMountedControllers(pw, includeViewless = false) {
     const mounted = [];
     const seen = /* @__PURE__ */ new Set();
     const pushNext = (stack, ctrl) => {
@@ -2394,16 +3198,18 @@
     const traverse = (start) => {
       if (!start) return;
       const stack = [start];
-      for (let steps = 0; stack.length && steps < 400; steps++) {
+      for (let steps = 0; stack.length && steps < 500; steps++) {
         const ctrl = stack.pop();
         if (!ctrl || seen.has(ctrl)) continue;
         seen.add(ctrl);
-        const view = safeCall(ctrl, "getView") ?? ctrl._view;
+        const view = safeCall(ctrl, "getView") ?? ctrl._view ?? ctrl.view;
         if (view) {
-          const rootEl = safeCall(view, "getRootElement") ?? view.__root;
+          const rootEl = safeCall(view, "getRootElement") ?? view.__root ?? view._root;
           if (!rootEl || rootEl.isConnected !== false) {
             mounted.push(ctrl);
           }
+        } else if (includeViewless && safeCall(ctrl, "isViewDisplayed") !== false) {
+          mounted.push(ctrl);
         }
         pushNext(stack, safeCall(ctrl, "getPresentedViewController"));
         pushNext(stack, ctrl.presentedViewController);
@@ -2414,6 +3220,14 @@
         pushNext(stack, safeCall(ctrl, "getCurrentController"));
         pushNext(stack, ctrl.currentController);
         pushNext(stack, ctrl._currentController);
+        pushNext(stack, safeCall(ctrl, "getTopViewController"));
+        pushNext(stack, ctrl.topViewController);
+        pushNext(stack, ctrl._topViewController);
+        pushNext(stack, safeCall(ctrl, "getWorkAreaController"));
+        pushNext(stack, ctrl.workAreaController);
+        pushNext(stack, ctrl._workAreaController);
+        pushNext(stack, ctrl.workAreaViewController);
+        pushNext(stack, ctrl._workAreaViewController);
         pushNext(stack, ctrl.listViewController);
         pushNext(stack, ctrl._listViewController);
         pushNext(stack, ctrl.leftController);
@@ -2422,9 +3236,25 @@
         pushNext(stack, ctrl._rightController);
         pushNext(stack, ctrl.detailViewController);
         pushNext(stack, ctrl._detailViewController);
-        const children = (Array.isArray(ctrl.childViewControllers) ? ctrl.childViewControllers : null) ?? (Array.isArray(ctrl._childViewControllers) ? ctrl._childViewControllers : null);
-        if (children) {
-          for (const ch of children) pushNext(stack, ch);
+        pushNext(stack, ctrl.contentViewController);
+        pushNext(stack, ctrl._contentViewController);
+        pushNext(stack, ctrl.sbcViewController);
+        pushNext(stack, ctrl._sbcViewController);
+        pushNext(stack, ctrl.searchViewController);
+        pushNext(stack, ctrl._searchViewController);
+        pushNext(stack, ctrl.clubViewController);
+        pushNext(stack, ctrl._clubViewController);
+        for (const list of [
+          ctrl.childViewControllers,
+          ctrl._childViewControllers,
+          ctrl.viewControllers,
+          ctrl._viewControllers,
+          ctrl.subViewControllers,
+          ctrl._subViewControllers
+        ]) {
+          if (Array.isArray(list)) {
+            for (const ch of list) pushNext(stack, ch);
+          }
         }
       }
     };
@@ -2435,6 +3265,10 @@
       const active = safeCall(currentView, "getCurrentController") ?? currentView?.currentController;
       if (active) traverse(active);
       if (root) traverse(root);
+      const lastOneClick = pw?.__FC27E_LAST_ONE_CLICK_CTRL__;
+      if (lastOneClick && typeof lastOneClick === "object" && !isControllerViewDisconnected(lastOneClick) && safeCall(lastOneClick, "isViewDisplayed") !== false) {
+        traverse(lastOneClick);
+      }
     } catch {
     }
     return mounted;
@@ -2922,6 +3756,9 @@
         try {
           const root = this.__mainViewDiv || this.__root || this.getRootElement?.();
           if (root && item && Number(item.definitionId ?? item.id ?? 0) > 0) {
+            if (typeof root.setAttribute === "function" && Number(item.id ?? 0) > 0) {
+              root.setAttribute("data-fc27e-item-id", String(item.id));
+            }
             pw.__FC27E_HOOK_HANDLERS__?.current?.onRenderCard(root, normalizeEAItem(item));
           }
         } catch {
@@ -3005,19 +3842,45 @@
         });
       }
     }
-    if (pw.UTOneClickSBCWorkAreaView?.prototype) {
-      for (const method of ["init", "render"]) {
-        hookOnce(pw.UTOneClickSBCWorkAreaView.prototype, method, (orig) => function(...args) {
-          const res = orig.apply(this, args);
-          try {
-            const root = this.getRootElement?.() || this.__root;
-            if (root) {
-              pw.__FC27E_HOOK_HANDLERS__?.current?.onSBCPanelReady(root);
+    for (const ViewCtor of [pw.UTOneClickSBCWorkAreaView, pw.UTStreamlinedSBCWorkAreaView]) {
+      if (ViewCtor?.prototype) {
+        for (const method of ["init", "render", "updateView", "setViewModel"]) {
+          hookOnce(ViewCtor.prototype, method, (orig) => function(...args) {
+            const res = orig.apply(this, args);
+            try {
+              pw.__FC27E_LAST_ONE_CLICK_VIEW__ = this;
+              const delegateCtrl = this._delegate ?? this.delegate ?? this._controller ?? this.controller;
+              if (delegateCtrl && typeof delegateCtrl === "object") {
+                pw.__FC27E_LAST_ONE_CLICK_CTRL__ = delegateCtrl;
+              }
+              const root = this.getRootElement?.() || this.__root;
+              if (root && (method === "init" || method === "render")) {
+                pw.__FC27E_HOOK_HANDLERS__?.current?.onSBCPanelReady(root);
+              }
+            } catch {
             }
-          } catch {
-          }
-          return res;
-        });
+            return res;
+          });
+        }
+      }
+    }
+    for (const CtrlCtor of [
+      pw.UTOneClickSBCWorkAreaViewController,
+      pw.UTOneClickSBCViewController,
+      pw.UTOneClickSBCSplitViewController,
+      pw.UTStreamlinedSBCWorkAreaViewController,
+      pw.UTStreamlinedSBCViewController
+    ]) {
+      if (CtrlCtor?.prototype) {
+        for (const method of ["init", "viewDidAppear", "viewWillAppear", "renderView", "updateView"]) {
+          hookOnce(CtrlCtor.prototype, method, (orig) => function(...args) {
+            try {
+              pw.__FC27E_LAST_ONE_CLICK_CTRL__ = this;
+            } catch {
+            }
+            return orig.apply(this, args);
+          });
+        }
       }
     }
     for (const CtrlCtor of [pw.UTSBCSquadSplitViewController, pw.UTSBCChallengesViewController]) {
@@ -3908,6 +4771,7 @@
       __publicField(this, "currentChallengeId", "trad-84-hybrid");
       __publicField(this, "maxStorage", 100);
       __publicField(this, "lastNotification", "");
+      __publicField(this, "selectedStreamlinedItemIds", []);
       __publicField(this, "syncMainViewCount", 0);
       __publicField(this, "syncMainViewHistory", []);
       this.resetData();
@@ -4247,7 +5111,10 @@
     }
     async selectChallenge(id) {
       const found = this.challenges.find((c) => c.id === id);
-      if (found) this.currentChallengeId = found.id;
+      if (found) {
+        this.currentChallengeId = found.id;
+        this.selectedStreamlinedItemIds = [];
+      }
       return found ?? null;
     }
     async getCurrentChallenge() {
@@ -4270,6 +5137,28 @@
         message: unblockCount > 0 ? `\u5DF2\u586B\u5165\u7403\u6703\uFF0F\u5009\u5EAB\u9663\u5BB9\uFF08\u542B ${unblockCount} \u4F4D\u8F49\u6703\u540C\u5361\uFF0C\u63D0\u4EA4\u5F8C\u5373\u53EF\u5C07\u8F49\u6703\u540C\u5361\u9001\u8FD4\u7403\u6703\uFF09` : `\u5DF2\u5C07 ${squad.filter(Boolean).length} \u4F4D\u7403\u54E1\u586B\u5165\u300C${challenge.name}\u300D`
       };
     }
+    async selectStreamlinedItems(challenge, items) {
+      if (items.some((p) => Boolean(p && p.isTransferList))) {
+        return {
+          success: false,
+          selectedCount: 0,
+          message: "\u4E0D\u53EF\u76F4\u63A5\u7528\u8F49\u6703\u540D\u55AE\uFF08Transfer List\uFF09\u7403\u54E1\u52FE\u9078 SBC\uFF1B\u8ACB\u53EA\u4F7F\u7528\u7403\u6703\uFF0FSBC \u5009\u5EAB\u7403\u54E1\uFF0C\u63D0\u4EA4\u5F8C\u518D\u5C07\u8F49\u6703\u540D\u55AE\u540C\u5361\u9001\u8FD4\u7403\u6703"
+        };
+      }
+      this.selectedStreamlinedItemIds = items.filter((p) => Boolean(p && p.id > 0)).map((p) => p.id);
+      if (this.selectedStreamlinedItemIds.length === 0) {
+        return {
+          success: true,
+          selectedCount: 0,
+          message: `\u5DF2\u6E05\u7A7A\u300C${challenge.name}\u300DStreamlined \u52FE\u9078`
+        };
+      }
+      return {
+        success: true,
+        selectedCount: this.selectedStreamlinedItemIds.length,
+        message: `\u5DF2\u81EA\u52D5\u52FE\u9078 ${this.selectedStreamlinedItemIds.length} \u4F4D\u7403\u54E1\u5230\u300C${challenge.name}\u300D`
+      };
+    }
     async submitStreamlinedItems(challenge, items) {
       if (items.some((p) => Boolean(p && p.isTransferList))) {
         return {
@@ -4283,6 +5172,7 @@
       this.storagePlayers = this.storagePlayers.filter((p) => !ids.has(p.id));
       this.unassignedPlayers = this.unassignedPlayers.filter((p) => !ids.has(p.id));
       this.clubPlayers = this.clubPlayers.filter((p) => !ids.has(p.id));
+      this.selectedStreamlinedItemIds = [];
       const newScore = challenge.currentScore + added;
       const idx = this.challenges.findIndex((c) => c.id === challenge.id);
       if (idx >= 0 && this.challenges[idx].kind === "streamlined") {
@@ -8926,7 +9816,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
   }
 
   // src/types.ts
-  var PLUGIN_VERSION = "2.1.1";
+  var PLUGIN_VERSION = "2.1.2";
   var REPO_HOMEPAGE_URL = "https://github.com/xsonwong/fc27-companion-enhancer";
   var USERSCRIPT_DOWNLOAD_URL = "https://raw.githubusercontent.com/xsonwong/fc27-companion-enhancer/main/dist/fc27-companion-enhancer.user.js";
   var DEFAULT_SETTINGS = {
@@ -9936,7 +10826,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
       if (navBars.length === 0) return;
       const isOnSbcScreen = Boolean(
         document.querySelector(
-          '.ut-sbc-squad-split-view, .ut-sbc-challenge-requirements-view, .ut-one-click-sbc-work-area-view, .fc27e-inline-sbc-bar, [data-fc27e-sbc-screen="1"]'
+          '.ut-sbc-squad-split-view, .ut-sbc-challenge-requirements-view, .ut-one-click-sbc-work-area-view, .ut-one-click-sbc-view, .ut-streamlined-sbc-view, .fc27e-inline-sbc-bar, [data-fc27e-sbc-screen="1"]'
         )
       );
       if (!isOnSbcScreen) {
@@ -11889,14 +12779,32 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
           this.lastStreamResult = res2;
           this.lastTradResult = null;
           this.liveDecimalRating = null;
-          const msg = res2.selectedItems.length > 0 ? `\u{1F4A7} \u91CD\u8907\u5361\u65B9\u6848\uFF1A\u9078\u4E2D ${res2.selectedItems.length} \u5F35 (+${res2.addedScore} \u5206)` : res2.warnings[0] || "\u6435\u5514\u5230\u53EF\u7528\u91CD\u8907\u5361";
-          this.setLiveStatus({
-            active: false,
-            stage: res2.selectedItems.length > 0 ? "done" : "warning",
-            message: msg,
-            percent: 100
-          });
-          this.showToast(msg, res2.selectedItems.length > 0 ? "info" : "warning");
+          if (res2.selectedItems.length > 0) {
+            this.setLiveStatus({
+              active: true,
+              stage: "save",
+              message: `\u6B63\u5728\u65BC EA Streamlined \u756B\u9762\u81EA\u52D5\u52FE\u9078 ${res2.selectedItems.length} \u4F4D\u91CD\u8907\u5361...`,
+              percent: 92
+            });
+            const selRes = await this.applyStreamlinedSelection(challenge, res2.selectedItems);
+            const msg = selRes.success ? `\u{1F4A7} \u91CD\u8907\u5361\u65B9\u6848\uFF1A\u5DF2\u81EA\u52D5\u52FE\u9078 ${selRes.selectedCount} \u5F35 (+${res2.addedScore} \u5206)` : `\u26A0\uFE0F \u5DF2\u7BE9\u9078\u91CD\u8907\u5361 ${res2.selectedItems.length} \u5F35 (+${res2.addedScore} \u5206)\uFF0C\u4F46\u672A\u80FD\u81EA\u52D5\u52FE\u9078\uFF1A${selRes.message}`;
+            this.setLiveStatus({
+              active: false,
+              stage: selRes.success ? "done" : "warning",
+              message: msg,
+              percent: 100
+            });
+            this.showToast(msg, selRes.success ? "success" : "warning");
+          } else {
+            const msg = res2.warnings[0] || "\u6435\u5514\u5230\u53EF\u7528\u91CD\u8907\u5361";
+            this.setLiveStatus({
+              active: false,
+              stage: "warning",
+              message: msg,
+              percent: 100
+            });
+            this.showToast(msg, "warning");
+          }
           void this.syncInlineSBCBarDom();
           this.deps.onStateChange?.();
           if (this.isOpen) await this.renderDrawer();
@@ -11908,9 +12816,9 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
           message: `\u5DF2\u53D6\u5F97 ${inventory.length} \u5F35\u5361\uFF0C\u8A08\u7B97 7 \u500B FC 27 Streamlined \u65B9\u6848...`,
           percent: 15
         });
-        const plans = await solveStreamlinedSBCPlansAsync(
+        const runStreamPlans = async (pool) => solveStreamlinedSBCPlansAsync(
           challenge,
-          inventory,
+          pool,
           this.deps.lockManager,
           this.deps.settings,
           activeIds,
@@ -11923,9 +12831,29 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
             });
           }
         );
+        let plans = await runStreamPlans(inventory);
+        let preferred = plans.find((p) => p.id === "balanced" && p.result.success) ?? plans.find((p) => p.result.success) ?? plans.find((p) => p.result.selectedItems.length > 0) ?? plans[0];
+        if (!this.deps.bridge.isMock && preferred.result.selectedItems.length === 0 && !retriedColdEmpty && !this.deps.bridge.hasWarmInventoryCache?.()) {
+          this.setLiveStatus({
+            active: true,
+            stage: "pool",
+            message: "\u5075\u6E2C\u5230\u9996\u6B21\u5361\u6C60\u8B80\u53D6\u672A\u5B8C\u6574\uFF0C\u6B63\u5728\u81EA\u52D5\u5237\u65B0\u5361\u6C60\u4E26\u91CD\u65B0\u8A08\u7B97 Streamlined \u65B9\u6848...",
+            percent: 15
+          });
+          this.deps.bridge.invalidateCache?.();
+          const retryPool = await this.fetchEnrichedInventory(this.handleInventoryProgress, true);
+          if (this.countClubCards(retryPool) > 0) {
+            inventory = retryPool;
+            this.lastPoolCount = inventory.length;
+            this.lastPoolRefreshAt = Date.now();
+            this.poolStale = false;
+            this.lastSolvePool = inventory.slice();
+            plans = await runStreamPlans(inventory);
+            preferred = plans.find((p) => p.id === "balanced" && p.result.success) ?? plans.find((p) => p.result.success) ?? plans.find((p) => p.result.selectedItems.length > 0) ?? plans[0];
+          }
+        }
         this.streamPlans = plans;
         this.tradPlans = [];
-        const preferred = plans.find((p) => p.id === "balanced" && p.result.success) ?? plans.find((p) => p.result.success) ?? plans.find((p) => p.result.selectedItems.length > 0) ?? plans[0];
         this.selectedPlanId = preferred.id;
         const res = preferred.result;
         this.lastStreamResult = res;
@@ -11934,10 +12862,32 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
         const validCount = plans.filter((p) => p.result.success).length;
         const tlFreed = countTransferListSlotsFreed(res.selectedItems);
         if (res.selectedItems.length > 0) {
+          this.setLiveStatus({
+            active: true,
+            stage: "save",
+            message: `\u6B63\u5728\u65BC EA Streamlined \u756B\u9762\u81EA\u52D5\u52FE\u9078\u300C${preferred.badge} ${preferred.name}\u300D(${res.selectedItems.length} \u5F35)...`,
+            percent: 92
+          });
+          const selRes = await this.applyStreamlinedSelection(challenge, res.selectedItems);
           const tlHint = tlFreed.dupUnblock > 0 ? ` \xB7 \u{1F4E4} \u63D0\u4EA4\u5F8C\u53EF\u9001\u56DE\u8F49\u6703\u540C\u5361 ${tlFreed.dupUnblock} \u4F4D` : "";
-          const msg = res.success ? `\u2705 Streamlined \u5DF2\u51FA ${validCount}/${plans.length} \u500B\u9054\u6A19\u65B9\u6848\uFF01\u9810\u9078\u300C${preferred.name}\u300D(+${res.addedScore} \u5206${tlHint})` : `\u{1F4A7} \u90E8\u5206\u9032\u5EA6\u300C${preferred.name}\u300D\uFF1A\u9078\u4E2D ${res.selectedItems.length} \u5F35 (+${res.addedScore} \u5206${tlHint})`;
-          this.setLiveStatus({ active: false, stage: "done", message: msg, percent: 100 });
-          this.showToast(msg, res.success ? "success" : "info");
+          if (selRes.success) {
+            const partialSelNote = selRes.selectedCount < res.selectedItems.length ? `\uFF08\u756B\u9762\u52FE\u9078 ${selRes.selectedCount}/${res.selectedItems.length} \u5F35\uFF09` : "";
+            const msg = res.success ? `\u2705 Streamlined \u5DF2\u51FA ${validCount}/${plans.length} \u500B\u9054\u6A19\u65B9\u6848\uFF01\u5DF2\u81EA\u52D5\u52FE\u9078\u300C${preferred.name}\u300D${selRes.selectedCount} \u5F35 (+${res.addedScore} \u5206${tlHint})${partialSelNote}` : `\u{1F4A7} \u90E8\u5206\u9032\u5EA6\u300C${preferred.name}\u300D\uFF1A\u5DF2\u81EA\u52D5\u52FE\u9078 ${selRes.selectedCount} \u5F35 (+${res.addedScore} \u5206${tlHint})${partialSelNote}`;
+            this.setLiveStatus({
+              active: false,
+              stage: selRes.selectedCount < res.selectedItems.length ? "warning" : "done",
+              message: msg,
+              percent: 100
+            });
+            this.showToast(
+              msg,
+              res.success && selRes.selectedCount === res.selectedItems.length ? "success" : "info"
+            );
+          } else {
+            const msg = `\u26A0\uFE0F \u5DF2\u51FA ${validCount}/${plans.length} \u500B\u65B9\u6848\uFF08${preferred.name} +${res.addedScore} \u5206\uFF09\uFF0C\u4F46\u672A\u80FD\u81EA\u52D5\u52FE\u9078\uFF1A${selRes.message}`;
+            this.setLiveStatus({ active: false, stage: "warning", message: msg, percent: 100 });
+            this.showToast(msg, "warning");
+          }
         } else {
           const msg = res.warnings[0] || "\u6435\u5514\u5230\u5408\u9069\u7403\u54E1";
           this.setLiveStatus({ active: false, stage: "warning", message: msg, percent: 100 });
@@ -11956,6 +12906,16 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
         this.busy = false;
         this.syncLiveStatusDom();
       }
+    }
+    async applyStreamlinedSelection(challenge, items) {
+      if (typeof this.deps.bridge.selectStreamlinedItems === "function") {
+        return this.deps.bridge.selectStreamlinedItems(challenge, items);
+      }
+      return {
+        success: true,
+        selectedCount: items.length,
+        message: items.length > 0 ? `\u5DF2\u9810\u9078 ${items.length} \u4F4D\u7403\u54E1` : "\u5DF2\u6E05\u7A7A\u9810\u9078\u7403\u54E1"
+      };
     }
     async handleSelectPlan(planId) {
       if (this.busy) return;
@@ -12020,10 +12980,31 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
       this.slotSwapHistory.clear();
       this.excludedSwapIds.clear();
       this.openSwapPickerSlot = null;
-      this.showToast(
-        `\u5DF2\u5207\u63DB\u81F3\u300C${plan.badge} ${plan.name}\u300D\uFF08${plan.result.selectedItems.length} \u5F35 \xB7 +${plan.result.addedScore} \u5206\uFF09`,
-        "info"
-      );
+      this.busy = true;
+      this.setLiveStatus({
+        active: true,
+        stage: "save",
+        message: `\u6B63\u5728\u5207\u63DB\u4E26\u52FE\u9078\u300C${plan.badge} ${plan.name}\u300D\u5230 EA \u756B\u9762...`,
+        percent: 85,
+        resetTimer: true
+      });
+      try {
+        const selRes = await this.applyStreamlinedSelection(challenge, plan.result.selectedItems);
+        const msg = selRes.success ? plan.result.selectedItems.length > 0 ? `\u5DF2\u5207\u63DB\u4E26\u81EA\u52D5\u52FE\u9078\u300C${plan.badge} ${plan.name}\u300D\uFF08${selRes.selectedCount} \u5F35 \xB7 +${plan.result.addedScore} \u5206\uFF09` : `\u5DF2\u5207\u63DB\u81F3\u300C${plan.badge} ${plan.name}\u300D\uFF08\u7121\u53EF\u7528\u7403\u54E1\uFF0C\u5DF2\u6E05\u7A7A\u52FE\u9078\uFF09` : `\u5DF2\u5207\u63DB\u81F3\u300C${plan.badge} ${plan.name}\u300D\uFF0C\u4F46\u672A\u80FD\u81EA\u52D5\u52FE\u9078\uFF1A${selRes.message}`;
+        this.setLiveStatus({
+          active: false,
+          stage: selRes.success ? "done" : "warning",
+          message: msg,
+          percent: 100
+        });
+        this.showToast(
+          msg,
+          selRes.success ? plan.result.selectedItems.length > 0 ? "success" : "info" : "warning"
+        );
+      } finally {
+        this.busy = false;
+        this.syncLiveStatusDom();
+      }
       void this.syncInlineSBCBarDom();
       this.deps.onStateChange?.();
       if (this.isOpen) await this.renderDrawer();
@@ -12359,10 +13340,18 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
         planEntry.result = updatedResult;
       }
       this.openSwapPickerSlot = null;
-      this.showToast(
-        `\u{1F504} \u5DF2\u63DB\u4EBA\uFF1A${oldItem.name} (${oldItem.rating}) \u2192 ${chosen.player.name} (${chosen.player.rating}) \xB7 +${updatedResult.addedScore} \u5206`,
-        "success"
-      );
+      this.busy = true;
+      try {
+        const selRes = await this.applyStreamlinedSelection(challenge, updatedResult.selectedItems);
+        this.showToast(
+          selRes.success ? `\u{1F504} \u5DF2\u63DB\u4EBA\u4E26\u540C\u6B65\u52FE\u9078\uFF1A${oldItem.name} (${oldItem.rating}) \u2192 ${chosen.player.name} (${chosen.player.rating}) \xB7 +${updatedResult.addedScore} \u5206` : `\u{1F504} \u5DF2\u63DB\u4EBA\uFF08${oldItem.name} \u2192 ${chosen.player.name}\uFF09\uFF0C\u4F46\u540C\u6B65\u52FE\u9078\u5931\u6557\uFF1A${selRes.message}`,
+          selRes.success ? "success" : "warning"
+        );
+      } finally {
+        this.busy = false;
+        this.syncLiveStatusDom();
+      }
+      void this.syncInlineSBCBarDom();
       this.deps.onStateChange?.();
       if (this.isOpen) await this.renderDrawer();
       return true;
@@ -12376,6 +13365,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
         this.lastTradResult = null;
         this.tradPlans = [];
       } else {
+        await this.applyStreamlinedSelection(challenge, []);
         this.lastStreamResult = null;
         this.streamPlans = [];
       }
@@ -12413,9 +13403,9 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
       });
       this.showToast(submitRes.message, submitRes.success ? "success" : "warning");
       if (submitRes.success) {
-        this.lastStreamResult = null;
-        this.streamPlans = [];
         if (this.deps.bridge.isMock || submitRes.newScore > prevScore) {
+          this.lastStreamResult = null;
+          this.streamPlans = [];
           this.handlePoolMutated({
             reason: "sbc_submit",
             challengeId: challenge.id,
@@ -12497,9 +13487,30 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
           this.lastStreamResult = res;
           this.lastTradResult = null;
           this.liveDecimalRating = null;
-          const msg = `\u{1F4CB} \u5DF2\u5957\u7528\u6A21\u677F\u300C${template.name}\u300D\uFF1A+${this.lastStreamResult.addedScore} \u5206`;
-          this.setLiveStatus({ active: false, stage: "done", message: msg, percent: 100 });
-          this.showToast(msg, "success");
+          if (this.lastStreamResult.selectedItems.length > 0) {
+            this.setLiveStatus({
+              active: true,
+              stage: "save",
+              message: `\u6B63\u5728\u65BC EA Streamlined \u756B\u9762\u81EA\u52D5\u52FE\u9078\u6A21\u677F\u300C${template.name}\u300D\u7403\u54E1...`,
+              percent: 90
+            });
+            const selRes = await this.applyStreamlinedSelection(
+              challenge,
+              this.lastStreamResult.selectedItems
+            );
+            const msg = selRes.success ? `\u{1F4CB} \u5DF2\u5957\u7528\u6A21\u677F\u300C${template.name}\u300D\u4E26\u81EA\u52D5\u52FE\u9078 ${selRes.selectedCount} \u5F35 (+${this.lastStreamResult.addedScore} \u5206)` : `\u{1F4CB} \u5DF2\u5957\u7528\u6A21\u677F\u300C${template.name}\u300D(+${this.lastStreamResult.addedScore} \u5206)\uFF0C\u4F46\u672A\u80FD\u81EA\u52D5\u52FE\u9078\uFF1A${selRes.message}`;
+            this.setLiveStatus({
+              active: false,
+              stage: selRes.success ? "done" : "warning",
+              message: msg,
+              percent: 100
+            });
+            this.showToast(msg, selRes.success ? "success" : "warning");
+          } else {
+            const msg = `\u6A21\u677F\u300C${template.name}\u300D\u672A\u6435\u5230\u5408\u9069\u7403\u54E1`;
+            this.setLiveStatus({ active: false, stage: "warning", message: msg, percent: 100 });
+            this.showToast(msg, "warning");
+          }
         }
         this.activeTab = "sbc";
         void this.syncInlineSBCBarDom();
@@ -13167,7 +14178,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
             ${streamRowsHtml}
           </div>
           <button type="button" class="fc27e-btn fc27e-btn-success" style="width:100%;" data-el="btn-submit-stream">
-            \u2713 \u63D0\u4EA4\u5462 ${preview.selectedItems.length} \u5F35\u7403\u54E1\u9032\u5EA6
+            ${this.deps.bridge.isMock ? `\u2713 \u63D0\u4EA4\u5462 ${preview.selectedItems.length} \u5F35\u7403\u54E1\u9032\u5EA6` : `\u2713 \u91CD\u65B0\u540C\u6B65\u52FE\u9078\u5462 ${preview.selectedItems.length} \u5F35\u5230 EA \u756B\u9762`}
           </button>
         </div>` : ""}
       `;

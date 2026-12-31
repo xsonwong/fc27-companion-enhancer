@@ -351,7 +351,7 @@ export class AppUI {
 
     const isOnSbcScreen = Boolean(
       document.querySelector(
-        '.ut-sbc-squad-split-view, .ut-sbc-challenge-requirements-view, .ut-one-click-sbc-work-area-view, .fc27e-inline-sbc-bar, [data-fc27e-sbc-screen="1"]'
+        '.ut-sbc-squad-split-view, .ut-sbc-challenge-requirements-view, .ut-one-click-sbc-work-area-view, .ut-one-click-sbc-view, .ut-streamlined-sbc-view, .fc27e-inline-sbc-bar, [data-fc27e-sbc-screen="1"]'
       )
     );
     if (!isOnSbcScreen) {
@@ -2792,17 +2792,34 @@ export class AppUI {
         this.lastStreamResult = res;
         this.lastTradResult = null;
         this.liveDecimalRating = null;
-        const msg =
-          res.selectedItems.length > 0
-            ? `💧 重複卡方案：選中 ${res.selectedItems.length} 張 (+${res.addedScore} 分)`
-            : res.warnings[0] || '搵唔到可用重複卡';
-        this.setLiveStatus({
-          active: false,
-          stage: res.selectedItems.length > 0 ? 'done' : 'warning',
-          message: msg,
-          percent: 100,
-        });
-        this.showToast(msg, res.selectedItems.length > 0 ? 'info' : 'warning');
+        if (res.selectedItems.length > 0) {
+          this.setLiveStatus({
+            active: true,
+            stage: 'save',
+            message: `正在於 EA Streamlined 畫面自動勾選 ${res.selectedItems.length} 位重複卡...`,
+            percent: 92,
+          });
+          const selRes = await this.applyStreamlinedSelection(challenge, res.selectedItems);
+          const msg = selRes.success
+            ? `💧 重複卡方案：已自動勾選 ${selRes.selectedCount} 張 (+${res.addedScore} 分)`
+            : `⚠️ 已篩選重複卡 ${res.selectedItems.length} 張 (+${res.addedScore} 分)，但未能自動勾選：${selRes.message}`;
+          this.setLiveStatus({
+            active: false,
+            stage: selRes.success ? 'done' : 'warning',
+            message: msg,
+            percent: 100,
+          });
+          this.showToast(msg, selRes.success ? 'success' : 'warning');
+        } else {
+          const msg = res.warnings[0] || '搵唔到可用重複卡';
+          this.setLiveStatus({
+            active: false,
+            stage: 'warning',
+            message: msg,
+            percent: 100,
+          });
+          this.showToast(msg, 'warning');
+        }
         void this.syncInlineSBCBarDom();
         this.deps.onStateChange?.();
         if (this.isOpen) await this.renderDrawer();
@@ -2816,29 +2833,62 @@ export class AppUI {
         percent: 15,
       });
 
-      const plans = await solveStreamlinedSBCPlansAsync(
-        challenge,
-        inventory,
-        this.deps.lockManager,
-        this.deps.settings,
-        activeIds,
-        (sp) => {
-          this.setLiveStatus({
-            active: true,
-            stage: 'solve',
-            message: sp.message,
-            percent: sp.percent,
-          });
-        }
-      );
+      const runStreamPlans = async (pool: NormalizedPlayerItem[]) =>
+        solveStreamlinedSBCPlansAsync(
+          challenge,
+          pool,
+          this.deps.lockManager,
+          this.deps.settings,
+          activeIds,
+          (sp) => {
+            this.setLiveStatus({
+              active: true,
+              stage: 'solve',
+              message: sp.message,
+              percent: sp.percent,
+            });
+          }
+        );
 
-      this.streamPlans = plans;
-      this.tradPlans = [];
-      const preferred =
+      let plans = await runStreamPlans(inventory);
+      let preferred =
         plans.find((p) => p.id === 'balanced' && p.result.success) ??
         plans.find((p) => p.result.success) ??
         plans.find((p) => p.result.selectedItems.length > 0) ??
         plans[0];
+
+      // Mirror cold-incomplete auto-retry for live Streamlined SBC
+      if (
+        !this.deps.bridge.isMock &&
+        preferred.result.selectedItems.length === 0 &&
+        !retriedColdEmpty &&
+        !this.deps.bridge.hasWarmInventoryCache?.()
+      ) {
+        this.setLiveStatus({
+          active: true,
+          stage: 'pool',
+          message: '偵測到首次卡池讀取未完整，正在自動刷新卡池並重新計算 Streamlined 方案...',
+          percent: 15,
+        });
+        this.deps.bridge.invalidateCache?.();
+        const retryPool = await this.fetchEnrichedInventory(this.handleInventoryProgress, true);
+        if (this.countClubCards(retryPool) > 0) {
+          inventory = retryPool;
+          this.lastPoolCount = inventory.length;
+          this.lastPoolRefreshAt = Date.now();
+          this.poolStale = false;
+          this.lastSolvePool = inventory.slice();
+          plans = await runStreamPlans(inventory);
+          preferred =
+            plans.find((p) => p.id === 'balanced' && p.result.success) ??
+            plans.find((p) => p.result.success) ??
+            plans.find((p) => p.result.selectedItems.length > 0) ??
+            plans[0];
+        }
+      }
+
+      this.streamPlans = plans;
+      this.tradPlans = [];
       this.selectedPlanId = preferred.id;
       const res = preferred.result;
       this.lastStreamResult = res;
@@ -2848,12 +2898,37 @@ export class AppUI {
       const tlFreed = countTransferListSlotsFreed(res.selectedItems);
 
       if (res.selectedItems.length > 0) {
+        this.setLiveStatus({
+          active: true,
+          stage: 'save',
+          message: `正在於 EA Streamlined 畫面自動勾選「${preferred.badge} ${preferred.name}」(${res.selectedItems.length} 張)...`,
+          percent: 92,
+        });
+        const selRes = await this.applyStreamlinedSelection(challenge, res.selectedItems);
         const tlHint = tlFreed.dupUnblock > 0 ? ` · 📤 提交後可送回轉會同卡 ${tlFreed.dupUnblock} 位` : '';
-        const msg = res.success
-          ? `✅ Streamlined 已出 ${validCount}/${plans.length} 個達標方案！預選「${preferred.name}」(+${res.addedScore} 分${tlHint})`
-          : `💧 部分進度「${preferred.name}」：選中 ${res.selectedItems.length} 張 (+${res.addedScore} 分${tlHint})`;
-        this.setLiveStatus({ active: false, stage: 'done', message: msg, percent: 100 });
-        this.showToast(msg, res.success ? 'success' : 'info');
+        if (selRes.success) {
+          const partialSelNote =
+            selRes.selectedCount < res.selectedItems.length
+              ? `（畫面勾選 ${selRes.selectedCount}/${res.selectedItems.length} 張）`
+              : '';
+          const msg = res.success
+            ? `✅ Streamlined 已出 ${validCount}/${plans.length} 個達標方案！已自動勾選「${preferred.name}」${selRes.selectedCount} 張 (+${res.addedScore} 分${tlHint})${partialSelNote}`
+            : `💧 部分進度「${preferred.name}」：已自動勾選 ${selRes.selectedCount} 張 (+${res.addedScore} 分${tlHint})${partialSelNote}`;
+          this.setLiveStatus({
+            active: false,
+            stage: selRes.selectedCount < res.selectedItems.length ? 'warning' : 'done',
+            message: msg,
+            percent: 100,
+          });
+          this.showToast(
+            msg,
+            res.success && selRes.selectedCount === res.selectedItems.length ? 'success' : 'info'
+          );
+        } else {
+          const msg = `⚠️ 已出 ${validCount}/${plans.length} 個方案（${preferred.name} +${res.addedScore} 分），但未能自動勾選：${selRes.message}`;
+          this.setLiveStatus({ active: false, stage: 'warning', message: msg, percent: 100 });
+          this.showToast(msg, 'warning');
+        }
       } else {
         const msg = res.warnings[0] || '搵唔到合適球員';
         this.setLiveStatus({ active: false, stage: 'warning', message: msg, percent: 100 });
@@ -2872,6 +2947,20 @@ export class AppUI {
       this.busy = false;
       this.syncLiveStatusDom();
     }
+  }
+
+  private async applyStreamlinedSelection(
+    challenge: StreamlinedSBCChallenge,
+    items: NormalizedPlayerItem[]
+  ): Promise<{ success: boolean; selectedCount: number; message: string }> {
+    if (typeof this.deps.bridge.selectStreamlinedItems === 'function') {
+      return this.deps.bridge.selectStreamlinedItems(challenge, items);
+    }
+    return {
+      success: true,
+      selectedCount: items.length,
+      message: items.length > 0 ? `已預選 ${items.length} 位球員` : '已清空預選球員',
+    };
   }
 
   public async handleSelectPlan(planId: SBCPlanId): Promise<void> {
@@ -2942,10 +3031,35 @@ export class AppUI {
     this.slotSwapHistory.clear();
     this.excludedSwapIds.clear();
     this.openSwapPickerSlot = null;
-    this.showToast(
-      `已切換至「${plan.badge} ${plan.name}」（${plan.result.selectedItems.length} 張 · +${plan.result.addedScore} 分）`,
-      'info'
-    );
+    this.busy = true;
+    this.setLiveStatus({
+      active: true,
+      stage: 'save',
+      message: `正在切換並勾選「${plan.badge} ${plan.name}」到 EA 畫面...`,
+      percent: 85,
+      resetTimer: true,
+    });
+    try {
+      const selRes = await this.applyStreamlinedSelection(challenge, plan.result.selectedItems);
+      const msg = selRes.success
+        ? plan.result.selectedItems.length > 0
+          ? `已切換並自動勾選「${plan.badge} ${plan.name}」（${selRes.selectedCount} 張 · +${plan.result.addedScore} 分）`
+          : `已切換至「${plan.badge} ${plan.name}」（無可用球員，已清空勾選）`
+        : `已切換至「${plan.badge} ${plan.name}」，但未能自動勾選：${selRes.message}`;
+      this.setLiveStatus({
+        active: false,
+        stage: selRes.success ? 'done' : 'warning',
+        message: msg,
+        percent: 100,
+      });
+      this.showToast(
+        msg,
+        selRes.success ? (plan.result.selectedItems.length > 0 ? 'success' : 'info') : 'warning'
+      );
+    } finally {
+      this.busy = false;
+      this.syncLiveStatusDom();
+    }
     void this.syncInlineSBCBarDom();
     this.deps.onStateChange?.();
     if (this.isOpen) await this.renderDrawer();
@@ -3335,10 +3449,20 @@ export class AppUI {
     }
     this.openSwapPickerSlot = null;
 
-    this.showToast(
-      `🔄 已換人：${oldItem.name} (${oldItem.rating}) → ${chosen.player.name} (${chosen.player.rating}) · +${updatedResult.addedScore} 分`,
-      'success'
-    );
+    this.busy = true;
+    try {
+      const selRes = await this.applyStreamlinedSelection(challenge, updatedResult.selectedItems);
+      this.showToast(
+        selRes.success
+          ? `🔄 已換人並同步勾選：${oldItem.name} (${oldItem.rating}) → ${chosen.player.name} (${chosen.player.rating}) · +${updatedResult.addedScore} 分`
+          : `🔄 已換人（${oldItem.name} → ${chosen.player.name}），但同步勾選失敗：${selRes.message}`,
+        selRes.success ? 'success' : 'warning'
+      );
+    } finally {
+      this.busy = false;
+      this.syncLiveStatusDom();
+    }
+    void this.syncInlineSBCBarDom();
     this.deps.onStateChange?.();
     if (this.isOpen) await this.renderDrawer();
     return true;
@@ -3353,6 +3477,7 @@ export class AppUI {
       this.lastTradResult = null;
       this.tradPlans = [];
     } else {
+      await this.applyStreamlinedSelection(challenge, []);
       this.lastStreamResult = null;
       this.streamPlans = [];
     }
@@ -3393,10 +3518,11 @@ export class AppUI {
     });
     this.showToast(submitRes.message, submitRes.success ? 'success' : 'warning');
     if (submitRes.success) {
-      this.lastStreamResult = null;
-      this.streamPlans = [];
-      // If submission actually consumed cards (Mock or direct submit API), auto-refresh pool
+      // Only clear solved plan UI & trigger pool mutation when cards were actually consumed (Mock or direct submit API).
+      // When live EA safe-mode only re-synced native selection, keep plans & 1-click swap visible until user clicks Submit!
       if (this.deps.bridge.isMock || submitRes.newScore > prevScore) {
+        this.lastStreamResult = null;
+        this.streamPlans = [];
         this.handlePoolMutated({
           reason: 'sbc_submit',
           challengeId: challenge.id,
@@ -3485,9 +3611,32 @@ export class AppUI {
         this.lastStreamResult = res as StreamlinedSolveResult;
         this.lastTradResult = null;
         this.liveDecimalRating = null;
-        const msg = `📋 已套用模板「${template.name}」：+${this.lastStreamResult.addedScore} 分`;
-        this.setLiveStatus({ active: false, stage: 'done', message: msg, percent: 100 });
-        this.showToast(msg, 'success');
+        if (this.lastStreamResult.selectedItems.length > 0) {
+          this.setLiveStatus({
+            active: true,
+            stage: 'save',
+            message: `正在於 EA Streamlined 畫面自動勾選模板「${template.name}」球員...`,
+            percent: 90,
+          });
+          const selRes = await this.applyStreamlinedSelection(
+            challenge,
+            this.lastStreamResult.selectedItems
+          );
+          const msg = selRes.success
+            ? `📋 已套用模板「${template.name}」並自動勾選 ${selRes.selectedCount} 張 (+${this.lastStreamResult.addedScore} 分)`
+            : `📋 已套用模板「${template.name}」(+${this.lastStreamResult.addedScore} 分)，但未能自動勾選：${selRes.message}`;
+          this.setLiveStatus({
+            active: false,
+            stage: selRes.success ? 'done' : 'warning',
+            message: msg,
+            percent: 100,
+          });
+          this.showToast(msg, selRes.success ? 'success' : 'warning');
+        } else {
+          const msg = `模板「${template.name}」未搵到合適球員`;
+          this.setLiveStatus({ active: false, stage: 'warning', message: msg, percent: 100 });
+          this.showToast(msg, 'warning');
+        }
       }
       this.activeTab = 'sbc';
       void this.syncInlineSBCBarDom();
@@ -4389,7 +4538,11 @@ export class AppUI {
             ${streamRowsHtml}
           </div>
           <button type="button" class="fc27e-btn fc27e-btn-success" style="width:100%;" data-el="btn-submit-stream">
-            ✓ 提交呢 ${preview.selectedItems.length} 張球員進度
+            ${
+              this.deps.bridge.isMock
+                ? `✓ 提交呢 ${preview.selectedItems.length} 張球員進度`
+                : `✓ 重新同步勾選呢 ${preview.selectedItems.length} 張到 EA 畫面`
+            }
           </button>
         </div>`
             : ''

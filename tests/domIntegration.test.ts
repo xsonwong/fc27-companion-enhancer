@@ -185,24 +185,58 @@ test('Built min bundle mounts idempotently in jsdom and runs SBC solve, Streamli
     );
   }
 
-  // Switch to FC 27 Streamlined SBC, solve multi-plan, and test single-item swap before submit
+  // Switch to FC 27 Streamlined SBC, solve multi-plan, verify auto-selection on solve/plan-switch/swap/clear, then submit
   await api.bridge.selectChallenge('streamlined-potm');
   const streamRes = await api.ui.handleSolveCurrent('complete');
   assert.ok(streamRes && streamRes.success === true);
   assert.ok(streamRes.selectedItems.length > 0);
+  assert.deepEqual(
+    Array.from(api.bridge.selectedStreamlinedItemIds),
+    Array.from(streamRes.selectedItems, (p: any) => p.id),
+    'v2.1.2: Streamlined auto-solve must immediately select solved players via bridge.selectStreamlinedItems without clicking Submit'
+  );
   await new Promise((r) => setTimeout(r, 20));
+
+  // Switching Streamlined plan must immediately sync native selection to the new plan
+  await api.ui.handleSelectPlan('no_storage');
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(
+    api.bridge.selectedStreamlinedItemIds.length > 0,
+    'Switching Streamlined plan must auto-select the newly chosen plan items'
+  );
+  await api.ui.handleSelectPlan('balanced');
+  await new Promise((r) => setTimeout(r, 20));
+  const selectedIdsBeforeSwap = Array.from(api.bridge.selectedStreamlinedItemIds);
+
   const streamSlot0LabelBefore = win.document
     .querySelector('[data-stream-slot="0"] > span')
     ?.textContent?.trim();
   const swapStreamBtn = win.document.querySelector('[data-swap-stream="0"]') as HTMLButtonElement;
   assert.ok(swapStreamBtn, 'Expected 1-click swap button on streamlined item 0');
   swapStreamBtn.click();
-  await new Promise((r) => setTimeout(r, 30));
+  await new Promise((r) => setTimeout(r, 40));
   const streamSlot0LabelAfter = win.document
     .querySelector('[data-stream-slot="0"] > span')
     ?.textContent?.trim();
   assert.ok(streamSlot0LabelBefore && streamSlot0LabelAfter);
   assert.notEqual(streamSlot0LabelAfter, streamSlot0LabelBefore, 'Streamlined item 0 should swap to a new card');
+  assert.notEqual(
+    api.bridge.selectedStreamlinedItemIds[0],
+    selectedIdsBeforeSwap[0],
+    '1-click swap on Streamlined SBC must immediately update native selection'
+  );
+
+  // Clearing Streamlined SBC must unselect everything on EA screen, then re-solve and submit
+  await api.ui.handleClearCurrent();
+  assert.deepEqual(
+    Array.from(api.bridge.selectedStreamlinedItemIds),
+    [],
+    'Clearing Streamlined SBC must clear native selection'
+  );
+  const reSolvedStream = await api.ui.handleSolveCurrent('complete');
+  assert.ok(reSolvedStream && reSolvedStream.success === true);
+  assert.equal(api.bridge.selectedStreamlinedItemIds.length, reSolvedStream.selectedItems.length);
+
   await api.ui.handleSubmitStreamlined();
   const updatedChallenge = await api.bridge.getCurrentChallenge();
   assert.ok(updatedChallenge.currentScore >= updatedChallenge.targetScore);
@@ -813,7 +847,7 @@ test('v2.0.0 FUT.to Native UI × PaleTools SBC Suite: native left-nav workspace,
     win.eval(bundleCode);
     const api = win.__FC27_ENHANCER__;
     assert.ok(api);
-    assert.equal(api.version, '2.1.1');
+    assert.equal(api.version, '2.1.2');
 
     // 1. Native Left-Nav (.ut-tab-bar) + FUT.to full-workspace mode + backup FAB pill
     api.ui.syncNativeNav();
