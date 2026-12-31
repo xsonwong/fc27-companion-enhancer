@@ -1529,6 +1529,57 @@ export class AppUI {
     return items;
   }
 
+  private countClubCards(items: NormalizedPlayerItem[]): number {
+    let count = 0;
+    for (const p of items) {
+      if (!p.isStorage && !p.isUnassigned && !p.isTransferList) count += 1;
+    }
+    return count;
+  }
+
+  /**
+   * Fetches inventory for SBC solving / templates with automatic cold-login recovery:
+   * on live EA, if the first read returns 0 Club players, immediately invalidates caches
+   * and performs one clean forceRefresh retry so the first SBC after login never fails
+   * with a stale/empty Club pool.
+   */
+  private async fetchSolveReadyInventory(
+    onProgress?: (progress: InventoryProgress) => void
+  ): Promise<{ inventory: NormalizedPlayerItem[]; retriedColdEmpty: boolean }> {
+    let inventory = await this.fetchEnrichedInventory(onProgress, false);
+    let retriedColdEmpty = false;
+
+    if (!this.deps.bridge.isMock && this.countClubCards(inventory) === 0) {
+      retriedColdEmpty = true;
+      this.deps.bridge.invalidateCache?.();
+      this.setLiveStatus({
+        active: true,
+        stage: 'pool',
+        message: '首次讀取球會未就緒，正在自動重新讀取卡池...',
+        percent: 12,
+      });
+      const fastRetry =
+        typeof window !== 'undefined' &&
+        Boolean((window as unknown as Record<string, unknown>).__FC27_FAST_RETRY__);
+      await new Promise<void>((r) => setTimeout(r, fastRetry ? 10 : 450));
+      inventory = await this.fetchEnrichedInventory(onProgress, true);
+    }
+
+    const clubCount = this.countClubCards(inventory);
+    if (this.deps.bridge.isMock || clubCount > 0) {
+      this.lastPoolCount = inventory.length;
+      this.lastPoolRefreshAt = Date.now();
+      this.poolStale = false;
+      this.lastSolvePool = inventory.slice();
+    } else {
+      this.lastPoolCount = inventory.length;
+      this.poolStale = true;
+      this.lastSolvePool = [];
+    }
+
+    return { inventory, retriedColdEmpty };
+  }
+
   /**
    * Zero-network inventory getter for non-destructive tabs (Locks / Fodder):
    * immediately reuses warm local Club+Storage snapshot (or lastSolvePool) without hitting EA.
@@ -1551,10 +1602,16 @@ export class AppUI {
       }
     }
     const items = await this.fetchEnrichedInventory(onProgress, false);
+    const clubCount = this.countClubCards(items);
     this.lastPoolCount = items.length;
-    this.lastPoolRefreshAt = Date.now();
-    this.poolStale = false;
-    this.lastSolvePool = items.slice();
+    if (this.deps.bridge.isMock || clubCount > 0) {
+      this.lastPoolRefreshAt = Date.now();
+      this.poolStale = false;
+      this.lastSolvePool = items.slice();
+    } else {
+      this.poolStale = true;
+      this.lastSolvePool = [];
+    }
     return items;
   }
 
@@ -2597,53 +2654,90 @@ export class AppUI {
 
     try {
       const activeIds = await this.deps.bridge.getActiveSquadPlayerIds();
-      const inventory = await this.fetchEnrichedInventory(
-        this.handleInventoryProgress,
-        false
+      let { inventory, retriedColdEmpty } = await this.fetchSolveReadyInventory(
+        this.handleInventoryProgress
       );
-      const usedWarmCache = isCoreWarm;
-      this.lastPoolCount = inventory.length;
-      this.lastPoolRefreshAt = Date.now();
-      this.poolStale = false;
+      const usedWarmCache = isCoreWarm && !retriedColdEmpty;
       this.solvedChallengeId = challenge.id;
-      this.lastSolvePool = inventory.slice();
       this.lastSolveActiveIds = new Set(activeIds);
       this.slotSwapHistory.clear();
       this.excludedSwapIds.clear();
       this.openSwapPickerSlot = null;
 
+      if (!this.deps.bridge.isMock && this.countClubCards(inventory) === 0) {
+        const msg = '未能讀取球會卡池（EA 剛登入尚未就緒），請稍等數秒後再按一鍵填陣';
+        this.setLiveStatus({ active: false, stage: 'warning', message: msg, percent: 100 });
+        this.showToast(msg, 'warning');
+        void this.syncInlineSBCBarDom();
+        if (this.isOpen) await this.renderDrawer();
+        return null;
+      }
+
       if (challenge.kind === 'traditional') {
-        this.setLiveStatus({
-          active: true,
-          stage: 'solve',
-          message: usedWarmCache
-            ? `⚡ 本地快取 ${inventory.length} 張（免重讀），正在計算 7 個 SBC 方案...`
-            : `已取得 ${inventory.length} 張卡，開始計算 7 個 SBC 方案...`,
-          percent: 10,
-        });
+        const runTradPlans = async (pool: NormalizedPlayerItem[], warm: boolean) => {
+          this.setLiveStatus({
+            active: true,
+            stage: 'solve',
+            message: warm
+              ? `⚡ 本地快取 ${pool.length} 張（免重讀），正在計算 7 個 SBC 方案...`
+              : `已取得 ${pool.length} 張卡，開始計算 7 個 SBC 方案...`,
+            percent: 10,
+          });
+          return solveTraditionalSBCPlansAsync(
+            challenge,
+            pool,
+            this.deps.lockManager,
+            this.deps.settings,
+            activeIds,
+            (sp) => {
+              this.setLiveStatus({
+                active: true,
+                stage: 'solve',
+                message: sp.message,
+                percent: sp.percent,
+              });
+            }
+          );
+        };
 
-        const plans = await solveTraditionalSBCPlansAsync(
-          challenge,
-          inventory,
-          this.deps.lockManager,
-          this.deps.settings,
-          activeIds,
-          (sp) => {
-            this.setLiveStatus({
-              active: true,
-              stage: 'solve',
-              message: sp.message,
-              percent: sp.percent,
-            });
-          }
-        );
-
-        this.tradPlans = plans;
-        this.streamPlans = [];
-        const preferred =
+        let plans = await runTradPlans(inventory, usedWarmCache);
+        let preferred =
           plans.find((p) => p.id === 'balanced' && p.result.success) ??
           plans.find((p) => p.result.success) ??
           plans[0];
+
+        // If the first live scan was incomplete (bridge refused to cache it) and solve failed,
+        // automatically refresh once and re-solve so the user never needs to click "刷新卡池" manually.
+        if (
+          !this.deps.bridge.isMock &&
+          !preferred.result.success &&
+          !retriedColdEmpty &&
+          !this.deps.bridge.hasWarmInventoryCache?.()
+        ) {
+          this.setLiveStatus({
+            active: true,
+            stage: 'pool',
+            message: '偵測到首次卡池讀取未完整，正在自動刷新卡池並重新求解...',
+            percent: 15,
+          });
+          this.deps.bridge.invalidateCache?.();
+          const retryPool = await this.fetchEnrichedInventory(this.handleInventoryProgress, true);
+          if (this.countClubCards(retryPool) > 0) {
+            inventory = retryPool;
+            this.lastPoolCount = inventory.length;
+            this.lastPoolRefreshAt = Date.now();
+            this.poolStale = false;
+            this.lastSolvePool = inventory.slice();
+            plans = await runTradPlans(inventory, false);
+            preferred =
+              plans.find((p) => p.id === 'balanced' && p.result.success) ??
+              plans.find((p) => p.result.success) ??
+              plans[0];
+          }
+        }
+
+        this.tradPlans = plans;
+        this.streamPlans = [];
         this.selectedPlanId = preferred.id;
         const res = preferred.result;
         this.lastTradResult = res;
@@ -3339,17 +3433,21 @@ export class AppUI {
 
     try {
       const activeIds = await this.deps.bridge.getActiveSquadPlayerIds();
-      const inventory = await this.fetchEnrichedInventory(this.handleInventoryProgress);
-      this.lastPoolCount = inventory.length;
-      this.lastPoolRefreshAt = Date.now();
-      this.poolStale = false;
+      const { inventory } = await this.fetchSolveReadyInventory(this.handleInventoryProgress);
       this.solvedChallengeId = challenge.id;
-      this.lastSolvePool = inventory.slice();
       this.lastSolveActiveIds = new Set(activeIds);
       this.selectedPlanId = 'balanced';
       this.slotSwapHistory.clear();
       this.excludedSwapIds.clear();
       this.openSwapPickerSlot = null;
+
+      if (!this.deps.bridge.isMock && this.countClubCards(inventory) === 0) {
+        const msg = '未能讀取球會卡池（EA 剛登入尚未就緒），請稍等數秒後再試';
+        this.setLiveStatus({ active: false, stage: 'warning', message: msg, percent: 100 });
+        this.showToast(msg, 'warning');
+        if (this.isOpen) await this.renderDrawer();
+        return;
+      }
 
       this.setLiveStatus({
         active: true,

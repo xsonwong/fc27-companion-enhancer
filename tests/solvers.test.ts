@@ -3552,6 +3552,140 @@ test('v2.0.0 Extra card metadata, EA 5% tax helper, external links, and idempote
   }
 });
 
+test('v2.1.1 Cold-login first-SBC fix: awaits Club.getStats before Club.search, falls back cleanly when UTItemSearchViewModel throws, auto-retries cold-empty Club, and never poisons 3h cache on failed/truncated reads', async () => {
+  const origWindow = (globalThis as Record<string, unknown>).window;
+  const order: string[] = [];
+  let resetStatsCalls = 0;
+  let clubAttempt = 0;
+  let storageAttempt = 0;
+  let shouldFailClubAll = false;
+
+  const asyncObs = (response: any, delayMs = 15, tag?: string) => ({
+    observe(_s: any, cb: (sender: any, r: any) => void) {
+      setTimeout(() => {
+        if (tag) order.push(`${tag}:done`);
+        cb(null, response);
+      }, delayMs);
+    },
+    unobserve() {},
+  });
+
+  const clubCard = {
+    id: 9101,
+    definitionId: 19101,
+    rating: 84,
+    tradable: false,
+    isPlayer: () => true,
+    _staticData: { name: 'Cold Boot 84' },
+  };
+
+  const fakeWin: Record<string, any> = {
+    __FC27_FAST_RETRY__: true,
+    SearchType: { PLAYER: 'player' },
+    // Simulate EA UTItemSearchViewModel throwing on cold start right after login!
+    UTItemSearchViewModel: class {
+      constructor() {
+        throw new Error('ViewModel not hydrated yet');
+      }
+    },
+    UTSearchCriteriaDTO: class {
+      kind = 'dto';
+      count = 91;
+      offset = 0;
+    },
+    services: {
+      Club: {
+        clubDao: {
+          resetStatsCache: () => {
+            resetStatsCalls += 1;
+          },
+        },
+        getStats: () => {
+          order.push('getStats:start');
+          return asyncObs({ success: true, status: 200, response: { stats: { players: 500 } } }, 15, 'getStats');
+        },
+        search: (criteria: any) => {
+          clubAttempt += 1;
+          order.push(`clubSearch:${clubAttempt}:${criteria.kind}:${criteria.type}`);
+          if (shouldFailClubAll) {
+            return asyncObs({ success: false, status: 429, response: { items: [] } }, 2);
+          }
+          // Attempt 1 simulates EA returning empty items on first cold boot; attempt 2 returns real Club players!
+          if (clubAttempt === 1) {
+            return asyncObs({ success: true, status: 200, response: { items: [], retrievedAll: true } }, 2);
+          }
+          return asyncObs({ success: true, status: 200, response: { items: [clubCard], retrievedAll: true } }, 2);
+        },
+      },
+      Item: {
+        searchStorageItems: () => {
+          storageAttempt += 1;
+          // Attempt 1 fails cold with 408; attempt 2 succeeds cleanly
+          if (storageAttempt === 1) {
+            return asyncObs({ success: false, status: 408, response: { items: [] } }, 2);
+          }
+          return asyncObs({ success: true, status: 200, response: { items: [], retrievedAll: true } }, 2);
+        },
+        requestUnassignedItems: () => asyncObs({ success: true, status: 200, response: { items: [] } }, 2),
+        requestTransferItems: () => asyncObs({ success: true, status: 200, response: { items: [] } }, 2),
+      },
+    },
+  };
+
+  (globalThis as Record<string, unknown>).window = fakeWin;
+  try {
+    const bridge = new RealEABridge();
+
+    // 1. First cold getAllInventory right after login MUST succeed automatically without manual refresh!
+    const inv = await bridge.getAllInventory(undefined, false);
+    assert.equal(inv.length, 1, 'Cold-login fetch must auto-retry empty Club and return real player');
+    assert.equal(inv[0].id, 9101);
+    assert.equal(storageAttempt, 2, 'Cold Storage 408 must auto-retry once cleanly');
+    assert.equal(clubAttempt, 2, 'Cold empty Club must auto-retry once and succeed on attempt 2');
+
+    // Verify strict ordering: getStats MUST finish BEFORE Club.search fires!
+    const firstStatsDone = order.indexOf('getStats:done');
+    const firstClubSearch = order.findIndex((x) => x.startsWith('clubSearch:1:'));
+    assert.ok(
+      firstStatsDone >= 0 && firstClubSearch > firstStatsDone,
+      `Club.getStats() must be awaited before Club.search() (order: ${order.join(' -> ')})`
+    );
+    assert.ok(
+      order[firstClubSearch].includes(':dto:player'),
+      'Independent fallback must fall back to UTSearchCriteriaDTO with SearchType.PLAYER when UTItemSearchViewModel throws'
+    );
+    assert.equal(
+      resetStatsCalls,
+      1,
+      'Initial cold read must NOT wipe clubDao stats cache (only retry/forceRefresh resets it)'
+    );
+    assert.equal(bridge.hasWarmInventoryCache(), true, 'Successful retry must warm cache cleanly');
+
+    // 2. If a fetch fails with 429 across all attempts, cache MUST NOT be poisoned with empty []!
+    bridge.invalidateCache();
+    shouldFailClubAll = true;
+    clubAttempt = 0;
+    const failedClub = await bridge.getClubPlayers(false);
+    assert.equal(failedClub.length, 0);
+    assert.equal(
+      bridge.hasWarmInventoryCache(),
+      false,
+      'Failed Club read must NEVER poison the 3-hour warm cache'
+    );
+
+    // Next call (without forceRefresh!) immediately retries EA and succeeds once EA recovers!
+    shouldFailClubAll = false;
+    clubAttempt = 1; // so next call succeeds on attempt 1
+    const recovered = await bridge.getClubPlayers(false);
+    assert.equal(recovered.length, 1, 'Subsequent non-forced call must retry cleanly because cache was never poisoned');
+    assert.equal(recovered[0].id, 9101);
+  } finally {
+    if (origWindow === undefined) delete (globalThis as Record<string, unknown>).window;
+    else (globalThis as Record<string, unknown>).window = origWindow;
+  }
+});
+
+
 
 
 

@@ -813,7 +813,7 @@ test('v2.0.0 FUT.to Native UI × PaleTools SBC Suite: native left-nav workspace,
     win.eval(bundleCode);
     const api = win.__FC27_ENHANCER__;
     assert.ok(api);
-    assert.equal(api.version, '2.1.0');
+    assert.equal(api.version, '2.1.1');
 
     // 1. Native Left-Nav (.ut-tab-bar) + FUT.to full-workspace mode + backup FAB pill
     api.ui.syncNativeNav();

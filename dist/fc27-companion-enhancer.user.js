@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FC 27 Companion Enhancer (SBC 一鍵填陣 / fut.to 卡面增強)
 // @namespace    https://github.com/xsonwong/fc27-companion-enhancer
-// @version      2.1.0
+// @version      2.1.1
 // @description  EA SPORTS FC 27 Web App / Companion 插件：支援傳統 11 人及 FC 27 Streamlined 分數制一鍵 SBC、SBC 性價比「值唔值得做」評級與 FUT.GG/FUTBIN 快速查評、條件模板、卡面價格/Meta 徽章、Holographic/主力防呆鎖定、Fodder 庫存分析及重複卡整理。
 // @author       FC 27 Community
 // @license      MIT
@@ -1091,13 +1091,13 @@
     hasWarmInventoryCache() {
       const now = Date.now();
       return Boolean(
-        this.clubCache && now - this.clubCache.fetchedAt < CLUB_CACHE_TTL_MS && this.storageCache && now - this.storageCache.fetchedAt < STORAGE_CACHE_TTL_MS
+        this.clubCache && this.clubCache.items.length > 0 && now - this.clubCache.fetchedAt < CLUB_CACHE_TTL_MS && this.storageCache && now - this.storageCache.fetchedAt < STORAGE_CACHE_TTL_MS
       );
     }
     hasAllInventoryScopesWarm() {
       const now = Date.now();
       return Boolean(
-        this.clubCache && now - this.clubCache.fetchedAt < CLUB_CACHE_TTL_MS && this.storageCache && now - this.storageCache.fetchedAt < STORAGE_CACHE_TTL_MS && this.unassignedCache && now - this.unassignedCache.fetchedAt < UNASSIGNED_CACHE_TTL_MS && this.transferCache && now - this.transferCache.fetchedAt < TRANSFER_CACHE_TTL_MS
+        this.clubCache && this.clubCache.items.length > 0 && now - this.clubCache.fetchedAt < CLUB_CACHE_TTL_MS && this.storageCache && now - this.storageCache.fetchedAt < STORAGE_CACHE_TTL_MS && this.unassignedCache && now - this.unassignedCache.fetchedAt < UNASSIGNED_CACHE_TTL_MS && this.transferCache && now - this.transferCache.fetchedAt < TRANSFER_CACHE_TTL_MS
       );
     }
     /**
@@ -1280,7 +1280,7 @@
       }
     }
     async getClubPlayers(forceRefresh = false, onProgress) {
-      if (!forceRefresh && this.clubCache && Date.now() - this.clubCache.fetchedAt < CLUB_CACHE_TTL_MS) {
+      if (!forceRefresh && this.clubCache && this.clubCache.items.length > 0 && Date.now() - this.clubCache.fetchedAt < CLUB_CACHE_TTL_MS) {
         const liveCached = this.clubCache.items.filter((p) => !this.consumedItemIds.has(p.id));
         onProgress?.({
           phase: "club",
@@ -1292,66 +1292,122 @@
       }
       const pw = getPageWindow();
       if (!pw.services?.Club?.search) return [];
-      const testCriteria = createPlayerSearchCriteria(pw, 0, false);
-      if (!testCriteria) return [];
-      markEAItemPilesDirty(pw, ["CLUB"]);
       const startGen = this.clubGen;
-      try {
-        pw.services.Club.clubDao?.resetStatsCache?.();
-        pw.services.Club.getStats?.();
-      } catch {
-      }
-      const gathered = [];
-      const seenIds = /* @__PURE__ */ new Set();
-      let offset = 0;
-      const maxPages = 45;
-      for (let page = 0; page < maxPages; page++) {
-        onProgress?.({
-          phase: "club",
-          page: page + 1,
-          fetchedCount: gathered.length,
-          message: `\u6B63\u5728\u8B80\u53D6\u7403\u6703\u5361\u6C60\uFF08\u7B2C ${page + 1} \u9801\uFF0C\u5DF2\u8B80\u53D6 ${gathered.length} \u5F35\uFF09...`
-        });
-        if (page > 0) await sleep2(randomPagePause());
-        const criteria = page === 0 ? testCriteria : createPlayerSearchCriteria(pw, offset, false);
-        if (!criteria) break;
-        const res = await observeAsPromise(pw.services.Club.search(criteria));
-        if (STOP_STATUS_CODES.has(Number(res?.status))) {
+      const hydrateClubStats = async (resetStats) => {
+        try {
+          if (resetStats) {
+            pw.services.Club.clubDao?.resetStatsCache?.();
+          }
+          if (typeof pw.services.Club.getStats === "function") {
+            const obs = pw.services.Club.getStats();
+            if (obs && (typeof obs.observe === "function" || typeof obs.then === "function")) {
+              await observeAsPromise(obs, 3500);
+            }
+          }
+        } catch {
+        }
+      };
+      const retryDelay = (attempt) => pw.__FC27_FAST_RETRY__ ? 10 : attempt === 1 ? 450 : 900;
+      let finalGathered = [];
+      let finalPage0Succeeded = false;
+      let finalAbortedByError = false;
+      const maxAttempts = 3;
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        if (attempt > 0) {
           onProgress?.({
-            phase: "stopped",
+            phase: "club",
+            page: 1,
+            fetchedCount: 0,
+            message: `\u7403\u6703\u9996\u6B21\u8B80\u53D6\u672A\u5C31\u7DD2\uFF0C\u6B63\u5728\u81EA\u52D5\u91CD\u8A66 (${attempt}/${maxAttempts - 1})...`
+          });
+          await sleep2(retryDelay(attempt));
+        }
+        const preferDtoFallback = attempt === 1;
+        const testCriteria = createPlayerSearchCriteria(pw, 0, false, preferDtoFallback);
+        if (!testCriteria) continue;
+        markEAItemPilesDirty(pw, ["CLUB"]);
+        await hydrateClubStats(forceRefresh || attempt > 0);
+        const gathered = [];
+        const seenIds = /* @__PURE__ */ new Set();
+        let offset = 0;
+        let page0Succeeded = false;
+        let page0Status = 0;
+        let abortedByError = false;
+        const maxPages = 45;
+        for (let page = 0; page < maxPages; page++) {
+          onProgress?.({
+            phase: "club",
             page: page + 1,
             fetchedCount: gathered.length,
-            message: `\u26A0\uFE0F EA \u8FD4\u56DE\u72C0\u614B\u78BC ${res?.status}\uFF0C\u5DF2\u5B89\u5168\u66AB\u505C\u8B80\u53D6\uFF08\u5DF2\u53D6\u5F97 ${gathered.length} \u5F35\uFF09`
+            message: `\u6B63\u5728\u8B80\u53D6\u7403\u6703\u5361\u6C60\uFF08\u7B2C ${page + 1} \u9801\uFF0C\u5DF2\u8B80\u53D6 ${gathered.length} \u5F35\uFF09...`
           });
-          break;
-        }
-        const items = res?.response?.items ?? [];
-        let newRawCount = 0;
-        for (const raw of items) {
-          const rawId = Number(raw?.id ?? raw?._metaData?.id ?? 0);
-          if (rawId > 0) {
-            if (seenIds.has(rawId)) continue;
-            seenIds.add(rawId);
+          if (page > 0) await sleep2(pw.__FC27_FAST_RETRY__ ? 0 : randomPagePause());
+          const criteria = page === 0 ? testCriteria : createPlayerSearchCriteria(pw, offset, false, preferDtoFallback);
+          if (!criteria) {
+            abortedByError = true;
+            break;
           }
-          newRawCount += 1;
-          if (rawId > 0 && this.consumedItemIds.has(rawId)) continue;
-          if (typeof raw?.isPlayer === "function" && !raw.isPlayer()) continue;
-          gathered.push(normalizeEAItem(raw));
+          const res = await observeAsPromise(pw.services.Club.search(criteria));
+          const status = Number(res?.status ?? 0);
+          if (page === 0) page0Status = status;
+          if (STOP_STATUS_CODES.has(status)) {
+            abortedByError = true;
+            onProgress?.({
+              phase: "stopped",
+              page: page + 1,
+              fetchedCount: gathered.length,
+              message: `\u26A0\uFE0F EA \u8FD4\u56DE\u72C0\u614B\u78BC ${res?.status}\uFF0C\u5DF2\u5B89\u5168\u66AB\u505C\u8B80\u53D6\uFF08\u5DF2\u53D6\u5F97 ${gathered.length} \u5F35\uFF09`
+            });
+            break;
+          }
+          if (!res?.success || status === 400) {
+            abortedByError = true;
+            break;
+          }
+          if (page === 0) page0Succeeded = true;
+          const items = res?.response?.items ?? [];
+          let newRawCount = 0;
+          for (const raw of items) {
+            const rawId = Number(raw?.id ?? raw?._metaData?.id ?? 0);
+            if (rawId > 0) {
+              if (seenIds.has(rawId)) continue;
+              seenIds.add(rawId);
+            }
+            newRawCount += 1;
+            if (rawId > 0 && this.consumedItemIds.has(rawId)) continue;
+            if (typeof raw?.isPlayer === "function" && !raw.isPlayer()) continue;
+            gathered.push(normalizeEAItem(raw));
+          }
+          if (res?.response?.retrievedAll || res?.response?.endOfList || items.length === 0 || newRawCount === 0) {
+            break;
+          }
+          offset += items.length;
         }
-        if (!res?.success || res?.status === 400 || res?.response?.retrievedAll || res?.response?.endOfList || items.length === 0 || newRawCount === 0) {
+        if (gathered.length > finalGathered.length || finalGathered.length === 0) {
+          finalGathered = gathered;
+          finalPage0Succeeded = page0Succeeded;
+          finalAbortedByError = abortedByError;
+        }
+        if (page0Succeeded && !abortedByError && gathered.length > 0) {
           break;
         }
-        offset += items.length;
+        if (page0Status === 401 || page0Status === 426) {
+          break;
+        }
       }
       if (this.clubGen === startGen) {
-        this.clubCache = { items: gathered, fetchedAt: Date.now() };
+        if (finalPage0Succeeded && !finalAbortedByError && finalGathered.length > 0) {
+          this.clubCache = { items: finalGathered, fetchedAt: Date.now() };
+        } else {
+          this.clubCache = null;
+        }
       }
       onProgress?.({
         phase: "club",
-        fetchedCount: gathered.length,
-        message: `\u7403\u6703\u5361\u6C60\u8B80\u53D6\u5B8C\u6210\uFF08${gathered.length} \u5F35\uFF09`
+        fetchedCount: finalGathered.length,
+        message: finalGathered.length > 0 ? `\u7403\u6703\u5361\u6C60\u8B80\u53D6\u5B8C\u6210\uFF08${finalGathered.length} \u5F35\uFF09` : "\u7403\u6703\u5361\u6C60\u8B80\u53D6\u672A\u5B8C\u6210\uFF080 \u5F35\uFF0C\u672A\u5BEB\u5165\u5FEB\u53D6\uFF09"
       });
-      return gathered.slice();
+      return finalGathered.slice();
     }
     async getStoragePlayers(forceRefresh = false, onProgress) {
       if (!forceRefresh && this.storageCache && Date.now() - this.storageCache.fetchedAt < STORAGE_CACHE_TTL_MS) {
@@ -1366,60 +1422,97 @@
       }
       const pw = getPageWindow();
       if (!pw.services?.Item?.searchStorageItems) return [];
-      const testCriteria = createPlayerSearchCriteria(pw, 0, true);
-      if (!testCriteria) return [];
-      markEAItemPilesDirty(pw, ["STORAGE"]);
       const startGen = this.storageGen;
-      const gathered = [];
-      const seenIds = /* @__PURE__ */ new Set();
-      let offset = 0;
-      for (let page = 0; page < 10; page++) {
-        onProgress?.({
-          phase: "storage",
-          page: page + 1,
-          fetchedCount: gathered.length,
-          message: `\u6B63\u5728\u8B80\u53D6 SBC \u5009\u5EAB\uFF08\u7B2C ${page + 1} \u9801\uFF0C\u5DF2\u8B80\u53D6 ${gathered.length} \u5F35\uFF09...`
-        });
-        if (page > 0) await sleep2(randomPagePause());
-        const criteria = page === 0 ? testCriteria : createPlayerSearchCriteria(pw, offset, true);
-        if (!criteria) break;
-        const res = await observeAsPromise(pw.services.Item.searchStorageItems(criteria));
-        if (STOP_STATUS_CODES.has(Number(res?.status))) {
+      let finalGathered = [];
+      let finalPage0Succeeded = false;
+      let finalAbortedByError = false;
+      const maxAttempts = 2;
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        if (attempt > 0) {
+          await sleep2(pw.__FC27_FAST_RETRY__ ? 10 : 350);
+        }
+        const preferVmFallback = attempt === 1;
+        const testCriteria = createPlayerSearchCriteria(pw, 0, true, !preferVmFallback);
+        if (!testCriteria) continue;
+        markEAItemPilesDirty(pw, ["STORAGE"]);
+        const gathered = [];
+        const seenIds = /* @__PURE__ */ new Set();
+        let offset = 0;
+        let page0Succeeded = false;
+        let page0Status = 0;
+        let abortedByError = false;
+        for (let page = 0; page < 10; page++) {
           onProgress?.({
-            phase: "stopped",
+            phase: "storage",
             page: page + 1,
             fetchedCount: gathered.length,
-            message: `\u26A0\uFE0F EA \u8FD4\u56DE\u72C0\u614B\u78BC ${res?.status}\uFF0C\u5DF2\u5B89\u5168\u66AB\u505C\u8B80\u53D6\u5009\u5EAB`
+            message: `\u6B63\u5728\u8B80\u53D6 SBC \u5009\u5EAB\uFF08\u7B2C ${page + 1} \u9801\uFF0C\u5DF2\u8B80\u53D6 ${gathered.length} \u5F35\uFF09...`
           });
-          break;
-        }
-        const items = res?.response?.items ?? [];
-        let newRawCount = 0;
-        for (const raw of items) {
-          const rawId = Number(raw?.id ?? raw?._metaData?.id ?? 0);
-          if (rawId > 0) {
-            if (seenIds.has(rawId)) continue;
-            seenIds.add(rawId);
+          if (page > 0) await sleep2(pw.__FC27_FAST_RETRY__ ? 0 : randomPagePause());
+          const criteria = page === 0 ? testCriteria : createPlayerSearchCriteria(pw, offset, true, !preferVmFallback);
+          if (!criteria) {
+            abortedByError = true;
+            break;
           }
-          newRawCount += 1;
-          if (rawId > 0 && this.consumedItemIds.has(rawId)) continue;
-          if (typeof raw?.isPlayer === "function" && !raw.isPlayer()) continue;
-          gathered.push(normalizeEAItem(raw, { isStorage: true }));
+          const res = await observeAsPromise(pw.services.Item.searchStorageItems(criteria));
+          const status = Number(res?.status ?? 0);
+          if (page === 0) page0Status = status;
+          if (STOP_STATUS_CODES.has(status)) {
+            abortedByError = true;
+            onProgress?.({
+              phase: "stopped",
+              page: page + 1,
+              fetchedCount: gathered.length,
+              message: `\u26A0\uFE0F EA \u8FD4\u56DE\u72C0\u614B\u78BC ${res?.status}\uFF0C\u5DF2\u5B89\u5168\u66AB\u505C\u8B80\u53D6\u5009\u5EAB`
+            });
+            break;
+          }
+          if (!res?.success || status === 400) {
+            abortedByError = true;
+            break;
+          }
+          if (page === 0) page0Succeeded = true;
+          const items = res?.response?.items ?? [];
+          let newRawCount = 0;
+          for (const raw of items) {
+            const rawId = Number(raw?.id ?? raw?._metaData?.id ?? 0);
+            if (rawId > 0) {
+              if (seenIds.has(rawId)) continue;
+              seenIds.add(rawId);
+            }
+            newRawCount += 1;
+            if (rawId > 0 && this.consumedItemIds.has(rawId)) continue;
+            if (typeof raw?.isPlayer === "function" && !raw.isPlayer()) continue;
+            gathered.push(normalizeEAItem(raw, { isStorage: true }));
+          }
+          if (res?.response?.retrievedAll || res?.response?.endOfList || items.length === 0 || newRawCount === 0) {
+            break;
+          }
+          offset += items.length;
         }
-        if (!res?.success || res?.status === 400 || res?.response?.retrievedAll || res?.response?.endOfList || items.length === 0 || newRawCount === 0) {
+        finalGathered = gathered;
+        finalPage0Succeeded = page0Succeeded;
+        finalAbortedByError = abortedByError;
+        if (page0Succeeded && !abortedByError) {
           break;
         }
-        offset += items.length;
+        if (page0Status === 401 || page0Status === 426) {
+          break;
+        }
       }
       if (this.storageGen === startGen) {
-        this.storageCache = { items: gathered, fetchedAt: Date.now() };
+        if (finalPage0Succeeded && !finalAbortedByError) {
+          this.storageCache = { items: finalGathered, fetchedAt: Date.now() };
+        } else {
+          this.storageCache = null;
+        }
       }
       onProgress?.({
         phase: "storage",
-        fetchedCount: gathered.length,
-        message: `SBC \u5009\u5EAB\u8B80\u53D6\u5B8C\u6210\uFF08${gathered.length} \u5F35\uFF09`
+        fetchedCount: finalGathered.length,
+        message: `SBC \u5009\u5EAB\u8B80\u53D6\u5B8C\u6210\uFF08${finalGathered.length} \u5F35\uFF09`
       });
-      return gathered.slice();
+      return finalGathered.slice();
     }
     async getUnassignedPlayers(onProgress, forceRefresh = false) {
       if (!forceRefresh && this.unassignedCache && Date.now() - this.unassignedCache.fetchedAt < UNASSIGNED_CACHE_TTL_MS) {
@@ -1435,6 +1528,7 @@
       const pw = getPageWindow();
       const startGen = this.unassignedGen;
       let items = [];
+      let apiSucceeded = !pw.services?.Item?.requestUnassignedItems;
       if (pw.services?.Item?.requestUnassignedItems) {
         markEAItemPilesDirty(pw, ["PURCHASED", "INBOX"], true);
         onProgress?.({
@@ -1443,6 +1537,7 @@
           message: "\u6B63\u5728\u8B80\u53D6\u672A\u5206\u914D\u5340..."
         });
         const res = await observeAsPromise(pw.services.Item.requestUnassignedItems());
+        if (res?.success) apiSucceeded = true;
         const fetched = res?.response?.items ?? res?.data?.items;
         if (Array.isArray(fetched) && fetched.length > 0) {
           items = fetched;
@@ -1464,7 +1559,7 @@
       }
       this.lastUnassignedNonPlayerRaws = nonPlayerRaws;
       const normalized = playerRaws.map((r) => normalizeEAItem(r, { isUnassigned: true })).filter((item) => !this.consumedItemIds.has(item.id));
-      if (this.unassignedGen === startGen) {
+      if (this.unassignedGen === startGen && (apiSucceeded || normalized.length > 0)) {
         this.unassignedCache = { items: normalized, fetchedAt: Date.now() };
       }
       onProgress?.({
@@ -1504,7 +1599,7 @@
         const idlePlayers = items.filter(
           (r) => (typeof r?.isPlayer === "function" ? r.isPlayer() : true) && isIdleTransferListRawItem(r)
         ).map((r) => normalizeEAItem(r, { isTransferList: true })).filter((item) => !this.consumedItemIds.has(item.id));
-        if (this.transferGen === startGen) {
+        if (this.transferGen === startGen && res?.success) {
           this.transferCache = { items: idlePlayers, fetchedAt: Date.now() };
         }
         onProgress?.({
@@ -1522,7 +1617,7 @@
         this.invalidateCache();
       }
       const now = Date.now();
-      if (!forceRefresh && this.clubCache && now - this.clubCache.fetchedAt < CLUB_CACHE_TTL_MS && this.storageCache && now - this.storageCache.fetchedAt < STORAGE_CACHE_TTL_MS && this.unassignedCache && now - this.unassignedCache.fetchedAt < UNASSIGNED_CACHE_TTL_MS && this.transferCache && now - this.transferCache.fetchedAt < TRANSFER_CACHE_TTL_MS) {
+      if (!forceRefresh && this.clubCache && this.clubCache.items.length > 0 && now - this.clubCache.fetchedAt < CLUB_CACHE_TTL_MS && this.storageCache && now - this.storageCache.fetchedAt < STORAGE_CACHE_TTL_MS && this.unassignedCache && now - this.unassignedCache.fetchedAt < UNASSIGNED_CACHE_TTL_MS && this.transferCache && now - this.transferCache.fetchedAt < TRANSFER_CACHE_TTL_MS) {
         const all = mergeInventoryWithTransferList(
           this.storageCache.items,
           this.unassignedCache.items,
@@ -1559,9 +1654,15 @@
         }
       };
       const run = (async () => {
+        const pw = getPageWindow();
+        const clubWasCold = forceRefresh || !this.clubCache || this.clubCache.items.length === 0;
+        const hadColdPreScope = forceRefresh || !this.storageCache || !this.unassignedCache || !this.transferCache;
         const storage = await this.getStoragePlayers(forceRefresh, emit);
         const unassigned = await this.getUnassignedPlayers(emit, forceRefresh);
         const transfer = await this.getTransferPlayers(forceRefresh, emit);
+        if (clubWasCold && hadColdPreScope && !pw.__FC27_FAST_RETRY__) {
+          await sleep2(120);
+        }
         const club = await this.getClubPlayers(forceRefresh, emit);
         const all = mergeInventoryWithTransferList(
           storage,
@@ -2215,16 +2316,28 @@
       }
     }
   };
-  function createPlayerSearchCriteria(pw, offset, forStorage) {
-    let criteria = null;
-    try {
-      if (forStorage) {
-        criteria = pw?.UTSearchCriteriaDTO ? new pw.UTSearchCriteriaDTO() : pw?.UTItemSearchViewModel ? new pw.UTItemSearchViewModel().searchCriteria : pw?.UTBucketedItemSearchViewModel ? new pw.UTBucketedItemSearchViewModel().searchCriteria : null;
-      } else {
-        criteria = pw?.UTItemSearchViewModel ? new pw.UTItemSearchViewModel().searchCriteria : pw?.UTBucketedItemSearchViewModel ? new pw.UTBucketedItemSearchViewModel().searchCriteria : pw?.UTSearchCriteriaDTO ? new pw.UTSearchCriteriaDTO() : null;
+  function createPlayerSearchCriteria(pw, offset, forStorage, preferDtoFallback = forStorage) {
+    const tryMake = (fn) => {
+      try {
+        const c = fn();
+        return c && typeof c === "object" ? c : null;
+      } catch {
+        return null;
       }
-    } catch {
-      criteria = null;
+    };
+    const candidates = preferDtoFallback ? [
+      () => pw?.UTSearchCriteriaDTO ? new pw.UTSearchCriteriaDTO() : null,
+      () => pw?.UTItemSearchViewModel ? new pw.UTItemSearchViewModel()?.searchCriteria : null,
+      () => pw?.UTBucketedItemSearchViewModel ? new pw.UTBucketedItemSearchViewModel()?.searchCriteria : null
+    ] : [
+      () => pw?.UTItemSearchViewModel ? new pw.UTItemSearchViewModel()?.searchCriteria : null,
+      () => pw?.UTBucketedItemSearchViewModel ? new pw.UTBucketedItemSearchViewModel()?.searchCriteria : null,
+      () => pw?.UTSearchCriteriaDTO ? new pw.UTSearchCriteriaDTO() : null
+    ];
+    let criteria = null;
+    for (const make of candidates) {
+      criteria = tryMake(make);
+      if (criteria) break;
     }
     if (!criteria) return null;
     criteria.count = BATCH_SIZE;
@@ -8813,7 +8926,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
   }
 
   // src/types.ts
-  var PLUGIN_VERSION = "2.1.0";
+  var PLUGIN_VERSION = "2.1.1";
   var REPO_HOMEPAGE_URL = "https://github.com/xsonwong/fc27-companion-enhancer";
   var USERSCRIPT_DOWNLOAD_URL = "https://raw.githubusercontent.com/xsonwong/fc27-companion-enhancer/main/dist/fc27-companion-enhancer.user.js";
   var DEFAULT_SETTINGS = {
@@ -10767,6 +10880,48 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
       this.deps.priceService.applyPricesToItems(items);
       return items;
     }
+    countClubCards(items) {
+      let count = 0;
+      for (const p of items) {
+        if (!p.isStorage && !p.isUnassigned && !p.isTransferList) count += 1;
+      }
+      return count;
+    }
+    /**
+     * Fetches inventory for SBC solving / templates with automatic cold-login recovery:
+     * on live EA, if the first read returns 0 Club players, immediately invalidates caches
+     * and performs one clean forceRefresh retry so the first SBC after login never fails
+     * with a stale/empty Club pool.
+     */
+    async fetchSolveReadyInventory(onProgress) {
+      let inventory = await this.fetchEnrichedInventory(onProgress, false);
+      let retriedColdEmpty = false;
+      if (!this.deps.bridge.isMock && this.countClubCards(inventory) === 0) {
+        retriedColdEmpty = true;
+        this.deps.bridge.invalidateCache?.();
+        this.setLiveStatus({
+          active: true,
+          stage: "pool",
+          message: "\u9996\u6B21\u8B80\u53D6\u7403\u6703\u672A\u5C31\u7DD2\uFF0C\u6B63\u5728\u81EA\u52D5\u91CD\u65B0\u8B80\u53D6\u5361\u6C60...",
+          percent: 12
+        });
+        const fastRetry = typeof window !== "undefined" && Boolean(window.__FC27_FAST_RETRY__);
+        await new Promise((r) => setTimeout(r, fastRetry ? 10 : 450));
+        inventory = await this.fetchEnrichedInventory(onProgress, true);
+      }
+      const clubCount = this.countClubCards(inventory);
+      if (this.deps.bridge.isMock || clubCount > 0) {
+        this.lastPoolCount = inventory.length;
+        this.lastPoolRefreshAt = Date.now();
+        this.poolStale = false;
+        this.lastSolvePool = inventory.slice();
+      } else {
+        this.lastPoolCount = inventory.length;
+        this.poolStale = true;
+        this.lastSolvePool = [];
+      }
+      return { inventory, retriedColdEmpty };
+    }
     /**
      * Zero-network inventory getter for non-destructive tabs (Locks / Fodder):
      * immediately reuses warm local Club+Storage snapshot (or lastSolvePool) without hitting EA.
@@ -10787,10 +10942,16 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
         }
       }
       const items = await this.fetchEnrichedInventory(onProgress, false);
+      const clubCount = this.countClubCards(items);
       this.lastPoolCount = items.length;
-      this.lastPoolRefreshAt = Date.now();
-      this.poolStale = false;
-      this.lastSolvePool = items.slice();
+      if (this.deps.bridge.isMock || clubCount > 0) {
+        this.lastPoolRefreshAt = Date.now();
+        this.poolStale = false;
+        this.lastSolvePool = items.slice();
+      } else {
+        this.poolStale = true;
+        this.lastSolvePool = [];
+      }
       return items;
     }
     formatExternalDataStatsHtml() {
@@ -11614,45 +11775,70 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
       });
       try {
         const activeIds = await this.deps.bridge.getActiveSquadPlayerIds();
-        const inventory = await this.fetchEnrichedInventory(
-          this.handleInventoryProgress,
-          false
+        let { inventory, retriedColdEmpty } = await this.fetchSolveReadyInventory(
+          this.handleInventoryProgress
         );
-        const usedWarmCache = isCoreWarm;
-        this.lastPoolCount = inventory.length;
-        this.lastPoolRefreshAt = Date.now();
-        this.poolStale = false;
+        const usedWarmCache = isCoreWarm && !retriedColdEmpty;
         this.solvedChallengeId = challenge.id;
-        this.lastSolvePool = inventory.slice();
         this.lastSolveActiveIds = new Set(activeIds);
         this.slotSwapHistory.clear();
         this.excludedSwapIds.clear();
         this.openSwapPickerSlot = null;
+        if (!this.deps.bridge.isMock && this.countClubCards(inventory) === 0) {
+          const msg = "\u672A\u80FD\u8B80\u53D6\u7403\u6703\u5361\u6C60\uFF08EA \u525B\u767B\u5165\u5C1A\u672A\u5C31\u7DD2\uFF09\uFF0C\u8ACB\u7A0D\u7B49\u6578\u79D2\u5F8C\u518D\u6309\u4E00\u9375\u586B\u9663";
+          this.setLiveStatus({ active: false, stage: "warning", message: msg, percent: 100 });
+          this.showToast(msg, "warning");
+          void this.syncInlineSBCBarDom();
+          if (this.isOpen) await this.renderDrawer();
+          return null;
+        }
         if (challenge.kind === "traditional") {
-          this.setLiveStatus({
-            active: true,
-            stage: "solve",
-            message: usedWarmCache ? `\u26A1 \u672C\u5730\u5FEB\u53D6 ${inventory.length} \u5F35\uFF08\u514D\u91CD\u8B80\uFF09\uFF0C\u6B63\u5728\u8A08\u7B97 7 \u500B SBC \u65B9\u6848...` : `\u5DF2\u53D6\u5F97 ${inventory.length} \u5F35\u5361\uFF0C\u958B\u59CB\u8A08\u7B97 7 \u500B SBC \u65B9\u6848...`,
-            percent: 10
-          });
-          const plans2 = await solveTraditionalSBCPlansAsync(
-            challenge,
-            inventory,
-            this.deps.lockManager,
-            this.deps.settings,
-            activeIds,
-            (sp) => {
-              this.setLiveStatus({
-                active: true,
-                stage: "solve",
-                message: sp.message,
-                percent: sp.percent
-              });
+          const runTradPlans = async (pool, warm) => {
+            this.setLiveStatus({
+              active: true,
+              stage: "solve",
+              message: warm ? `\u26A1 \u672C\u5730\u5FEB\u53D6 ${pool.length} \u5F35\uFF08\u514D\u91CD\u8B80\uFF09\uFF0C\u6B63\u5728\u8A08\u7B97 7 \u500B SBC \u65B9\u6848...` : `\u5DF2\u53D6\u5F97 ${pool.length} \u5F35\u5361\uFF0C\u958B\u59CB\u8A08\u7B97 7 \u500B SBC \u65B9\u6848...`,
+              percent: 10
+            });
+            return solveTraditionalSBCPlansAsync(
+              challenge,
+              pool,
+              this.deps.lockManager,
+              this.deps.settings,
+              activeIds,
+              (sp) => {
+                this.setLiveStatus({
+                  active: true,
+                  stage: "solve",
+                  message: sp.message,
+                  percent: sp.percent
+                });
+              }
+            );
+          };
+          let plans2 = await runTradPlans(inventory, usedWarmCache);
+          let preferred2 = plans2.find((p) => p.id === "balanced" && p.result.success) ?? plans2.find((p) => p.result.success) ?? plans2[0];
+          if (!this.deps.bridge.isMock && !preferred2.result.success && !retriedColdEmpty && !this.deps.bridge.hasWarmInventoryCache?.()) {
+            this.setLiveStatus({
+              active: true,
+              stage: "pool",
+              message: "\u5075\u6E2C\u5230\u9996\u6B21\u5361\u6C60\u8B80\u53D6\u672A\u5B8C\u6574\uFF0C\u6B63\u5728\u81EA\u52D5\u5237\u65B0\u5361\u6C60\u4E26\u91CD\u65B0\u6C42\u89E3...",
+              percent: 15
+            });
+            this.deps.bridge.invalidateCache?.();
+            const retryPool = await this.fetchEnrichedInventory(this.handleInventoryProgress, true);
+            if (this.countClubCards(retryPool) > 0) {
+              inventory = retryPool;
+              this.lastPoolCount = inventory.length;
+              this.lastPoolRefreshAt = Date.now();
+              this.poolStale = false;
+              this.lastSolvePool = inventory.slice();
+              plans2 = await runTradPlans(inventory, false);
+              preferred2 = plans2.find((p) => p.id === "balanced" && p.result.success) ?? plans2.find((p) => p.result.success) ?? plans2[0];
             }
-          );
+          }
           this.tradPlans = plans2;
           this.streamPlans = [];
-          const preferred2 = plans2.find((p) => p.id === "balanced" && p.result.success) ?? plans2.find((p) => p.result.success) ?? plans2[0];
           this.selectedPlanId = preferred2.id;
           const res2 = preferred2.result;
           this.lastTradResult = res2;
@@ -12262,17 +12448,20 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
       });
       try {
         const activeIds = await this.deps.bridge.getActiveSquadPlayerIds();
-        const inventory = await this.fetchEnrichedInventory(this.handleInventoryProgress);
-        this.lastPoolCount = inventory.length;
-        this.lastPoolRefreshAt = Date.now();
-        this.poolStale = false;
+        const { inventory } = await this.fetchSolveReadyInventory(this.handleInventoryProgress);
         this.solvedChallengeId = challenge.id;
-        this.lastSolvePool = inventory.slice();
         this.lastSolveActiveIds = new Set(activeIds);
         this.selectedPlanId = "balanced";
         this.slotSwapHistory.clear();
         this.excludedSwapIds.clear();
         this.openSwapPickerSlot = null;
+        if (!this.deps.bridge.isMock && this.countClubCards(inventory) === 0) {
+          const msg = "\u672A\u80FD\u8B80\u53D6\u7403\u6703\u5361\u6C60\uFF08EA \u525B\u767B\u5165\u5C1A\u672A\u5C31\u7DD2\uFF09\uFF0C\u8ACB\u7A0D\u7B49\u6578\u79D2\u5F8C\u518D\u8A66";
+          this.setLiveStatus({ active: false, stage: "warning", message: msg, percent: 100 });
+          this.showToast(msg, "warning");
+          if (this.isOpen) await this.renderDrawer();
+          return;
+        }
         this.setLiveStatus({
           active: true,
           stage: "solve",

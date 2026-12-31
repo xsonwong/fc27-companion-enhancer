@@ -990,6 +990,7 @@ export class RealEABridge implements CompanionBridge {
     const now = Date.now();
     return Boolean(
       this.clubCache &&
+        this.clubCache.items.length > 0 &&
         now - this.clubCache.fetchedAt < CLUB_CACHE_TTL_MS &&
         this.storageCache &&
         now - this.storageCache.fetchedAt < STORAGE_CACHE_TTL_MS
@@ -1000,6 +1001,7 @@ export class RealEABridge implements CompanionBridge {
     const now = Date.now();
     return Boolean(
       this.clubCache &&
+        this.clubCache.items.length > 0 &&
         now - this.clubCache.fetchedAt < CLUB_CACHE_TTL_MS &&
         this.storageCache &&
         now - this.storageCache.fetchedAt < STORAGE_CACHE_TTL_MS &&
@@ -1221,6 +1223,7 @@ export class RealEABridge implements CompanionBridge {
     if (
       !forceRefresh &&
       this.clubCache &&
+      this.clubCache.items.length > 0 &&
       Date.now() - this.clubCache.fetchedAt < CLUB_CACHE_TTL_MS
     ) {
       const liveCached = this.clubCache.items.filter((p) => !this.consumedItemIds.has(p.id));
@@ -1235,77 +1238,152 @@ export class RealEABridge implements CompanionBridge {
 
     const pw = getPageWindow();
     if (!pw.services?.Club?.search) return [];
-    const testCriteria = createPlayerSearchCriteria(pw, 0, false);
-    if (!testCriteria) return [];
 
-    markEAItemPilesDirty(pw, ['CLUB']);
     const startGen = this.clubGen;
-    try {
-      pw.services.Club.clubDao?.resetStatsCache?.();
-      pw.services.Club.getStats?.();
-    } catch {
-      // ignore
-    }
+    const hydrateClubStats = async (resetStats: boolean): Promise<void> => {
+      try {
+        if (resetStats) {
+          pw.services.Club.clubDao?.resetStatsCache?.();
+        }
+        if (typeof pw.services.Club.getStats === 'function') {
+          const obs = pw.services.Club.getStats();
+          if (obs && (typeof obs.observe === 'function' || typeof obs.then === 'function')) {
+            await observeAsPromise(obs, 3500);
+          }
+        }
+      } catch {
+        // ignore stats hydration failure and proceed to search
+      }
+    };
 
-    const gathered: NormalizedPlayerItem[] = [];
-    const seenIds = new Set<number>();
-    let offset = 0;
-    const maxPages = 45;
-    for (let page = 0; page < maxPages; page++) {
-      onProgress?.({
-        phase: 'club',
-        page: page + 1,
-        fetchedCount: gathered.length,
-        message: `正在讀取球會卡池（第 ${page + 1} 頁，已讀取 ${gathered.length} 張）...`,
-      });
-      if (page > 0) await sleep(randomPagePause());
-      const criteria = page === 0 ? testCriteria : createPlayerSearchCriteria(pw, offset, false);
-      if (!criteria) break;
-      const res = await observeAsPromise(pw.services.Club.search(criteria));
-      if (STOP_STATUS_CODES.has(Number(res?.status))) {
+    const retryDelay = (attempt: number) =>
+      pw.__FC27_FAST_RETRY__ ? 10 : attempt === 1 ? 450 : 900;
+
+    let finalGathered: NormalizedPlayerItem[] = [];
+    let finalPage0Succeeded = false;
+    let finalAbortedByError = false;
+    const maxAttempts = 3;
+
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      if (attempt > 0) {
         onProgress?.({
-          phase: 'stopped',
+          phase: 'club',
+          page: 1,
+          fetchedCount: 0,
+          message: `球會首次讀取未就緒，正在自動重試 (${attempt}/${maxAttempts - 1})...`,
+        });
+        await sleep(retryDelay(attempt));
+      }
+
+      const preferDtoFallback = attempt === 1;
+      const testCriteria = createPlayerSearchCriteria(pw, 0, false, preferDtoFallback);
+      if (!testCriteria) continue;
+
+      markEAItemPilesDirty(pw, ['CLUB']);
+      await hydrateClubStats(forceRefresh || attempt > 0);
+
+      const gathered: NormalizedPlayerItem[] = [];
+      const seenIds = new Set<number>();
+      let offset = 0;
+      let page0Succeeded = false;
+      let page0Status = 0;
+      let abortedByError = false;
+      const maxPages = 45;
+
+      for (let page = 0; page < maxPages; page++) {
+        onProgress?.({
+          phase: 'club',
           page: page + 1,
           fetchedCount: gathered.length,
-          message: `⚠️ EA 返回狀態碼 ${res?.status}，已安全暫停讀取（已取得 ${gathered.length} 張）`,
+          message: `正在讀取球會卡池（第 ${page + 1} 頁，已讀取 ${gathered.length} 張）...`,
         });
-        break;
-      }
-      const items = res?.response?.items ?? [];
-      let newRawCount = 0;
-      for (const raw of items) {
-        const rawId = Number(raw?.id ?? raw?._metaData?.id ?? 0);
-        if (rawId > 0) {
-          if (seenIds.has(rawId)) continue;
-          seenIds.add(rawId);
+        if (page > 0) await sleep(pw.__FC27_FAST_RETRY__ ? 0 : randomPagePause());
+        const criteria =
+          page === 0
+            ? testCriteria
+            : createPlayerSearchCriteria(pw, offset, false, preferDtoFallback);
+        if (!criteria) {
+          abortedByError = true;
+          break;
         }
-        newRawCount += 1;
-        if (rawId > 0 && this.consumedItemIds.has(rawId)) continue;
-        if (typeof raw?.isPlayer === 'function' && !raw.isPlayer()) continue;
-        gathered.push(normalizeEAItem(raw));
+        const res = await observeAsPromise(pw.services.Club.search(criteria));
+        const status = Number(res?.status ?? 0);
+        if (page === 0) page0Status = status;
+
+        if (STOP_STATUS_CODES.has(status)) {
+          abortedByError = true;
+          onProgress?.({
+            phase: 'stopped',
+            page: page + 1,
+            fetchedCount: gathered.length,
+            message: `⚠️ EA 返回狀態碼 ${res?.status}，已安全暫停讀取（已取得 ${gathered.length} 張）`,
+          });
+          break;
+        }
+        if (!res?.success || status === 400) {
+          abortedByError = true;
+          break;
+        }
+        if (page === 0) page0Succeeded = true;
+
+        const items = res?.response?.items ?? [];
+        let newRawCount = 0;
+        for (const raw of items) {
+          const rawId = Number(raw?.id ?? raw?._metaData?.id ?? 0);
+          if (rawId > 0) {
+            if (seenIds.has(rawId)) continue;
+            seenIds.add(rawId);
+          }
+          newRawCount += 1;
+          if (rawId > 0 && this.consumedItemIds.has(rawId)) continue;
+          if (typeof raw?.isPlayer === 'function' && !raw.isPlayer()) continue;
+          gathered.push(normalizeEAItem(raw));
+        }
+        if (
+          res?.response?.retrievedAll ||
+          res?.response?.endOfList ||
+          items.length === 0 ||
+          newRawCount === 0
+        ) {
+          break;
+        }
+        offset += items.length;
       }
-      if (
-        !res?.success ||
-        res?.status === 400 ||
-        res?.response?.retrievedAll ||
-        res?.response?.endOfList ||
-        items.length === 0 ||
-        newRawCount === 0
-      ) {
+
+      if (gathered.length > finalGathered.length || finalGathered.length === 0) {
+        finalGathered = gathered;
+        finalPage0Succeeded = page0Succeeded;
+        finalAbortedByError = abortedByError;
+      }
+
+      // Complete, non-empty Club scan -> done!
+      if (page0Succeeded && !abortedByError && gathered.length > 0) {
         break;
       }
-      offset += items.length;
+      // Fatal auth / version errors -> do not retry
+      if (page0Status === 401 || page0Status === 426) {
+        break;
+      }
     }
 
+    // Strictly guard the 3-hour Club cache: NEVER poison it with failed, truncated, or 0-card cold reads!
     if (this.clubGen === startGen) {
-      this.clubCache = { items: gathered, fetchedAt: Date.now() };
+      if (finalPage0Succeeded && !finalAbortedByError && finalGathered.length > 0) {
+        this.clubCache = { items: finalGathered, fetchedAt: Date.now() };
+      } else {
+        this.clubCache = null;
+      }
     }
+
     onProgress?.({
       phase: 'club',
-      fetchedCount: gathered.length,
-      message: `球會卡池讀取完成（${gathered.length} 張）`,
+      fetchedCount: finalGathered.length,
+      message:
+        finalGathered.length > 0
+          ? `球會卡池讀取完成（${finalGathered.length} 張）`
+          : '球會卡池讀取未完成（0 張，未寫入快取）',
     });
-    return gathered.slice();
+    return finalGathered.slice();
   }
 
   public async getStoragePlayers(
@@ -1329,69 +1407,114 @@ export class RealEABridge implements CompanionBridge {
 
     const pw = getPageWindow();
     if (!pw.services?.Item?.searchStorageItems) return [];
-    const testCriteria = createPlayerSearchCriteria(pw, 0, true);
-    if (!testCriteria) return [];
 
-    markEAItemPilesDirty(pw, ['STORAGE']);
     const startGen = this.storageGen;
-    const gathered: NormalizedPlayerItem[] = [];
-    const seenIds = new Set<number>();
-    let offset = 0;
-    for (let page = 0; page < 10; page++) {
-      onProgress?.({
-        phase: 'storage',
-        page: page + 1,
-        fetchedCount: gathered.length,
-        message: `正在讀取 SBC 倉庫（第 ${page + 1} 頁，已讀取 ${gathered.length} 張）...`,
-      });
-      if (page > 0) await sleep(randomPagePause());
-      const criteria = page === 0 ? testCriteria : createPlayerSearchCriteria(pw, offset, true);
-      if (!criteria) break;
-      const res = await observeAsPromise(pw.services.Item.searchStorageItems(criteria));
-      if (STOP_STATUS_CODES.has(Number(res?.status))) {
+    let finalGathered: NormalizedPlayerItem[] = [];
+    let finalPage0Succeeded = false;
+    let finalAbortedByError = false;
+    const maxAttempts = 2;
+
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      if (attempt > 0) {
+        await sleep(pw.__FC27_FAST_RETRY__ ? 10 : 350);
+      }
+      const preferVmFallback = attempt === 1;
+      const testCriteria = createPlayerSearchCriteria(pw, 0, true, !preferVmFallback);
+      if (!testCriteria) continue;
+
+      markEAItemPilesDirty(pw, ['STORAGE']);
+      const gathered: NormalizedPlayerItem[] = [];
+      const seenIds = new Set<number>();
+      let offset = 0;
+      let page0Succeeded = false;
+      let page0Status = 0;
+      let abortedByError = false;
+
+      for (let page = 0; page < 10; page++) {
         onProgress?.({
-          phase: 'stopped',
+          phase: 'storage',
           page: page + 1,
           fetchedCount: gathered.length,
-          message: `⚠️ EA 返回狀態碼 ${res?.status}，已安全暫停讀取倉庫`,
+          message: `正在讀取 SBC 倉庫（第 ${page + 1} 頁，已讀取 ${gathered.length} 張）...`,
         });
-        break;
-      }
-      const items = res?.response?.items ?? [];
-      let newRawCount = 0;
-      for (const raw of items) {
-        const rawId = Number(raw?.id ?? raw?._metaData?.id ?? 0);
-        if (rawId > 0) {
-          if (seenIds.has(rawId)) continue;
-          seenIds.add(rawId);
+        if (page > 0) await sleep(pw.__FC27_FAST_RETRY__ ? 0 : randomPagePause());
+        const criteria =
+          page === 0
+            ? testCriteria
+            : createPlayerSearchCriteria(pw, offset, true, !preferVmFallback);
+        if (!criteria) {
+          abortedByError = true;
+          break;
         }
-        newRawCount += 1;
-        if (rawId > 0 && this.consumedItemIds.has(rawId)) continue;
-        if (typeof raw?.isPlayer === 'function' && !raw.isPlayer()) continue;
-        gathered.push(normalizeEAItem(raw, { isStorage: true }));
+        const res = await observeAsPromise(pw.services.Item.searchStorageItems(criteria));
+        const status = Number(res?.status ?? 0);
+        if (page === 0) page0Status = status;
+
+        if (STOP_STATUS_CODES.has(status)) {
+          abortedByError = true;
+          onProgress?.({
+            phase: 'stopped',
+            page: page + 1,
+            fetchedCount: gathered.length,
+            message: `⚠️ EA 返回狀態碼 ${res?.status}，已安全暫停讀取倉庫`,
+          });
+          break;
+        }
+        if (!res?.success || status === 400) {
+          abortedByError = true;
+          break;
+        }
+        if (page === 0) page0Succeeded = true;
+
+        const items = res?.response?.items ?? [];
+        let newRawCount = 0;
+        for (const raw of items) {
+          const rawId = Number(raw?.id ?? raw?._metaData?.id ?? 0);
+          if (rawId > 0) {
+            if (seenIds.has(rawId)) continue;
+            seenIds.add(rawId);
+          }
+          newRawCount += 1;
+          if (rawId > 0 && this.consumedItemIds.has(rawId)) continue;
+          if (typeof raw?.isPlayer === 'function' && !raw.isPlayer()) continue;
+          gathered.push(normalizeEAItem(raw, { isStorage: true }));
+        }
+        if (
+          res?.response?.retrievedAll ||
+          res?.response?.endOfList ||
+          items.length === 0 ||
+          newRawCount === 0
+        ) {
+          break;
+        }
+        offset += items.length;
       }
-      if (
-        !res?.success ||
-        res?.status === 400 ||
-        res?.response?.retrievedAll ||
-        res?.response?.endOfList ||
-        items.length === 0 ||
-        newRawCount === 0
-      ) {
+
+      finalGathered = gathered;
+      finalPage0Succeeded = page0Succeeded;
+      finalAbortedByError = abortedByError;
+
+      if (page0Succeeded && !abortedByError) {
         break;
       }
-      offset += items.length;
+      if (page0Status === 401 || page0Status === 426) {
+        break;
+      }
     }
 
     if (this.storageGen === startGen) {
-      this.storageCache = { items: gathered, fetchedAt: Date.now() };
+      if (finalPage0Succeeded && !finalAbortedByError) {
+        this.storageCache = { items: finalGathered, fetchedAt: Date.now() };
+      } else {
+        this.storageCache = null;
+      }
     }
     onProgress?.({
       phase: 'storage',
-      fetchedCount: gathered.length,
-      message: `SBC 倉庫讀取完成（${gathered.length} 張）`,
+      fetchedCount: finalGathered.length,
+      message: `SBC 倉庫讀取完成（${finalGathered.length} 張）`,
     });
-    return gathered.slice();
+    return finalGathered.slice();
   }
 
   public async getUnassignedPlayers(
@@ -1416,6 +1539,7 @@ export class RealEABridge implements CompanionBridge {
     const pw = getPageWindow();
     const startGen = this.unassignedGen;
     let items: any[] = [];
+    let apiSucceeded = !pw.services?.Item?.requestUnassignedItems;
     if (pw.services?.Item?.requestUnassignedItems) {
       markEAItemPilesDirty(pw, ['PURCHASED', 'INBOX'], true);
       onProgress?.({
@@ -1424,6 +1548,7 @@ export class RealEABridge implements CompanionBridge {
         message: '正在讀取未分配區...',
       });
       const res = await observeAsPromise(pw.services.Item.requestUnassignedItems());
+      if (res?.success) apiSucceeded = true;
       const fetched = res?.response?.items ?? res?.data?.items;
       if (Array.isArray(fetched) && fetched.length > 0) {
         items = fetched;
@@ -1452,7 +1577,7 @@ export class RealEABridge implements CompanionBridge {
     const normalized = playerRaws
       .map((r: any) => normalizeEAItem(r, { isUnassigned: true }))
       .filter((item: NormalizedPlayerItem) => !this.consumedItemIds.has(item.id));
-    if (this.unassignedGen === startGen) {
+    if (this.unassignedGen === startGen && (apiSucceeded || normalized.length > 0)) {
       this.unassignedCache = { items: normalized, fetchedAt: Date.now() };
     }
     onProgress?.({
@@ -1508,7 +1633,7 @@ export class RealEABridge implements CompanionBridge {
         )
         .map((r: any) => normalizeEAItem(r, { isTransferList: true }))
         .filter((item: NormalizedPlayerItem) => !this.consumedItemIds.has(item.id));
-      if (this.transferGen === startGen) {
+      if (this.transferGen === startGen && res?.success) {
         this.transferCache = { items: idlePlayers, fetchedAt: Date.now() };
       }
       onProgress?.({
@@ -1535,6 +1660,7 @@ export class RealEABridge implements CompanionBridge {
     if (
       !forceRefresh &&
       this.clubCache &&
+      this.clubCache.items.length > 0 &&
       now - this.clubCache.fetchedAt < CLUB_CACHE_TTL_MS &&
       this.storageCache &&
       now - this.storageCache.fetchedAt < STORAGE_CACHE_TTL_MS &&
@@ -1584,9 +1710,16 @@ export class RealEABridge implements CompanionBridge {
     };
 
     const run = (async () => {
+      const pw = getPageWindow();
+      const clubWasCold = forceRefresh || !this.clubCache || this.clubCache.items.length === 0;
+      const hadColdPreScope =
+        forceRefresh || !this.storageCache || !this.unassignedCache || !this.transferCache;
       const storage = await this.getStoragePlayers(forceRefresh, emit);
       const unassigned = await this.getUnassignedPlayers(emit, forceRefresh);
       const transfer = await this.getTransferPlayers(forceRefresh, emit);
+      if (clubWasCold && hadColdPreScope && !pw.__FC27_FAST_RETRY__) {
+        await sleep(120);
+      }
       const club = await this.getClubPlayers(forceRefresh, emit);
       const all = mergeInventoryWithTransferList(
         storage,
@@ -2483,30 +2616,46 @@ export class RealEABridge implements CompanionBridge {
   }
 }
 
-function createPlayerSearchCriteria(pw: any, offset: number, forStorage: boolean): any | null {
-  let criteria: any = null;
-  try {
-    if (forStorage) {
-      criteria = pw?.UTSearchCriteriaDTO
-        ? new pw.UTSearchCriteriaDTO()
-        : pw?.UTItemSearchViewModel
-        ? new pw.UTItemSearchViewModel().searchCriteria
-        : pw?.UTBucketedItemSearchViewModel
-        ? new pw.UTBucketedItemSearchViewModel().searchCriteria
-        : null;
-    } else {
-      criteria = pw?.UTItemSearchViewModel
-        ? new pw.UTItemSearchViewModel().searchCriteria
-        : pw?.UTBucketedItemSearchViewModel
-        ? new pw.UTBucketedItemSearchViewModel().searchCriteria
-        : pw?.UTSearchCriteriaDTO
-        ? new pw.UTSearchCriteriaDTO()
-        : null;
+function createPlayerSearchCriteria(
+  pw: any,
+  offset: number,
+  forStorage: boolean,
+  preferDtoFallback = forStorage
+): any | null {
+  const tryMake = (fn: () => any): any | null => {
+    try {
+      const c = fn();
+      return c && typeof c === 'object' ? c : null;
+    } catch {
+      return null;
     }
-  } catch {
-    criteria = null;
+  };
+
+  const candidates = preferDtoFallback
+    ? [
+        () => (pw?.UTSearchCriteriaDTO ? new pw.UTSearchCriteriaDTO() : null),
+        () => (pw?.UTItemSearchViewModel ? new pw.UTItemSearchViewModel()?.searchCriteria : null),
+        () =>
+          pw?.UTBucketedItemSearchViewModel
+            ? new pw.UTBucketedItemSearchViewModel()?.searchCriteria
+            : null,
+      ]
+    : [
+        () => (pw?.UTItemSearchViewModel ? new pw.UTItemSearchViewModel()?.searchCriteria : null),
+        () =>
+          pw?.UTBucketedItemSearchViewModel
+            ? new pw.UTBucketedItemSearchViewModel()?.searchCriteria
+            : null,
+        () => (pw?.UTSearchCriteriaDTO ? new pw.UTSearchCriteriaDTO() : null),
+      ];
+
+  let criteria: any = null;
+  for (const make of candidates) {
+    criteria = tryMake(make);
+    if (criteria) break;
   }
   if (!criteria) return null;
+
   criteria.count = BATCH_SIZE;
   criteria.offset = offset;
   if (!forStorage) {
