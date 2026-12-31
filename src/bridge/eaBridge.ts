@@ -1899,59 +1899,6 @@ export class RealEABridge implements CompanionBridge {
     }
   }
 
-  private async ensureTransferItemsMovedToClub(
-    items: (NormalizedPlayerItem | null | undefined)[]
-  ): Promise<{ success: boolean; movedCount: number; movedIds: number[]; message: string }> {
-    const pw = getPageWindow();
-    const ItemPile = pw.ItemPile ?? { CLUB: 7, TRANSFER: 5, STORAGE: 11 };
-    const needMove: NormalizedPlayerItem[] = [];
-    for (const p of items) {
-      if (!p || !p.isTransferList) continue;
-      const rawPile = (p.rawRef as any)?.pile;
-      if (typeof rawPile === 'number' && rawPile === (ItemPile.CLUB ?? 7)) {
-        p.isTransferList = false;
-        p.freedFromTransferList = true;
-        continue;
-      }
-      needMove.push(p);
-    }
-    if (needMove.length === 0) {
-      return { success: true, movedCount: 0, movedIds: [], message: '' };
-    }
-
-    const batchRes = await this.moveItemsBatch(needMove, 'club');
-    const movedSet = new Set(batchRes.movedIds);
-    if (!batchRes.success || movedSet.size < needMove.length) {
-      this.invalidateCache(['transfer', 'club']);
-      return {
-        success: false,
-        movedCount: movedSet.size,
-        movedIds: batchRes.movedIds,
-        message: `無法將轉會名單球員移入球會（${movedSet.size}/${needMove.length} 成功，可能已掛牌售出或球會已有同卡），請刷新卡池重試`,
-      };
-    }
-
-    for (const it of needMove) {
-      it.isTransferList = false;
-      it.freedFromTransferList = true;
-      if (it.sourceTag === 'TL') it.sourceTag = it.isTradeable ? 'TRD' : 'UT';
-      if (it.rawRef && typeof it.rawRef === 'object') {
-        try {
-          (it.rawRef as any).pile = ItemPile.CLUB ?? 7;
-        } catch {
-          // ignore read-only pile
-        }
-      }
-    }
-    markEAItemPilesDirty(pw, ['TRANSFER', 'CLUB']);
-    return {
-      success: true,
-      movedCount: needMove.length,
-      movedIds: batchRes.movedIds,
-      message: `已自動從轉會名單移入 ${needMove.length} 位球員到球會（騰出 ${needMove.length} 個轉會名單位）`,
-    };
-  }
-
   public async saveTraditionalSquad(
     challenge: TraditionalSBCChallenge,
     squad: (NormalizedPlayerItem | null)[]
@@ -1962,10 +1909,13 @@ export class RealEABridge implements CompanionBridge {
       return { success: false, message: '找不到 EA SBC 服務實例' };
     }
     try {
-      // EA requires players to be in Club or Storage before saveChallenge; move any Transfer List picks to Club first!
-      const tlMove = await this.ensureTransferItemsMovedToClub(squad);
-      if (!tlMove.success) {
-        return { success: false, message: tlMove.message };
+      const hasTransferListPick = squad.some((p) => Boolean(p && p.isTransferList));
+      if (hasTransferListPick) {
+        return {
+          success: false,
+          message:
+            '不可直接用轉會名單（Transfer List）球員填入 SBC；請只使用球會／SBC 倉庫球員，提交後再將轉會名單同卡送返球會',
+        };
       }
 
       const rawItems = squad.map((p) => (p ? p.rawRef ?? null : null));
@@ -1989,18 +1939,12 @@ export class RealEABridge implements CompanionBridge {
       safeCall(raw.onDataChange, 'notify', { squad: reloadedSquad });
       safeCall(raw.squad?.onDataChange, 'notify', reloadedSquad);
       this.syncSBCSquadViews(pw, raw);
-      if (tlMove.movedCount > 0) {
-        void this.syncMainView({
-          movedDestinations: ['transfer', 'club'],
-          movedIds: tlMove.movedIds,
-          skipUnassignedFallback: true,
-        });
-      }
+      const unblockCount = squad.filter((p) => Boolean(p && p.hasTransferListDuplicate)).length;
       return {
         success: true,
         message:
-          tlMove.movedCount > 0
-            ? `已自動從轉會名單移入 ${tlMove.movedCount} 位球員並填入 SBC（騰出 ${tlMove.movedCount} 個轉會名單位，請按 Submit 提交）`
+          unblockCount > 0
+            ? `已填入球會／倉庫陣容（含 ${unblockCount} 位轉會同卡，按 Submit 提交後將自動送返球會）`
             : '已成功填入並儲存 SBC 陣容（請於原畫面手動按 Submit 提交）',
       };
     } catch (err) {
@@ -2018,12 +1962,12 @@ export class RealEABridge implements CompanionBridge {
     const workAreaCtrl = wrapped?.workAreaCtrl;
 
     try {
-      const tlMove = await this.ensureTransferItemsMovedToClub(items);
-      if (!tlMove.success) {
+      if (items.some((p) => Boolean(p && p.isTransferList))) {
         return {
           success: false,
           newScore: challenge.currentScore,
-          message: tlMove.message,
+          message:
+            '不可直接用轉會名單（Transfer List）球員提交 SBC；請只使用球會／SBC 倉庫球員，提交後再將轉會名單同卡送返球會',
         };
       }
 
@@ -2045,19 +1989,15 @@ export class RealEABridge implements CompanionBridge {
         safeCall(workAreaCtrl, 'refresh');
         safeCall(workAreaCtrl, 'updateView');
         safeCall(workAreaCtrl, 'renderView');
-        if (tlMove.movedCount > 0) {
-          void this.syncMainView({
-            movedDestinations: ['transfer', 'club'],
-            movedIds: tlMove.movedIds,
-            skipUnassignedFallback: true,
-          });
-        }
+        const unblockCount = items.filter(
+          (p) => Boolean(p && !p.isStorage && !p.isUnassigned && !p.isTransferList && p.hasTransferListDuplicate)
+        ).length;
         return {
           success: true,
           newScore: challenge.currentScore,
           message:
-            tlMove.movedCount > 0
-              ? `已自動從轉會名單移入 ${tlMove.movedCount} 位球員並勾選共 ${selectedIds.length} 位球員，請自行檢查後按提交`
+            unblockCount > 0
+              ? `已喺 EA 畫面勾選 ${selectedIds.length} 位球員（含 ${unblockCount} 位轉會同卡，提交後會自動送返球會）`
               : `已喺 EA 畫面勾選 ${selectedIds.length} 位球員，請自行檢查後按提交`,
         };
       }
@@ -2072,7 +2012,7 @@ export class RealEABridge implements CompanionBridge {
           safeCall(workAreaCtrl, 'refresh');
           safeCall(workAreaCtrl, 'updateView');
           await this.syncMainView({
-            movedDestinations: tlMove.movedCount > 0 ? ['transfer', 'storage', 'club'] : ['storage', 'club'],
+            movedDestinations: ['storage', 'club'],
             movedIds: itemIds,
             skipUnassignedFallback: true,
           });
@@ -2080,10 +2020,7 @@ export class RealEABridge implements CompanionBridge {
           return {
             success: true,
             newScore,
-            message:
-              tlMove.movedCount > 0
-                ? `Streamlined SBC 已提交進度（同時釋放 ${tlMove.movedCount} 個轉會名單位）`
-                : 'Streamlined SBC 已提交進度並同步主介面',
+            message: 'Streamlined SBC 已提交進度並同步主介面',
           };
         }
       }

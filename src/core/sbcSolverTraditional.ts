@@ -617,25 +617,23 @@ export type SolverCostStrategy = 'default' | 'min_streamlined_score' | 'transfer
 export function countTransferListSlotsFreed(
   items: (NormalizedPlayerItem | null | undefined)[]
 ): { direct: number; dupUnblock: number; total: number } {
-  let direct = 0;
   let dupUnblock = 0;
   for (const p of items) {
-    if (!p) continue;
-    if (p.isTransferList || p.freedFromTransferList) {
-      direct += 1;
-    } else if (p.hasTransferListDuplicate) {
+    if (!p || p.isTransferList) continue;
+    if (p.hasTransferListDuplicate) {
       dupUnblock += 1;
     }
   }
-  return { direct, dupUnblock, total: direct + dupUnblock };
+  return { direct: 0, dupUnblock, total: dupUnblock };
 }
 
 /**
- * Effective solver cost favors untradeable duplicates, Transfer List items (and Club items whose
- * duplicate is waiting on Transfer List so submitting frees a Transfer List slot), SBC storage,
- * and unassigned items while preserving high-value tradeable cards.
+ * Effective solver cost favors untradeable duplicates, Club players whose duplicate is waiting
+ * on Transfer List (so submitting the Club copy lets the user send the Transfer List copy back
+ * to Club after submit), SBC storage, and unassigned items while preserving high-value tradeable
+ * cards. Transfer List items themselves are NEVER directly eligible for SBCs.
  * Under `min_streamlined_score`, minimizes total FC 27 Streamlined SBC score sacrificed.
- * Under `transfer_first`, aggressively prioritizes freeing Transfer List slots above all else.
+ * Under `transfer_first`, aggressively prioritizes Club players that unblock Transfer List slots.
  */
 export function computeEffectiveSolverCost(
   item: NormalizedPlayerItem,
@@ -643,13 +641,12 @@ export function computeEffectiveSolverCost(
   costStrategy: SolverCostStrategy = 'default'
 ): number {
   const basePrice = getRawCoinPrice(item);
-  const isDirectTl = Boolean(item.isTransferList || item.freedFromTransferList);
-  const isTlDupUnblock = Boolean(item.hasTransferListDuplicate);
+  const isTlDupUnblock = Boolean(!item.isTransferList && item.hasTransferListDuplicate);
 
   if (costStrategy === 'min_streamlined_score') {
     const sbsScore = calcStreamlinedItemScore(item);
     const scopeTieBreak =
-      settings.preferTransferList && (isDirectTl || isTlDupUnblock)
+      settings.preferTransferList && isTlDupUnblock
         ? 0.9
         : item.isStorage || item.isDuplicate
         ? 0.94
@@ -661,9 +658,8 @@ export function computeEffectiveSolverCost(
 
   if (costStrategy === 'transfer_first') {
     let multiplier = 1.0;
-    if (isDirectTl) multiplier = 0.08;
-    else if (isTlDupUnblock && !item.isTradeable) multiplier = 0.1;
-    else if (isTlDupUnblock) multiplier = 0.12;
+    if (isTlDupUnblock && !item.isTradeable) multiplier = 0.08;
+    else if (isTlDupUnblock) multiplier = 0.1;
     else if (!item.isTradeable && item.isDuplicate) multiplier = 0.25;
     else if (item.isStorage) multiplier = 0.55;
     else if (item.isUnassigned) multiplier = 0.6;
@@ -674,11 +670,10 @@ export function computeEffectiveSolverCost(
 
   let multiplier = 1.0;
 
-  if (settings.preferTransferList && (isDirectTl || isTlDupUnblock)) {
-    if (!item.isTradeable && item.isDuplicate) multiplier = 0.15;
-    else if (isTlDupUnblock && !item.isTradeable) multiplier = 0.2;
-    else if (isDirectTl) multiplier = 0.22;
-    else multiplier = 0.28;
+  if (settings.preferTransferList && isTlDupUnblock) {
+    if (!item.isTradeable && item.isDuplicate) multiplier = 0.12;
+    else if (!item.isTradeable) multiplier = 0.16;
+    else multiplier = 0.22;
   } else if (settings.preferStorageAndDuplicates) {
     if (!item.isTradeable && item.isDuplicate) multiplier = 0.15;
     else if (item.isStorage) multiplier = 0.35;
@@ -845,6 +840,7 @@ function createTraditionalSolverSession(
   const bestByBaseId = new Map<number, NormalizedPlayerItem>();
 
   for (const item of candidatePool) {
+    if (item.isTransferList) continue;
     const baseKey = getDedupKey(item);
     if (fixedBaseIds.has(baseKey)) continue;
     const reason = getProtectionReason(item, settings.protection, lockManager, activeSquadIds);
@@ -1324,7 +1320,7 @@ export async function solveTraditionalSBCPlansAsync(
       id: 'balanced',
       name: '綜合最優',
       badge: '🏆',
-      description: '全卡池混合，優先消耗轉會名單閒置卡、重複卡與 SBC 倉庫，平衡金幣與肥料成本',
+      description: '全卡池混合（只用球會／倉庫卡），優先消耗轉會名單有同卡嘅球會卡、重複卡與 SBC 倉庫',
       filter: () => true,
       overrideSettings: (b) => ({ ...b, protection: { ...b.protection } }),
       costStrategy: 'default',
@@ -1333,7 +1329,7 @@ export async function solveTraditionalSBCPlansAsync(
       id: 'transfer_first',
       name: '優先清轉會',
       badge: '📤',
-      description: '最高優先級使用轉會名單（Transfer List）閒置卡及可釋放轉會同卡嘅球會卡，極大化騰出轉會名單位',
+      description: '最高優先級消耗球會內「轉會名單有同卡」嘅球員（絕不直接用轉會名單），提交後將轉會同卡送返球會騰出名單位',
       filter: () => true,
       overrideSettings: (b) => ({
         ...compactSettings(b, { untradeableOnly: false }),
@@ -1372,7 +1368,7 @@ export async function solveTraditionalSBCPlansAsync(
       id: 'tradeable_only',
       name: '全可交易',
       badge: '🪙',
-      description: '只用 Tradeable 可交易卡（優先清轉會名單），保留所有不可交易卡',
+      description: '只用球會內 Tradeable 可交易卡（優先釋放轉會名單同卡），保留所有不可交易卡',
       filter: (p) => p.isTradeable,
       overrideSettings: (b) => compactSettings(b, { untradeableOnly: false }),
       costStrategy: 'default',
@@ -1613,6 +1609,7 @@ export function findTraditionalSlotReplacements(
   ).length;
 
   let eligible = candidatePool.filter((p) => {
+    if (p.isTransferList) return false;
     if (!filter(p)) return false;
     if (currentPlayer && p.id === currentPlayer.id) return false;
     if (otherItemIds.has(p.id)) return false;

@@ -129,6 +129,7 @@ export function getProtectionReason(
   if (item.loans >= 0) return '租借球員';
   if (item.isTimeLimited) return '限時球員';
   if (item.isAcademy) return '進化中球員 (Academy)';
+  if (item.isTransferList) return '轉會名單球員（不可直接填入 SBC，請先用球會同卡提交後再送返球會）';
   if (lockManager.isLocked(item)) return '已手動鎖定';
 
   const isUntradeableDup =

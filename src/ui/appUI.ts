@@ -138,6 +138,8 @@ export class AppUI {
   private sbcHubPrefs: SBCHubPreferencesStore;
   private liveDecimalRating: SquadDecimalRating | null = null;
   private inlineBindOpen = false;
+  private pendingReturnTlDefIds = new Set<number>();
+  private postSubmitTlTimer: ReturnType<typeof setTimeout> | null = null;
   private toastTimer: ReturnType<typeof setTimeout> | null = null;
   private elapsedTimer: ReturnType<typeof setInterval> | null = null;
   private liveFadeTimer: ReturnType<typeof setTimeout> | null = null;
@@ -473,10 +475,12 @@ export class AppUI {
     if (this.elapsedTimer) clearInterval(this.elapsedTimer);
     if (this.liveFadeTimer) clearTimeout(this.liveFadeTimer);
     if (this.autoRefreshTimer) clearTimeout(this.autoRefreshTimer);
+    if (this.postSubmitTlTimer) clearTimeout(this.postSubmitTlTimer);
     this.toastTimer = null;
     this.elapsedTimer = null;
     this.liveFadeTimer = null;
     this.autoRefreshTimer = null;
+    this.postSubmitTlTimer = null;
     document.getElementById('fc27e-fab')?.remove();
     document.getElementById('fc27e-drawer')?.remove();
     document.querySelectorAll('.fc27e-nav-btn').forEach((el) => el.remove());
@@ -732,10 +736,237 @@ export class AppUI {
     }
   }
 
+  private collectUnblockedTransferDefIds(event: PoolMutationEvent): Set<number> {
+    const unblocked = new Set<number>();
+    if (event.reason !== 'sbc_submit') return unblocked;
+
+    const clubById = new Map<number, NormalizedPlayerItem>();
+    const knownTlDefIds = new Set<number>();
+    const inspectItem = (p: NormalizedPlayerItem | null | undefined) => {
+      if (!p) return;
+      const defId = p.definitionId || p.id;
+      if (p.isTransferList || p.hasTransferListDuplicate) {
+        if (defId > 0) knownTlDefIds.add(defId);
+      }
+      if (!p.isStorage && !p.isUnassigned && !p.isTransferList && p.id > 0) {
+        const existing = clubById.get(p.id);
+        if (!existing || p.hasTransferListDuplicate) {
+          clubById.set(p.id, p);
+        }
+      }
+    };
+
+    for (const p of this.lastSolvePool) inspectItem(p);
+    for (const p of this.deps.bridge.getCachedInventorySnapshot?.() ?? []) inspectItem(p);
+    for (const p of this.lastTradResult?.squad ?? []) inspectItem(p);
+    for (const p of this.lastStreamResult?.selectedItems ?? []) inspectItem(p);
+
+    const removedIds = (event.removedIds ?? []).filter((n) => Number.isFinite(n) && n > 0);
+    if (removedIds.length > 0) {
+      for (const id of removedIds) {
+        const clubItem = clubById.get(id);
+        if (!clubItem) continue;
+        const defId = clubItem.definitionId || clubItem.id;
+        if (defId > 0 && (clubItem.hasTransferListDuplicate || knownTlDefIds.has(defId))) {
+          unblocked.add(defId);
+        }
+      }
+    } else {
+      // Fallback if submitted IDs were unavailable: inspect last solved squad's Club TL duplicates
+      for (const p of [
+        ...(this.lastTradResult?.squad ?? []),
+        ...(this.lastStreamResult?.selectedItems ?? []),
+      ]) {
+        if (p && !p.isStorage && !p.isUnassigned && !p.isTransferList && p.hasTransferListDuplicate) {
+          const defId = p.definitionId || p.id;
+          if (defId > 0) unblocked.add(defId);
+        }
+      }
+    }
+
+    return unblocked;
+  }
+
+  private onPostSubmitUnblockedTransferDuplicates(unblockedDefIds: Set<number>): void {
+    if (unblockedDefIds.size === 0) return;
+    for (const defId of unblockedDefIds) {
+      this.pendingReturnTlDefIds.add(defId);
+    }
+    void this.syncInlineSBCBarDom();
+
+    if (this.deps.settings.autoReturnTransferDuplicatesAfterSubmit) {
+      this.schedulePostSubmitTransferReturn();
+    } else {
+      this.showToast(
+        `📥 SBC 提交完成：剛釋放 ${unblockedDefIds.size} 位轉會名單同卡，可按「轉會同卡送返球會」一鍵收回`,
+        'info'
+      );
+    }
+  }
+
+  private schedulePostSubmitTransferReturn(): void {
+    if (this.postSubmitTlTimer) {
+      clearTimeout(this.postSubmitTlTimer);
+      this.postSubmitTlTimer = null;
+    }
+    if (!this.mounted || this.pendingReturnTlDefIds.size === 0) return;
+    // Brief polite delay on live EA so EA finishes committing the SBC submit before moving TL copies back to Club
+    const delayMs = this.deps.bridge.isMock ? 25 : 900;
+    this.postSubmitTlTimer = setTimeout(() => {
+      this.postSubmitTlTimer = null;
+      if (!this.mounted || this.pendingReturnTlDefIds.size === 0) return;
+      if (this.busy) {
+        this.postSubmitTlTimer = setTimeout(() => {
+          this.postSubmitTlTimer = null;
+          if (this.mounted && !this.busy && this.pendingReturnTlDefIds.size > 0) {
+            void this.handleReturnUnblockedTransferToClub(undefined, true);
+          }
+        }, 700);
+        return;
+      }
+      void this.handleReturnUnblockedTransferToClub(undefined, true);
+    }, delayMs);
+  }
+
+  /**
+   * Moves newly-unblocked idle Transfer List duplicate copies back into Club AFTER an SBC is submitted.
+   * Only touches idle Transfer List items whose definitionId matches a just-submitted Club card (max 1 per defId)
+   * and is verified to no longer exist in Club. Unrelated Transfer List investments stay untouched!
+   */
+  public async handleReturnUnblockedTransferToClub(
+    specificDefIds?: Set<number>,
+    isAuto = false
+  ): Promise<{ movedCount: number; message: string }> {
+    if (this.busy) {
+      if (!isAuto) this.showToast('正在處理其他操作，請稍候...', 'info');
+      return { movedCount: 0, message: 'busy' };
+    }
+    const targetDefIds =
+      specificDefIds && specificDefIds.size > 0
+        ? new Set(specificDefIds)
+        : new Set(this.pendingReturnTlDefIds);
+    if (targetDefIds.size === 0) {
+      return { movedCount: 0, message: '目前無待送返球會嘅轉會同卡' };
+    }
+
+    this.busy = true;
+    this.setLiveStatus({
+      active: true,
+      stage: 'pack',
+      message: `正在將 SBC 提交後釋放嘅轉會名單同卡送返球會 (${targetDefIds.size})...`,
+      percent: 25,
+      resetTimer: true,
+    });
+    try {
+      const [transferItems, clubItems] = await Promise.all([
+        this.deps.bridge.getTransferPlayers(true),
+        this.deps.bridge.getClubPlayers(false),
+      ]);
+      const clubDefIds = new Set(clubItems.map((c) => c.definitionId || c.id));
+      const seenDefIds = new Set<number>();
+      const toReturn: NormalizedPlayerItem[] = [];
+
+      for (const item of transferItems) {
+        const defId = item.definitionId || item.id;
+        if (!targetDefIds.has(defId)) continue;
+        if (clubDefIds.has(defId) || seenDefIds.has(defId)) continue;
+        seenDefIds.add(defId);
+        toReturn.push(item);
+      }
+
+      if (toReturn.length === 0) {
+        for (const d of targetDefIds) this.pendingReturnTlDefIds.delete(d);
+        const msg = '轉會名單中未搵到可送返球會嘅同卡（可能已送返或已掛牌）';
+        this.setLiveStatus({ active: false, stage: 'done', message: msg, percent: 100 });
+        if (!isAuto) this.showToast(msg, 'info');
+        void this.syncInlineSBCBarDom();
+        return { movedCount: 0, message: msg };
+      }
+
+      const movedIds: number[] = [];
+      const tasks = [
+        {
+          label: `轉會名單同卡 → 球會 (${toReturn.length} 位)`,
+          run: async () => {
+            if (this.deps.bridge.moveItemsBatch) {
+              const res = await this.deps.bridge.moveItemsBatch(toReturn, 'club');
+              if (res.movedIds.length > 0) movedIds.push(...res.movedIds);
+            } else {
+              for (const it of toReturn) {
+                const res = await this.deps.bridge.moveItem(it, 'club');
+                if (res.success && it.id > 0) movedIds.push(it.id);
+              }
+            }
+          },
+        },
+      ];
+
+      await this.deps.actionQueue.runBatch(tasks);
+
+      const movedIdSet = new Set(movedIds);
+      for (const it of toReturn) {
+        if (movedIdSet.has(it.id)) {
+          this.pendingReturnTlDefIds.delete(it.definitionId || it.id);
+        }
+      }
+      // Clear any target defIds that weren't in toReturn (e.g. already moved or gone)
+      for (const d of targetDefIds) {
+        if (!toReturn.some((it) => (it.definitionId || it.id) === d)) {
+          this.pendingReturnTlDefIds.delete(d);
+        }
+      }
+
+      if (movedIds.length > 0) {
+        await this.deps.bridge.syncMainView?.({
+          movedDestinations: ['transfer', 'club'],
+          movedIds,
+          skipUnassignedFallback: true,
+        });
+        const snap = this.deps.bridge.getCachedInventorySnapshot?.();
+        if (snap) {
+          this.deps.priceService.applyPricesToItems(snap);
+          this.lastSolvePool = snap.slice();
+          this.lastPoolCount = snap.length;
+          this.lastPoolRefreshAt = Date.now();
+          this.poolStale = false;
+        }
+      }
+
+      const msg =
+        movedIds.length > 0
+          ? `📥 SBC 提交後已自動將 ${movedIds.length} 位轉會名單同卡送返球會（騰出 ${movedIds.length} 個轉會名單位）`
+          : '未能將轉會同卡送返球會（EA 可能仍在同步剛提交嘅 SBC，請稍後按按鈕重試）';
+      this.setLiveStatus({
+        active: false,
+        stage: movedIds.length > 0 ? 'done' : 'warning',
+        message: msg,
+        percent: 100,
+      });
+      this.showToast(msg, movedIds.length > 0 ? 'success' : 'warning');
+      void this.syncInlineSBCBarDom();
+      this.deps.onStateChange?.();
+      if (this.isOpen) await this.renderDrawer();
+      return { movedCount: movedIds.length, message: msg };
+    } catch (err) {
+      const msg = `轉會同卡送返球會失敗：${String(err)}`;
+      this.setLiveStatus({ active: false, stage: 'warning', message: msg, percent: 100 });
+      this.showToast(msg, 'warning');
+      void this.syncInlineSBCBarDom();
+      return { movedCount: 0, message: msg };
+    } finally {
+      this.busy = false;
+      this.syncLiveStatusDom();
+    }
+  }
+
   public handlePoolMutated(event: PoolMutationEvent): void {
     this.slotSwapHistory.clear();
     this.excludedSwapIds.clear();
     this.openSwapPickerSlot = null;
+
+    // Inspect submitted Club cards BEFORE clearing results or patching caches so we know which
+    // Transfer List duplicate copies were just unblocked and can now be returned to Club!
+    const unblockedTlDefIds = this.collectUnblockedTransferDefIds(event);
 
     if (event.reason === 'sbc_submit') {
       this.softbanTracker.recordSubmit(event.challengeId);
@@ -786,9 +1017,15 @@ export class AppUI {
       if (!this.busy) {
         const countSuffix =
           this.lastPoolCount !== null ? ` · 剩餘 ${this.lastPoolCount} 張` : '';
+        const tlReturnHint =
+          event.reason === 'sbc_submit' && unblockedTlDefIds.size > 0
+            ? this.deps.settings.autoReturnTransferDuplicatesAfterSubmit
+              ? ` · 即將自動送回 ${unblockedTlDefIds.size} 位轉會同卡`
+              : ` · 可送回 ${unblockedTlDefIds.size} 位轉會同卡`
+            : '';
         const msg =
           event.reason === 'sbc_submit'
-            ? `✅ SBC 已提交：已從快取扣除 ${idSet.size} 張卡${countSuffix}（免重讀球會）`
+            ? `✅ SBC 已提交：已從快取扣除 ${idSet.size} 張卡${countSuffix}${tlReturnHint}（免重讀球會）`
             : `✅ 已從快取扣除 ${idSet.size} 張卡${countSuffix}（免重讀球會）`;
         this.setLiveStatus({
           active: false,
@@ -801,6 +1038,9 @@ export class AppUI {
           this.showToast(msg, 'success');
         }
         this.deps.onStateChange?.();
+      }
+      if (event.reason === 'sbc_submit') {
+        this.onPostSubmitUnblockedTransferDuplicates(unblockedTlDefIds);
       }
       if (this.isOpen && this.activeTab !== 'templates') {
         const activeEl = document.activeElement as HTMLElement | null;
@@ -935,6 +1175,7 @@ export class AppUI {
           resetTimer: true,
         });
       }
+      this.onPostSubmitUnblockedTransferDuplicates(unblockedTlDefIds);
       if (this.isOpen && this.activeTab === 'sbc') {
         void this.renderDrawer();
       }
@@ -1894,6 +2135,18 @@ export class AppUI {
         }
       }
 
+      const returnTlBtn = bar.querySelector('[data-act="return-tl"]') as HTMLButtonElement | null;
+      if (returnTlBtn) {
+        const pendingCount = this.pendingReturnTlDefIds.size;
+        if (pendingCount > 0) {
+          returnTlBtn.style.display = '';
+          returnTlBtn.textContent = `📥 轉會同卡送返球會 (${pendingCount})`;
+          returnTlBtn.disabled = this.busy;
+        } else {
+          returnTlBtn.style.display = 'none';
+        }
+      }
+
       const plansRow = bar.querySelector('[data-el="inline-plans"]') as HTMLElement | null;
       if (plansRow) {
         if (plans.length > 0) {
@@ -1942,6 +2195,7 @@ export class AppUI {
         <button type="button" class="fc27e-btn fc27e-btn-sm" data-act="dups">💧 只交重複卡</button>
         <button type="button" class="fc27e-btn fc27e-btn-sm" data-act="tpl">📋 套用模板</button>
         <button type="button" class="fc27e-btn fc27e-btn-sm" data-act="bind-toggle" title="綁定常用模板到呢個 SBC（之後一按或 Alt+T 即用）">📌</button>
+        <button type="button" class="fc27e-btn fc27e-btn-success fc27e-btn-sm" data-act="return-tl" style="display:none;" title="將剛才提交 SBC 所釋放嘅轉會名單同卡送返球會">📥 轉會同卡送返球會</button>
         <button type="button" class="fc27e-btn fc27e-btn-sm" data-act="clear" title="清空目前陣容">🧹</button>
         <button type="button" class="fc27e-btn fc27e-btn-sm" data-act="open">⚙️ 工具箱</button>
       </div>
@@ -1966,6 +2220,9 @@ export class AppUI {
     bar.querySelector('[data-act="bind-toggle"]')?.addEventListener('click', () => {
       this.inlineBindOpen = !this.inlineBindOpen;
       void this.syncInlineSBCBarDom();
+    });
+    bar.querySelector('[data-act="return-tl"]')?.addEventListener('click', () => {
+      void this.handleReturnUnblockedTransferToClub();
     });
     bar.querySelector('[data-act="clear"]')?.addEventListener('click', () => {
       void this.handleClearCurrent();
@@ -2207,18 +2464,12 @@ export class AppUI {
           message: `正在將「${preferred.badge} ${preferred.name}」寫入 EA 伺服器...`,
           percent: 95,
         });
-        const movedTlIds = res.squad
-          .filter((p): p is NormalizedPlayerItem => Boolean(p && p.isTransferList))
-          .map((p) => p.id);
         const saveRes = await this.deps.bridge.saveTraditionalSquad(challenge, res.squad);
-        if (saveRes.success && movedTlIds.length > 0) {
-          this.syncMovedTransferItemsInState(movedTlIds);
-        }
         const validCount = plans.filter((p) => p.result.success).length;
         const tlFreed = countTransferListSlotsFreed(res.squad);
 
         if (res.success && saveRes.success) {
-          const tlHint = tlFreed.total > 0 ? ` · 📤 釋放轉會 ${tlFreed.total} 位` : '';
+          const tlHint = tlFreed.dupUnblock > 0 ? ` · 📤 提交後可送回轉會同卡 ${tlFreed.dupUnblock} 位` : '';
           const msg = `✅ 已出 ${validCount}/${plans.length} 個達標方案！已套用「${preferred.name}」OVR ${res.evaluation.squadRating} / 化學 ${res.evaluation.totalChem}${tlHint}`;
           this.setLiveStatus({ active: false, stage: 'done', message: msg, percent: 100 });
           this.showToast(msg, 'success');
@@ -2311,7 +2562,7 @@ export class AppUI {
       const tlFreed = countTransferListSlotsFreed(res.selectedItems);
 
       if (res.selectedItems.length > 0) {
-        const tlHint = tlFreed.total > 0 ? ` · 📤 釋放轉會 ${tlFreed.total} 位` : '';
+        const tlHint = tlFreed.dupUnblock > 0 ? ` · 📤 提交後可送回轉會同卡 ${tlFreed.dupUnblock} 位` : '';
         const msg = res.success
           ? `✅ Streamlined 已出 ${validCount}/${plans.length} 個達標方案！預選「${preferred.name}」(+${res.addedScore} 分${tlHint})`
           : `💧 部分進度「${preferred.name}」：選中 ${res.selectedItems.length} 張 (+${res.addedScore} 分${tlHint})`;
@@ -2334,23 +2585,6 @@ export class AppUI {
     } finally {
       this.busy = false;
       this.syncLiveStatusDom();
-    }
-  }
-
-  private syncMovedTransferItemsInState(movedIds: number[]): void {
-    const idSet = new Set(movedIds);
-    const mark = (p: NormalizedPlayerItem | null | undefined) => {
-      if (!p || !idSet.has(p.id)) return;
-      p.isTransferList = false;
-      p.freedFromTransferList = true;
-      if (p.sourceTag === 'TL') p.sourceTag = p.isTradeable ? 'TRD' : 'UT';
-    };
-    for (const p of this.lastSolvePool) mark(p);
-    for (const plan of this.tradPlans) {
-      for (const p of plan.result.squad) mark(p);
-    }
-    for (const plan of this.streamPlans) {
-      for (const p of plan.result.selectedItems) mark(p);
     }
   }
 
@@ -2389,15 +2623,9 @@ export class AppUI {
           resetTimer: true,
         });
         try {
-          const movedTlIds = plan.result.squad
-            .filter((p): p is NormalizedPlayerItem => Boolean(p && p.isTransferList))
-            .map((p) => p.id);
           const saveRes = await this.deps.bridge.saveTraditionalSquad(challenge, plan.result.squad);
-          if (saveRes.success && movedTlIds.length > 0) {
-            this.syncMovedTransferItemsInState(movedTlIds);
-          }
           const tlFreed = countTransferListSlotsFreed(plan.result.squad);
-          const tlHint = tlFreed.total > 0 ? ` · 📤 釋放轉會 ${tlFreed.total} 位` : '';
+          const tlHint = tlFreed.dupUnblock > 0 ? ` · 📤 提交後可送回轉會同卡 ${tlFreed.dupUnblock} 位` : '';
           const msg = saveRes.success
             ? `已切換至「${plan.badge} ${plan.name}」OVR ${plan.result.evaluation.squadRating} / 化學 ${plan.result.evaluation.totalChem}${tlHint}`
             : saveRes.message;
@@ -3345,12 +3573,9 @@ export class AppUI {
       const utBadge = p.isTradeable
         ? '<span class="fc27e-ut-badge is-trd" title="可交易">TRD</span>'
         : '<span class="fc27e-ut-badge is-ut" title="不可交易">⊘UT</span>';
-      const tlBadge =
-        p.isTransferList || p.freedFromTransferList
-          ? '<span class="fc27e-ut-badge is-tl" title="來自轉會名單（填入 SBC 時自動移入球會，即時騰出轉會名單位）">📤TL</span>'
-          : p.hasTransferListDuplicate
-          ? `<span class="fc27e-ut-badge is-tl-dup" title="轉會名單有 ${p.transferListDupCount ?? 1} 張同卡等入會，交走呢張即可騰出轉會名單位">📤釋放TL</span>`
-          : '';
+      const tlBadge = p.hasTransferListDuplicate
+        ? `<span class="fc27e-ut-badge is-tl-dup" title="轉會名單有 ${p.transferListDupCount ?? 1} 張同卡等入會；先用球會呢張提交 SBC，提交後再將轉會同卡送返球會！">📤釋放TL</span>`
+        : '';
       const origin =
         p.sourceTag !== 'UT' && p.sourceTag !== 'TRD' && p.sourceTag !== 'TL'
           ? `<span class="fc27e-source-tag fc27e-tag-${p.sourceTag.toLowerCase()}">${p.sourceTag}</span>`
@@ -3626,6 +3851,11 @@ export class AppUI {
             <button type="button" class="fc27e-btn fc27e-btn-primary" data-el="btn-solve">⚡ 多方案一鍵求解</button>
             <button type="button" class="fc27e-btn" data-el="btn-clear">🧹 清空</button>
             <button type="button" class="fc27e-btn fc27e-btn-sm" data-el="btn-refresh-pool" title="立即重新讀取球會、倉庫與未分配卡池">↻ 刷新卡池</button>
+            ${
+              this.pendingReturnTlDefIds.size > 0
+                ? `<button type="button" class="fc27e-btn fc27e-btn-success fc27e-btn-sm" data-el="btn-return-tl" title="將剛才提交 SBC 所釋放嘅轉會名單同卡送返球會">📥 轉會同卡送返球會 (${this.pendingReturnTlDefIds.size})</button>`
+                : ''
+            }
           </div>
           <div style="display:flex;flex-wrap:wrap;gap:5px;">
             ${
@@ -3686,9 +3916,9 @@ export class AppUI {
             <div class="fc27e-stat"><div class="fc27e-stat-val">${sbsCost}</div><div class="fc27e-stat-lbl">Streamline分</div></div>
           </div>
           <div style="font-size:11px;color:#94a3b8;margin-bottom:4px;">
-            來源：轉會名單 ${this.lastTradResult.usedScopesSummary.transfer} · 倉庫 ${this.lastTradResult.usedScopesSummary.storage} · 重複卡 ${this.lastTradResult.usedScopesSummary.duplicate} · 球會 ${this.lastTradResult.usedScopesSummary.club} · 未分配 ${this.lastTradResult.usedScopesSummary.unassigned}${(() => {
+            來源：倉庫 ${this.lastTradResult.usedScopesSummary.storage} · 重複卡 ${this.lastTradResult.usedScopesSummary.duplicate} · 球會 ${this.lastTradResult.usedScopesSummary.club} · 未分配 ${this.lastTradResult.usedScopesSummary.unassigned}${(() => {
               const dupUnblock = countTransferListSlotsFreed(this.lastTradResult!.squad).dupUnblock;
-              return dupUnblock > 0 ? ` · <strong style="color:#34d399;">另釋放轉會同卡 ${dupUnblock} 位</strong>` : '';
+              return dupUnblock > 0 ? ` · <strong style="color:#34d399;">📤 提交後可送回轉會同卡 ${dupUnblock} 位</strong>` : '';
             })()}
           </div>
           <div style="font-size:10px;color:#64748b;margin-bottom:6px;">
@@ -3838,6 +4068,11 @@ export class AppUI {
             <button type="button" class="fc27e-btn" data-el="btn-solve-dups">💧 只交重複卡</button>
             <button type="button" class="fc27e-btn" data-el="btn-clear">🧹 重置</button>
             <button type="button" class="fc27e-btn fc27e-btn-sm" data-el="btn-refresh-pool" title="立即重新讀取球會、倉庫與未分配卡池">↻ 刷新卡池</button>
+            ${
+              this.pendingReturnTlDefIds.size > 0
+                ? `<button type="button" class="fc27e-btn fc27e-btn-success fc27e-btn-sm" data-el="btn-return-tl" title="將剛才提交 SBC 所釋放嘅轉會名單同卡送返球會">📥 轉會同卡送返球會 (${this.pendingReturnTlDefIds.size})</button>`
+                : ''
+            }
           </div>
           ${boundTplBarHtml}
         </div>
@@ -4002,6 +4237,9 @@ export class AppUI {
     body.querySelector('[data-el="btn-refresh-pool"]')?.addEventListener('click', () => {
       void this.handleManualRefreshPool();
     });
+    body.querySelector('[data-el="btn-return-tl"]')?.addEventListener('click', () => {
+      void this.handleReturnUnblockedTransferToClub();
+    });
     body.querySelector('[data-el="btn-submit-stream"]')?.addEventListener('click', () => {
       void this.handleSubmitStreamlined();
     });
@@ -4152,7 +4390,7 @@ export class AppUI {
           ? `多段配方：${formattedRecipe}（${ut ? '不可交易' : '全部'}${rarityNote}）`
           : `自訂 ${minR ?? 45}–${maxR ?? 99} OVR ${ut ? '不可交易' : '全部'}${rarityNote} 模板`,
         targetMode: 'traditional',
-        includeScopes: ['storage', 'unassigned', 'club', 'transfer'],
+        includeScopes: ['storage', 'unassigned', 'club'],
         minRating: segments.length > 0 ? undefined : minR,
         maxRating: segments.length > 0 ? undefined : maxR,
         rarityFilter: rarity !== 'any' ? rarity : undefined,
@@ -4533,7 +4771,8 @@ export class AppUI {
         <label class="fc27e-toggle-row"><span>左側 EA 原生導覽欄整合（FUT.to 全頁工作台模式）</span><input type="checkbox" data-s="enableNativeNav" ${s.enableNativeNav ? 'checked' : ''} /></label>
         <label class="fc27e-toggle-row"><span>SBC 列表原生篩選／排序／收藏／隱藏工具列</span><input type="checkbox" data-s="enableSbcHubToolbar" ${s.enableSbcHubToolbar ? 'checked' : ''} /></label>
         <label class="fc27e-toggle-row"><span>球員詳情面板數據列（SM/WF、PS+、稅後價、重掛次數、外鏈）</span><input type="checkbox" data-s="enablePlayerDetailBar" ${s.enablePlayerDetailBar ? 'checked' : ''} /></label>
-        <label class="fc27e-toggle-row"><span>SBC 最優解優先使用轉會名單閒置球員（釋放名單位）</span><input type="checkbox" data-s="preferTransferList" ${s.preferTransferList ? 'checked' : ''} /></label>
+        <label class="fc27e-toggle-row"><span>SBC 優先消耗「轉會名單有同卡」嘅球會球員（不直接動轉會名單）</span><input type="checkbox" data-s="preferTransferList" ${s.preferTransferList ? 'checked' : ''} /></label>
+        <label class="fc27e-toggle-row"><span>SBC 提交完成後，自動將剛釋放嘅轉會名單同卡送返球會</span><input type="checkbox" data-s="autoReturnTransferDuplicatesAfterSubmit" ${s.autoReturnTransferDuplicatesAfterSubmit ? 'checked' : ''} /></label>
         <label class="fc27e-toggle-row"><span>優先消耗重複卡與 SBC 倉庫</span><input type="checkbox" data-s="preferStorageAndDuplicates" ${s.preferStorageAndDuplicates ? 'checked' : ''} /></label>
         <label class="fc27e-toggle-row"><span>SBC／搬卡／棄置時即時同步本地快取（免背景重掃球會）</span><input type="checkbox" data-s="autoRefreshPool" ${s.autoRefreshPool ? 'checked' : ''} /></label>
         <label class="fc27e-toggle-row"><span>顯示卡面徽章 / 價格及 SBC 評級標籤</span><input type="checkbox" data-s="showCardBadges" ${s.showCardBadges ? 'checked' : ''} /></label>

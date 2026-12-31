@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FC 27 Companion Enhancer (SBC 一鍵填陣 / fut.to 卡面增強)
 // @namespace    https://github.com/xsonwong/fc27-companion-enhancer
-// @version      2.0.0
+// @version      2.0.1
 // @description  EA SPORTS FC 27 Web App / Companion 插件：支援傳統 11 人及 FC 27 Streamlined 分數制一鍵 SBC、SBC 性價比「值唔值得做」評級與 FUT.GG/FUTBIN 快速查評、條件模板、卡面價格/Meta 徽章、Holographic/主力防呆鎖定、Fodder 庫存分析及重複卡整理。
 // @author       FC 27 Community
 // @license      MIT
@@ -1778,53 +1778,6 @@
       } catch {
       }
     }
-    async ensureTransferItemsMovedToClub(items) {
-      const pw = getPageWindow();
-      const ItemPile = pw.ItemPile ?? { CLUB: 7, TRANSFER: 5, STORAGE: 11 };
-      const needMove = [];
-      for (const p of items) {
-        if (!p || !p.isTransferList) continue;
-        const rawPile = p.rawRef?.pile;
-        if (typeof rawPile === "number" && rawPile === (ItemPile.CLUB ?? 7)) {
-          p.isTransferList = false;
-          p.freedFromTransferList = true;
-          continue;
-        }
-        needMove.push(p);
-      }
-      if (needMove.length === 0) {
-        return { success: true, movedCount: 0, movedIds: [], message: "" };
-      }
-      const batchRes = await this.moveItemsBatch(needMove, "club");
-      const movedSet = new Set(batchRes.movedIds);
-      if (!batchRes.success || movedSet.size < needMove.length) {
-        this.invalidateCache(["transfer", "club"]);
-        return {
-          success: false,
-          movedCount: movedSet.size,
-          movedIds: batchRes.movedIds,
-          message: `\u7121\u6CD5\u5C07\u8F49\u6703\u540D\u55AE\u7403\u54E1\u79FB\u5165\u7403\u6703\uFF08${movedSet.size}/${needMove.length} \u6210\u529F\uFF0C\u53EF\u80FD\u5DF2\u639B\u724C\u552E\u51FA\u6216\u7403\u6703\u5DF2\u6709\u540C\u5361\uFF09\uFF0C\u8ACB\u5237\u65B0\u5361\u6C60\u91CD\u8A66`
-        };
-      }
-      for (const it of needMove) {
-        it.isTransferList = false;
-        it.freedFromTransferList = true;
-        if (it.sourceTag === "TL") it.sourceTag = it.isTradeable ? "TRD" : "UT";
-        if (it.rawRef && typeof it.rawRef === "object") {
-          try {
-            it.rawRef.pile = ItemPile.CLUB ?? 7;
-          } catch {
-          }
-        }
-      }
-      markEAItemPilesDirty(pw, ["TRANSFER", "CLUB"]);
-      return {
-        success: true,
-        movedCount: needMove.length,
-        movedIds: batchRes.movedIds,
-        message: `\u5DF2\u81EA\u52D5\u5F9E\u8F49\u6703\u540D\u55AE\u79FB\u5165 ${needMove.length} \u4F4D\u7403\u54E1\u5230\u7403\u6703\uFF08\u9A30\u51FA ${needMove.length} \u500B\u8F49\u6703\u540D\u55AE\u4F4D\uFF09`
-      };
-    }
     async saveTraditionalSquad(challenge, squad) {
       const pw = getPageWindow();
       const raw = challenge.rawChallenge;
@@ -1832,9 +1785,12 @@
         return { success: false, message: "\u627E\u4E0D\u5230 EA SBC \u670D\u52D9\u5BE6\u4F8B" };
       }
       try {
-        const tlMove = await this.ensureTransferItemsMovedToClub(squad);
-        if (!tlMove.success) {
-          return { success: false, message: tlMove.message };
+        const hasTransferListPick = squad.some((p) => Boolean(p && p.isTransferList));
+        if (hasTransferListPick) {
+          return {
+            success: false,
+            message: "\u4E0D\u53EF\u76F4\u63A5\u7528\u8F49\u6703\u540D\u55AE\uFF08Transfer List\uFF09\u7403\u54E1\u586B\u5165 SBC\uFF1B\u8ACB\u53EA\u4F7F\u7528\u7403\u6703\uFF0FSBC \u5009\u5EAB\u7403\u54E1\uFF0C\u63D0\u4EA4\u5F8C\u518D\u5C07\u8F49\u6703\u540D\u55AE\u540C\u5361\u9001\u8FD4\u7403\u6703"
+          };
         }
         const rawItems = squad.map((p) => p ? p.rawRef ?? null : null);
         raw.squad.removeAllItems?.();
@@ -1855,16 +1811,10 @@
         safeCall(raw.onDataChange, "notify", { squad: reloadedSquad });
         safeCall(raw.squad?.onDataChange, "notify", reloadedSquad);
         this.syncSBCSquadViews(pw, raw);
-        if (tlMove.movedCount > 0) {
-          void this.syncMainView({
-            movedDestinations: ["transfer", "club"],
-            movedIds: tlMove.movedIds,
-            skipUnassignedFallback: true
-          });
-        }
+        const unblockCount = squad.filter((p) => Boolean(p && p.hasTransferListDuplicate)).length;
         return {
           success: true,
-          message: tlMove.movedCount > 0 ? `\u5DF2\u81EA\u52D5\u5F9E\u8F49\u6703\u540D\u55AE\u79FB\u5165 ${tlMove.movedCount} \u4F4D\u7403\u54E1\u4E26\u586B\u5165 SBC\uFF08\u9A30\u51FA ${tlMove.movedCount} \u500B\u8F49\u6703\u540D\u55AE\u4F4D\uFF0C\u8ACB\u6309 Submit \u63D0\u4EA4\uFF09` : "\u5DF2\u6210\u529F\u586B\u5165\u4E26\u5132\u5B58 SBC \u9663\u5BB9\uFF08\u8ACB\u65BC\u539F\u756B\u9762\u624B\u52D5\u6309 Submit \u63D0\u4EA4\uFF09"
+          message: unblockCount > 0 ? `\u5DF2\u586B\u5165\u7403\u6703\uFF0F\u5009\u5EAB\u9663\u5BB9\uFF08\u542B ${unblockCount} \u4F4D\u8F49\u6703\u540C\u5361\uFF0C\u6309 Submit \u63D0\u4EA4\u5F8C\u5C07\u81EA\u52D5\u9001\u8FD4\u7403\u6703\uFF09` : "\u5DF2\u6210\u529F\u586B\u5165\u4E26\u5132\u5B58 SBC \u9663\u5BB9\uFF08\u8ACB\u65BC\u539F\u756B\u9762\u624B\u52D5\u6309 Submit \u63D0\u4EA4\uFF09"
         };
       } catch (err) {
         return { success: false, message: `\u5132\u5B58\u932F\u8AA4\uFF1A${String(err)}` };
@@ -1876,12 +1826,11 @@
       const raw = wrapped?.raw ?? wrapped;
       const workAreaCtrl = wrapped?.workAreaCtrl;
       try {
-        const tlMove = await this.ensureTransferItemsMovedToClub(items);
-        if (!tlMove.success) {
+        if (items.some((p) => Boolean(p && p.isTransferList))) {
           return {
             success: false,
             newScore: challenge.currentScore,
-            message: tlMove.message
+            message: "\u4E0D\u53EF\u76F4\u63A5\u7528\u8F49\u6703\u540D\u55AE\uFF08Transfer List\uFF09\u7403\u54E1\u63D0\u4EA4 SBC\uFF1B\u8ACB\u53EA\u4F7F\u7528\u7403\u6703\uFF0FSBC \u5009\u5EAB\u7403\u54E1\uFF0C\u63D0\u4EA4\u5F8C\u518D\u5C07\u8F49\u6703\u540D\u55AE\u540C\u5361\u9001\u8FD4\u7403\u6703"
           };
         }
         const vm = safeCall(workAreaCtrl, "getViewModel") ?? workAreaCtrl?._viewModel;
@@ -1900,17 +1849,13 @@
           safeCall(workAreaCtrl, "refresh");
           safeCall(workAreaCtrl, "updateView");
           safeCall(workAreaCtrl, "renderView");
-          if (tlMove.movedCount > 0) {
-            void this.syncMainView({
-              movedDestinations: ["transfer", "club"],
-              movedIds: tlMove.movedIds,
-              skipUnassignedFallback: true
-            });
-          }
+          const unblockCount = items.filter(
+            (p) => Boolean(p && !p.isStorage && !p.isUnassigned && !p.isTransferList && p.hasTransferListDuplicate)
+          ).length;
           return {
             success: true,
             newScore: challenge.currentScore,
-            message: tlMove.movedCount > 0 ? `\u5DF2\u81EA\u52D5\u5F9E\u8F49\u6703\u540D\u55AE\u79FB\u5165 ${tlMove.movedCount} \u4F4D\u7403\u54E1\u4E26\u52FE\u9078\u5171 ${selectedIds.length} \u4F4D\u7403\u54E1\uFF0C\u8ACB\u81EA\u884C\u6AA2\u67E5\u5F8C\u6309\u63D0\u4EA4` : `\u5DF2\u55BA EA \u756B\u9762\u52FE\u9078 ${selectedIds.length} \u4F4D\u7403\u54E1\uFF0C\u8ACB\u81EA\u884C\u6AA2\u67E5\u5F8C\u6309\u63D0\u4EA4`
+            message: unblockCount > 0 ? `\u5DF2\u55BA EA \u756B\u9762\u52FE\u9078 ${selectedIds.length} \u4F4D\u7403\u54E1\uFF08\u542B ${unblockCount} \u4F4D\u8F49\u6703\u540C\u5361\uFF0C\u63D0\u4EA4\u5F8C\u6703\u81EA\u52D5\u9001\u8FD4\u7403\u6703\uFF09` : `\u5DF2\u55BA EA \u756B\u9762\u52FE\u9078 ${selectedIds.length} \u4F4D\u7403\u54E1\uFF0C\u8ACB\u81EA\u884C\u6AA2\u67E5\u5F8C\u6309\u63D0\u4EA4`
           };
         }
         if (pw.services?.SBC?.submitStreamlinedChallenge && raw) {
@@ -1923,7 +1868,7 @@
             safeCall(workAreaCtrl, "refresh");
             safeCall(workAreaCtrl, "updateView");
             await this.syncMainView({
-              movedDestinations: tlMove.movedCount > 0 ? ["transfer", "storage", "club"] : ["storage", "club"],
+              movedDestinations: ["storage", "club"],
               movedIds: itemIds,
               skipUnassignedFallback: true
             });
@@ -1931,7 +1876,7 @@
             return {
               success: true,
               newScore,
-              message: tlMove.movedCount > 0 ? `Streamlined SBC \u5DF2\u63D0\u4EA4\u9032\u5EA6\uFF08\u540C\u6642\u91CB\u653E ${tlMove.movedCount} \u500B\u8F49\u6703\u540D\u55AE\u4F4D\uFF09` : "Streamlined SBC \u5DF2\u63D0\u4EA4\u9032\u5EA6\u4E26\u540C\u6B65\u4E3B\u4ECB\u9762"
+              message: "Streamlined SBC \u5DF2\u63D0\u4EA4\u9032\u5EA6\u4E26\u540C\u6B65\u4E3B\u4ECB\u9762"
             };
           }
         }
@@ -3938,7 +3883,7 @@
           relistCount: 3,
           boughtFor: 6800
         },
-        // Direct idle Transfer List fodder (not in Club) -> auto-moved to Club & placed directly into SBC
+        // Unrelated idle Transfer List card (not in Club) -> MUST NEVER be picked directly by SBC or moved before/after submit
         {
           ...makePlayer({ id: 4002, defId: 6491, name: "J. Maddison", rating: 84, pos: "CAM", altPos: ["CM"], teamId: 18, leagueId: 13, nationId: 14, isTradeable: true, isTransferList: true, price: 1650 }),
           relistCount: 1,
@@ -4193,40 +4138,35 @@
       return this.challenges.find((c) => c.id === this.currentChallengeId) ?? this.challenges[0] ?? null;
     }
     async saveTraditionalSquad(challenge, squad) {
-      const tlItems = squad.filter((p) => Boolean(p && p.isTransferList));
-      if (tlItems.length > 0) {
-        await this.moveItemsBatch(tlItems, "club");
-        for (const it of tlItems) {
-          it.isTransferList = false;
-          it.freedFromTransferList = true;
-          if (it.sourceTag === "TL") it.sourceTag = "TRD";
-        }
+      if (squad.some((p) => Boolean(p && p.isTransferList))) {
+        return {
+          success: false,
+          message: "\u4E0D\u53EF\u76F4\u63A5\u7528\u8F49\u6703\u540D\u55AE\uFF08Transfer List\uFF09\u7403\u54E1\u586B\u5165 SBC\uFF1B\u8ACB\u53EA\u4F7F\u7528\u7403\u6703\uFF0FSBC \u5009\u5EAB\u7403\u54E1\uFF0C\u63D0\u4EA4\u5F8C\u518D\u5C07\u8F49\u6703\u540D\u55AE\u540C\u5361\u9001\u8FD4\u7403\u6703"
+        };
       }
       const idx = this.challenges.findIndex((c) => c.id === challenge.id);
       if (idx >= 0 && this.challenges[idx].kind === "traditional") {
         this.challenges[idx].existingPlayers = squad.slice(0, 11);
       }
+      const unblockCount = squad.filter((p) => Boolean(p && p.hasTransferListDuplicate)).length;
       return {
         success: true,
-        message: tlItems.length > 0 ? `\u5DF2\u81EA\u52D5\u5C07 ${tlItems.length} \u4F4D\u8F49\u6703\u540D\u55AE\u7403\u54E1\u79FB\u5165\u7403\u6703\u4E26\u586B\u5165\u300C${challenge.name}\u300D\uFF08\u9A30\u51FA ${tlItems.length} \u500B\u8F49\u6703\u540D\u55AE\u4F4D\uFF09` : `\u5DF2\u5C07 ${squad.filter(Boolean).length} \u4F4D\u7403\u54E1\u586B\u5165\u300C${challenge.name}\u300D`
+        message: unblockCount > 0 ? `\u5DF2\u586B\u5165\u7403\u6703\uFF0F\u5009\u5EAB\u9663\u5BB9\uFF08\u542B ${unblockCount} \u4F4D\u8F49\u6703\u540C\u5361\uFF0C\u63D0\u4EA4\u5F8C\u5373\u53EF\u5C07\u8F49\u6703\u540C\u5361\u9001\u8FD4\u7403\u6703\uFF09` : `\u5DF2\u5C07 ${squad.filter(Boolean).length} \u4F4D\u7403\u54E1\u586B\u5165\u300C${challenge.name}\u300D`
       };
     }
     async submitStreamlinedItems(challenge, items) {
-      const tlItems = items.filter((p) => p.isTransferList);
-      if (tlItems.length > 0) {
-        await this.moveItemsBatch(tlItems, "club");
-        for (const it of tlItems) {
-          it.isTransferList = false;
-          it.freedFromTransferList = true;
-          if (it.sourceTag === "TL") it.sourceTag = "TRD";
-        }
+      if (items.some((p) => Boolean(p && p.isTransferList))) {
+        return {
+          success: false,
+          newScore: challenge.currentScore,
+          message: "\u4E0D\u53EF\u76F4\u63A5\u7528\u8F49\u6703\u540D\u55AE\uFF08Transfer List\uFF09\u7403\u54E1\u63D0\u4EA4 SBC\uFF1B\u8ACB\u53EA\u4F7F\u7528\u7403\u6703\uFF0FSBC \u5009\u5EAB\u7403\u54E1\uFF0C\u63D0\u4EA4\u5F8C\u518D\u5C07\u8F49\u6703\u540D\u55AE\u540C\u5361\u9001\u8FD4\u7403\u6703"
+        };
       }
       const added = items.reduce((s, p) => s + calcStreamlinedItemScore(p), 0);
       const ids = new Set(items.map((p) => p.id));
       this.storagePlayers = this.storagePlayers.filter((p) => !ids.has(p.id));
       this.unassignedPlayers = this.unassignedPlayers.filter((p) => !ids.has(p.id));
       this.clubPlayers = this.clubPlayers.filter((p) => !ids.has(p.id));
-      this.transferPlayers = this.transferPlayers.filter((p) => !ids.has(p.id));
       const newScore = challenge.currentScore + added;
       const idx = this.challenges.findIndex((c) => c.id === challenge.id);
       if (idx >= 0 && this.challenges[idx].kind === "streamlined") {
@@ -4235,7 +4175,7 @@
       return {
         success: true,
         newScore,
-        message: tlItems.length > 0 ? `\u5DF2\u63D0\u4EA4 ${items.length} \u4F4D\u7403\u54E1 (+${added} \u5206\uFF0C\u540C\u6642\u9A30\u51FA ${tlItems.length} \u500B\u8F49\u6703\u540D\u55AE\u4F4D)` : `\u5DF2\u63D0\u4EA4 ${items.length} \u4F4D\u7403\u54E1 (+${added} \u5206\uFF0C\u7E3D\u9032\u5EA6 ${newScore}/${challenge.targetScore})`
+        message: `\u5DF2\u63D0\u4EA4 ${items.length} \u4F4D\u7403\u54E1 (+${added} \u5206\uFF0C\u7E3D\u9032\u5EA6 ${newScore}/${challenge.targetScore})`
       };
     }
     async moveItem(item, destination) {
@@ -5769,6 +5709,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
     if (item.loans >= 0) return "\u79DF\u501F\u7403\u54E1";
     if (item.isTimeLimited) return "\u9650\u6642\u7403\u54E1";
     if (item.isAcademy) return "\u9032\u5316\u4E2D\u7403\u54E1 (Academy)";
+    if (item.isTransferList) return "\u8F49\u6703\u540D\u55AE\u7403\u54E1\uFF08\u4E0D\u53EF\u76F4\u63A5\u586B\u5165 SBC\uFF0C\u8ACB\u5148\u7528\u7403\u6703\u540C\u5361\u63D0\u4EA4\u5F8C\u518D\u9001\u8FD4\u7403\u6703\uFF09";
     if (lockManager.isLocked(item)) return "\u5DF2\u624B\u52D5\u9396\u5B9A";
     const isUntradeableDup = !item.isTradeable && (item.isDuplicate || item.isStorage || item.isUnassigned);
     if (settings.protectActiveSquad && activeSquadIds.has(item.id)) {
@@ -6497,32 +6438,27 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
     return estimateFodderFloorPrice(item.rating, item.quality, item.isSpecial);
   }
   function countTransferListSlotsFreed(items) {
-    let direct = 0;
     let dupUnblock = 0;
     for (const p of items) {
-      if (!p) continue;
-      if (p.isTransferList || p.freedFromTransferList) {
-        direct += 1;
-      } else if (p.hasTransferListDuplicate) {
+      if (!p || p.isTransferList) continue;
+      if (p.hasTransferListDuplicate) {
         dupUnblock += 1;
       }
     }
-    return { direct, dupUnblock, total: direct + dupUnblock };
+    return { direct: 0, dupUnblock, total: dupUnblock };
   }
   function computeEffectiveSolverCost(item, settings, costStrategy = "default") {
     const basePrice = getRawCoinPrice(item);
-    const isDirectTl = Boolean(item.isTransferList || item.freedFromTransferList);
-    const isTlDupUnblock = Boolean(item.hasTransferListDuplicate);
+    const isTlDupUnblock = Boolean(!item.isTransferList && item.hasTransferListDuplicate);
     if (costStrategy === "min_streamlined_score") {
       const sbsScore = calcStreamlinedItemScore(item);
-      const scopeTieBreak = settings.preferTransferList && (isDirectTl || isTlDupUnblock) ? 0.9 : item.isStorage || item.isDuplicate ? 0.94 : !item.isTradeable ? 0.98 : 1.03;
+      const scopeTieBreak = settings.preferTransferList && isTlDupUnblock ? 0.9 : item.isStorage || item.isDuplicate ? 0.94 : !item.isTradeable ? 0.98 : 1.03;
       return Math.max(1, Math.round(sbsScore * 100 * scopeTieBreak + Math.min(basePrice, 5e4) * 0.02));
     }
     if (costStrategy === "transfer_first") {
       let multiplier2 = 1;
-      if (isDirectTl) multiplier2 = 0.08;
-      else if (isTlDupUnblock && !item.isTradeable) multiplier2 = 0.1;
-      else if (isTlDupUnblock) multiplier2 = 0.12;
+      if (isTlDupUnblock && !item.isTradeable) multiplier2 = 0.08;
+      else if (isTlDupUnblock) multiplier2 = 0.1;
       else if (!item.isTradeable && item.isDuplicate) multiplier2 = 0.25;
       else if (item.isStorage) multiplier2 = 0.55;
       else if (item.isUnassigned) multiplier2 = 0.6;
@@ -6531,11 +6467,10 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
       return Math.max(1, Math.round(basePrice * multiplier2 + item.rating * 5));
     }
     let multiplier = 1;
-    if (settings.preferTransferList && (isDirectTl || isTlDupUnblock)) {
-      if (!item.isTradeable && item.isDuplicate) multiplier = 0.15;
-      else if (isTlDupUnblock && !item.isTradeable) multiplier = 0.2;
-      else if (isDirectTl) multiplier = 0.22;
-      else multiplier = 0.28;
+    if (settings.preferTransferList && isTlDupUnblock) {
+      if (!item.isTradeable && item.isDuplicate) multiplier = 0.12;
+      else if (!item.isTradeable) multiplier = 0.16;
+      else multiplier = 0.22;
     } else if (settings.preferStorageAndDuplicates) {
       if (!item.isTradeable && item.isDuplicate) multiplier = 0.15;
       else if (item.isStorage) multiplier = 0.35;
@@ -6651,6 +6586,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
     const costMap = /* @__PURE__ */ new Map();
     const bestByBaseId = /* @__PURE__ */ new Map();
     for (const item of candidatePool) {
+      if (item.isTransferList) continue;
       const baseKey = getDedupKey(item);
       if (fixedBaseIds.has(baseKey)) continue;
       const reason = getProtectionReason(item, settings.protection, lockManager, activeSquadIds);
@@ -7020,7 +6956,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
         id: "balanced",
         name: "\u7D9C\u5408\u6700\u512A",
         badge: "\u{1F3C6}",
-        description: "\u5168\u5361\u6C60\u6DF7\u5408\uFF0C\u512A\u5148\u6D88\u8017\u8F49\u6703\u540D\u55AE\u9592\u7F6E\u5361\u3001\u91CD\u8907\u5361\u8207 SBC \u5009\u5EAB\uFF0C\u5E73\u8861\u91D1\u5E63\u8207\u80A5\u6599\u6210\u672C",
+        description: "\u5168\u5361\u6C60\u6DF7\u5408\uFF08\u53EA\u7528\u7403\u6703\uFF0F\u5009\u5EAB\u5361\uFF09\uFF0C\u512A\u5148\u6D88\u8017\u8F49\u6703\u540D\u55AE\u6709\u540C\u5361\u5605\u7403\u6703\u5361\u3001\u91CD\u8907\u5361\u8207 SBC \u5009\u5EAB",
         filter: () => true,
         overrideSettings: (b) => ({ ...b, protection: { ...b.protection } }),
         costStrategy: "default"
@@ -7029,7 +6965,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
         id: "transfer_first",
         name: "\u512A\u5148\u6E05\u8F49\u6703",
         badge: "\u{1F4E4}",
-        description: "\u6700\u9AD8\u512A\u5148\u7D1A\u4F7F\u7528\u8F49\u6703\u540D\u55AE\uFF08Transfer List\uFF09\u9592\u7F6E\u5361\u53CA\u53EF\u91CB\u653E\u8F49\u6703\u540C\u5361\u5605\u7403\u6703\u5361\uFF0C\u6975\u5927\u5316\u9A30\u51FA\u8F49\u6703\u540D\u55AE\u4F4D",
+        description: "\u6700\u9AD8\u512A\u5148\u7D1A\u6D88\u8017\u7403\u6703\u5167\u300C\u8F49\u6703\u540D\u55AE\u6709\u540C\u5361\u300D\u5605\u7403\u54E1\uFF08\u7D55\u4E0D\u76F4\u63A5\u7528\u8F49\u6703\u540D\u55AE\uFF09\uFF0C\u63D0\u4EA4\u5F8C\u5C07\u8F49\u6703\u540C\u5361\u9001\u8FD4\u7403\u6703\u9A30\u51FA\u540D\u55AE\u4F4D",
         filter: () => true,
         overrideSettings: (b) => ({
           ...compactSettings(b, { untradeableOnly: false }),
@@ -7068,7 +7004,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
         id: "tradeable_only",
         name: "\u5168\u53EF\u4EA4\u6613",
         badge: "\u{1FA99}",
-        description: "\u53EA\u7528 Tradeable \u53EF\u4EA4\u6613\u5361\uFF08\u512A\u5148\u6E05\u8F49\u6703\u540D\u55AE\uFF09\uFF0C\u4FDD\u7559\u6240\u6709\u4E0D\u53EF\u4EA4\u6613\u5361",
+        description: "\u53EA\u7528\u7403\u6703\u5167 Tradeable \u53EF\u4EA4\u6613\u5361\uFF08\u512A\u5148\u91CB\u653E\u8F49\u6703\u540D\u55AE\u540C\u5361\uFF09\uFF0C\u4FDD\u7559\u6240\u6709\u4E0D\u53EF\u4EA4\u6613\u5361",
         filter: (p) => p.isTradeable,
         overrideSettings: (b) => compactSettings(b, { untradeableOnly: false }),
         costStrategy: "default"
@@ -7255,6 +7191,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
       (pos, idx) => idx < 11 && !brickSet.has(idx) && pos !== "BRICK"
     ).length;
     let eligible = candidatePool.filter((p) => {
+      if (p.isTransferList) return false;
       if (!filter(p)) return false;
       if (currentPlayer && p.id === currentPlayer.id) return false;
       if (otherItemIds.has(p.id)) return false;
@@ -8400,7 +8337,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
       description: "PaleTools \u7D93\u5178\u5206\u6BB5\u914D\u65B9\uFF1A2\xD785 + 7\xD784 + 2\xD782\uFF08\u7CBE\u6E96\u9054\u6A19 84 OVR\uFF0C\u5009\u5EAB/\u91CD\u8907\u512A\u5148\uFF09\u3002",
       targetMode: "traditional",
       isPreset: true,
-      includeScopes: ["storage", "unassigned", "club", "transfer"],
+      includeScopes: ["storage", "unassigned", "club"],
       untradeableOnly: true,
       duplicatesFirst: true,
       ignorePosition: true,
@@ -8419,7 +8356,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
       description: "PaleTools \u7D93\u5178\u5206\u6BB5\u914D\u65B9\uFF1A2\xD784 + 7\xD783 + 2\xD781\uFF08\u7CBE\u6E96\u9054\u6A19 83 OVR\uFF0C\u5009\u5EAB/\u91CD\u8907\u512A\u5148\uFF09\u3002",
       targetMode: "traditional",
       isPreset: true,
-      includeScopes: ["storage", "unassigned", "club", "transfer"],
+      includeScopes: ["storage", "unassigned", "club"],
       untradeableOnly: true,
       duplicatesFirst: true,
       ignorePosition: true,
@@ -8644,11 +8581,11 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
     }
   };
   function scopeMatches(item, scopes) {
+    if (item.isTransferList) return false;
     if (scopes.length === 0) return true;
-    if (item.isTransferList && scopes.includes("transfer")) return true;
     if (item.isStorage && scopes.includes("storage")) return true;
     if (item.isUnassigned && scopes.includes("unassigned")) return true;
-    if (!item.isStorage && !item.isUnassigned && !item.isTransferList && scopes.includes("club")) {
+    if (!item.isStorage && !item.isUnassigned && scopes.includes("club")) {
       return true;
     }
     return false;
@@ -8663,8 +8600,8 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
   }
   function compareByTemplate(a, b, sortOrder, duplicatesFirst) {
     if (duplicatesFirst) {
-      const aDup = a.isDuplicate || a.isStorage || a.isUnassigned || a.isTransferList || a.hasTransferListDuplicate ? 1 : 0;
-      const bDup = b.isDuplicate || b.isStorage || b.isUnassigned || b.isTransferList || b.hasTransferListDuplicate ? 1 : 0;
+      const aDup = a.isDuplicate || a.isStorage || a.isUnassigned || a.hasTransferListDuplicate ? 1 : 0;
+      const bDup = b.isDuplicate || b.isStorage || b.isUnassigned || b.hasTransferListDuplicate ? 1 : 0;
       if (bDup !== aDup) return bDup - aDup;
     }
     switch (sortOrder) {
@@ -8687,6 +8624,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
     const warnings = [];
     const duplicatesFirst = template.duplicatesFirst !== false;
     const matchesRule = (item, seg) => {
+      if (item.isTransferList) return false;
       const scopes = seg?.includeScopes ?? template.includeScopes;
       if (!scopeMatches(item, scopes)) return false;
       const minR = seg?.minRating ?? template.minRating;
@@ -8870,7 +8808,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
   }
 
   // src/types.ts
-  var PLUGIN_VERSION = "2.0.0";
+  var PLUGIN_VERSION = "2.0.1";
   var REPO_HOMEPAGE_URL = "https://github.com/xsonwong/fc27-companion-enhancer";
   var USERSCRIPT_DOWNLOAD_URL = "https://raw.githubusercontent.com/xsonwong/fc27-companion-enhancer/main/dist/fc27-companion-enhancer.user.js";
   var DEFAULT_SETTINGS = {
@@ -8896,6 +8834,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
     autoRefreshPool: true,
     preferStorageAndDuplicates: true,
     preferTransferList: true,
+    autoReturnTransferDuplicatesAfterSubmit: true,
     skipPackAnimation: true,
     skipPackAnimationKeepMinOvr: 0,
     solverMaxIterations: 5e3,
@@ -9228,6 +9167,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
     const seenItemIds = /* @__PURE__ */ new Set();
     const scoredPool = [];
     for (const item of candidatePool) {
+      if (item.isTransferList) continue;
       if (seenItemIds.has(item.id)) continue;
       seenItemIds.add(item.id);
       if (!isEligibleForStreamlined(item, challenge)) continue;
@@ -9240,9 +9180,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
       }
       const score = calcStreamlinedItemScore(item);
       const coinPrice = getRawCoinPrice(item);
-      const isTlRel = Boolean(
-        item.isTransferList || item.freedFromTransferList || item.hasTransferListDuplicate
-      );
+      const isTlRel = Boolean(item.hasTransferListDuplicate);
       const effCost = objective === "transfer_first" ? computeEffectiveSolverCost(item, settings, "transfer_first") : objective === "min_overshoot" ? Math.max(
         1,
         Math.round(
@@ -9407,7 +9345,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
         id: "balanced",
         name: "\u7D9C\u5408\u6700\u512A",
         badge: "\u{1F3C6}",
-        description: "\u512A\u5148\u6D88\u8017\u8F49\u6703\u540D\u55AE\u9592\u7F6E\u5361\u3001\u91CD\u8907\u5361\u8207 SBC \u5009\u5EAB\uFF0C\u6700\u4F4E\u7D9C\u5408\u6210\u672C\u9054\u6A19",
+        description: "\u512A\u5148\u6D88\u8017\u300C\u8F49\u6703\u540D\u55AE\u6709\u540C\u5361\u300D\u5605\u7403\u6703\u5361\u3001\u91CD\u8907\u5361\u8207 SBC \u5009\u5EAB\uFF08\u4E0D\u52D5\u8F49\u6703\u540D\u55AE\uFF09\uFF0C\u6700\u4F4E\u7D9C\u5408\u6210\u672C\u9054\u6A19",
         filter: () => true,
         overrideSettings: (b) => ({ ...b, protection: { ...b.protection } }),
         objective: "min_cost"
@@ -9416,7 +9354,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
         id: "transfer_first",
         name: "\u512A\u5148\u6E05\u8F49\u6703",
         badge: "\u{1F4E4}",
-        description: "\u6700\u9AD8\u512A\u5148\u7D1A\u6D88\u8017\u8F49\u6703\u540D\u55AE\u9592\u7F6E\u5361\u53CA\u53EF\u91CB\u653E\u8F49\u6703\u540C\u5361\u5605\u7403\u6703\u5361\uFF0C\u9A30\u51FA\u8F49\u6703\u540D\u55AE\u4F4D",
+        description: "\u6700\u9AD8\u512A\u5148\u7D1A\u6D88\u8017\u7403\u6703\u5167\u300C\u8F49\u6703\u540D\u55AE\u6709\u540C\u5361\u300D\u5605\u7403\u54E1\uFF0C\u63D0\u4EA4\u5F8C\u518D\u5C07\u8F49\u6703\u540C\u5361\u9001\u8FD4\u7403\u6703\u9A30\u51FA\u540D\u55AE\u4F4D",
         filter: () => true,
         overrideSettings: (b) => ({
           ...b,
@@ -9438,7 +9376,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
         id: "no_storage",
         name: "\u7121 SBC \u5009\u5EAB",
         badge: "\u{1F3E0}",
-        description: "\u5B8C\u5168\u5514\u52D5 SBC \u5009\u5EAB\uFF0C\u53EA\u7528\u7403\u6703\uFF0F\u8F49\u6703\u540D\u55AE\uFF0F\u672A\u5206\u914D\u5361",
+        description: "\u5B8C\u5168\u5514\u52D5 SBC \u5009\u5EAB\uFF0C\u53EA\u7528\u7403\u6703\uFF0F\u672A\u5206\u914D\u5361",
         filter: (p) => !p.isStorage,
         overrideSettings: (b) => ({ ...b, protection: { ...b.protection } }),
         objective: "min_cost"
@@ -9459,7 +9397,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
         id: "tradeable_only",
         name: "\u5168\u53EF\u4EA4\u6613",
         badge: "\u{1FA99}",
-        description: "\u53EA\u7528 Tradeable \u53EF\u4EA4\u6613\u5361\uFF08\u512A\u5148\u6E05\u8F49\u6703\u540D\u55AE\uFF09\uFF0C\u4FDD\u7559\u6240\u6709\u4E0D\u53EF\u4EA4\u6613\u5361",
+        description: "\u53EA\u7528\u7403\u6703\u5167 Tradeable \u53EF\u4EA4\u6613\u5361\uFF08\u512A\u5148\u91CB\u653E\u8F49\u6703\u540D\u55AE\u540C\u5361\uFF09\uFF0C\u4FDD\u7559\u6240\u6709\u4E0D\u53EF\u4EA4\u6613\u5361",
         filter: (p) => p.isTradeable,
         overrideSettings: (b) => ({
           ...b,
@@ -9600,6 +9538,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
     const seenCandidateIds = /* @__PURE__ */ new Set();
     const ranked = [];
     for (const cand of candidatePool) {
+      if (cand.isTransferList) continue;
       if (seenCandidateIds.has(cand.id)) continue;
       seenCandidateIds.add(cand.id);
       if (usedItemIds.has(cand.id)) continue;
@@ -9674,6 +9613,8 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
       __publicField(this, "sbcHubPrefs");
       __publicField(this, "liveDecimalRating", null);
       __publicField(this, "inlineBindOpen", false);
+      __publicField(this, "pendingReturnTlDefIds", /* @__PURE__ */ new Set());
+      __publicField(this, "postSubmitTlTimer", null);
       __publicField(this, "toastTimer", null);
       __publicField(this, "elapsedTimer", null);
       __publicField(this, "liveFadeTimer", null);
@@ -9975,10 +9916,12 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
       if (this.elapsedTimer) clearInterval(this.elapsedTimer);
       if (this.liveFadeTimer) clearTimeout(this.liveFadeTimer);
       if (this.autoRefreshTimer) clearTimeout(this.autoRefreshTimer);
+      if (this.postSubmitTlTimer) clearTimeout(this.postSubmitTlTimer);
       this.toastTimer = null;
       this.elapsedTimer = null;
       this.liveFadeTimer = null;
       this.autoRefreshTimer = null;
+      this.postSubmitTlTimer = null;
       document.getElementById("fc27e-fab")?.remove();
       document.getElementById("fc27e-drawer")?.remove();
       document.querySelectorAll(".fc27e-nav-btn").forEach((el) => el.remove());
@@ -10168,10 +10111,205 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
         this.autoRefreshTimer = null;
       }
     }
+    collectUnblockedTransferDefIds(event) {
+      const unblocked = /* @__PURE__ */ new Set();
+      if (event.reason !== "sbc_submit") return unblocked;
+      const clubById = /* @__PURE__ */ new Map();
+      const knownTlDefIds = /* @__PURE__ */ new Set();
+      const inspectItem = (p) => {
+        if (!p) return;
+        const defId = p.definitionId || p.id;
+        if (p.isTransferList || p.hasTransferListDuplicate) {
+          if (defId > 0) knownTlDefIds.add(defId);
+        }
+        if (!p.isStorage && !p.isUnassigned && !p.isTransferList && p.id > 0) {
+          const existing = clubById.get(p.id);
+          if (!existing || p.hasTransferListDuplicate) {
+            clubById.set(p.id, p);
+          }
+        }
+      };
+      for (const p of this.lastSolvePool) inspectItem(p);
+      for (const p of this.deps.bridge.getCachedInventorySnapshot?.() ?? []) inspectItem(p);
+      for (const p of this.lastTradResult?.squad ?? []) inspectItem(p);
+      for (const p of this.lastStreamResult?.selectedItems ?? []) inspectItem(p);
+      const removedIds = (event.removedIds ?? []).filter((n) => Number.isFinite(n) && n > 0);
+      if (removedIds.length > 0) {
+        for (const id of removedIds) {
+          const clubItem = clubById.get(id);
+          if (!clubItem) continue;
+          const defId = clubItem.definitionId || clubItem.id;
+          if (defId > 0 && (clubItem.hasTransferListDuplicate || knownTlDefIds.has(defId))) {
+            unblocked.add(defId);
+          }
+        }
+      } else {
+        for (const p of [
+          ...this.lastTradResult?.squad ?? [],
+          ...this.lastStreamResult?.selectedItems ?? []
+        ]) {
+          if (p && !p.isStorage && !p.isUnassigned && !p.isTransferList && p.hasTransferListDuplicate) {
+            const defId = p.definitionId || p.id;
+            if (defId > 0) unblocked.add(defId);
+          }
+        }
+      }
+      return unblocked;
+    }
+    onPostSubmitUnblockedTransferDuplicates(unblockedDefIds) {
+      if (unblockedDefIds.size === 0) return;
+      for (const defId of unblockedDefIds) {
+        this.pendingReturnTlDefIds.add(defId);
+      }
+      void this.syncInlineSBCBarDom();
+      if (this.deps.settings.autoReturnTransferDuplicatesAfterSubmit) {
+        this.schedulePostSubmitTransferReturn();
+      } else {
+        this.showToast(
+          `\u{1F4E5} SBC \u63D0\u4EA4\u5B8C\u6210\uFF1A\u525B\u91CB\u653E ${unblockedDefIds.size} \u4F4D\u8F49\u6703\u540D\u55AE\u540C\u5361\uFF0C\u53EF\u6309\u300C\u8F49\u6703\u540C\u5361\u9001\u8FD4\u7403\u6703\u300D\u4E00\u9375\u6536\u56DE`,
+          "info"
+        );
+      }
+    }
+    schedulePostSubmitTransferReturn() {
+      if (this.postSubmitTlTimer) {
+        clearTimeout(this.postSubmitTlTimer);
+        this.postSubmitTlTimer = null;
+      }
+      if (!this.mounted || this.pendingReturnTlDefIds.size === 0) return;
+      const delayMs = this.deps.bridge.isMock ? 25 : 900;
+      this.postSubmitTlTimer = setTimeout(() => {
+        this.postSubmitTlTimer = null;
+        if (!this.mounted || this.pendingReturnTlDefIds.size === 0) return;
+        if (this.busy) {
+          this.postSubmitTlTimer = setTimeout(() => {
+            this.postSubmitTlTimer = null;
+            if (this.mounted && !this.busy && this.pendingReturnTlDefIds.size > 0) {
+              void this.handleReturnUnblockedTransferToClub(void 0, true);
+            }
+          }, 700);
+          return;
+        }
+        void this.handleReturnUnblockedTransferToClub(void 0, true);
+      }, delayMs);
+    }
+    /**
+     * Moves newly-unblocked idle Transfer List duplicate copies back into Club AFTER an SBC is submitted.
+     * Only touches idle Transfer List items whose definitionId matches a just-submitted Club card (max 1 per defId)
+     * and is verified to no longer exist in Club. Unrelated Transfer List investments stay untouched!
+     */
+    async handleReturnUnblockedTransferToClub(specificDefIds, isAuto = false) {
+      if (this.busy) {
+        if (!isAuto) this.showToast("\u6B63\u5728\u8655\u7406\u5176\u4ED6\u64CD\u4F5C\uFF0C\u8ACB\u7A0D\u5019...", "info");
+        return { movedCount: 0, message: "busy" };
+      }
+      const targetDefIds = specificDefIds && specificDefIds.size > 0 ? new Set(specificDefIds) : new Set(this.pendingReturnTlDefIds);
+      if (targetDefIds.size === 0) {
+        return { movedCount: 0, message: "\u76EE\u524D\u7121\u5F85\u9001\u8FD4\u7403\u6703\u5605\u8F49\u6703\u540C\u5361" };
+      }
+      this.busy = true;
+      this.setLiveStatus({
+        active: true,
+        stage: "pack",
+        message: `\u6B63\u5728\u5C07 SBC \u63D0\u4EA4\u5F8C\u91CB\u653E\u5605\u8F49\u6703\u540D\u55AE\u540C\u5361\u9001\u8FD4\u7403\u6703 (${targetDefIds.size})...`,
+        percent: 25,
+        resetTimer: true
+      });
+      try {
+        const [transferItems, clubItems] = await Promise.all([
+          this.deps.bridge.getTransferPlayers(true),
+          this.deps.bridge.getClubPlayers(false)
+        ]);
+        const clubDefIds = new Set(clubItems.map((c) => c.definitionId || c.id));
+        const seenDefIds = /* @__PURE__ */ new Set();
+        const toReturn = [];
+        for (const item of transferItems) {
+          const defId = item.definitionId || item.id;
+          if (!targetDefIds.has(defId)) continue;
+          if (clubDefIds.has(defId) || seenDefIds.has(defId)) continue;
+          seenDefIds.add(defId);
+          toReturn.push(item);
+        }
+        if (toReturn.length === 0) {
+          for (const d of targetDefIds) this.pendingReturnTlDefIds.delete(d);
+          const msg2 = "\u8F49\u6703\u540D\u55AE\u4E2D\u672A\u6435\u5230\u53EF\u9001\u8FD4\u7403\u6703\u5605\u540C\u5361\uFF08\u53EF\u80FD\u5DF2\u9001\u8FD4\u6216\u5DF2\u639B\u724C\uFF09";
+          this.setLiveStatus({ active: false, stage: "done", message: msg2, percent: 100 });
+          if (!isAuto) this.showToast(msg2, "info");
+          void this.syncInlineSBCBarDom();
+          return { movedCount: 0, message: msg2 };
+        }
+        const movedIds = [];
+        const tasks = [
+          {
+            label: `\u8F49\u6703\u540D\u55AE\u540C\u5361 \u2192 \u7403\u6703 (${toReturn.length} \u4F4D)`,
+            run: async () => {
+              if (this.deps.bridge.moveItemsBatch) {
+                const res = await this.deps.bridge.moveItemsBatch(toReturn, "club");
+                if (res.movedIds.length > 0) movedIds.push(...res.movedIds);
+              } else {
+                for (const it of toReturn) {
+                  const res = await this.deps.bridge.moveItem(it, "club");
+                  if (res.success && it.id > 0) movedIds.push(it.id);
+                }
+              }
+            }
+          }
+        ];
+        await this.deps.actionQueue.runBatch(tasks);
+        const movedIdSet = new Set(movedIds);
+        for (const it of toReturn) {
+          if (movedIdSet.has(it.id)) {
+            this.pendingReturnTlDefIds.delete(it.definitionId || it.id);
+          }
+        }
+        for (const d of targetDefIds) {
+          if (!toReturn.some((it) => (it.definitionId || it.id) === d)) {
+            this.pendingReturnTlDefIds.delete(d);
+          }
+        }
+        if (movedIds.length > 0) {
+          await this.deps.bridge.syncMainView?.({
+            movedDestinations: ["transfer", "club"],
+            movedIds,
+            skipUnassignedFallback: true
+          });
+          const snap = this.deps.bridge.getCachedInventorySnapshot?.();
+          if (snap) {
+            this.deps.priceService.applyPricesToItems(snap);
+            this.lastSolvePool = snap.slice();
+            this.lastPoolCount = snap.length;
+            this.lastPoolRefreshAt = Date.now();
+            this.poolStale = false;
+          }
+        }
+        const msg = movedIds.length > 0 ? `\u{1F4E5} SBC \u63D0\u4EA4\u5F8C\u5DF2\u81EA\u52D5\u5C07 ${movedIds.length} \u4F4D\u8F49\u6703\u540D\u55AE\u540C\u5361\u9001\u8FD4\u7403\u6703\uFF08\u9A30\u51FA ${movedIds.length} \u500B\u8F49\u6703\u540D\u55AE\u4F4D\uFF09` : "\u672A\u80FD\u5C07\u8F49\u6703\u540C\u5361\u9001\u8FD4\u7403\u6703\uFF08EA \u53EF\u80FD\u4ECD\u5728\u540C\u6B65\u525B\u63D0\u4EA4\u5605 SBC\uFF0C\u8ACB\u7A0D\u5F8C\u6309\u6309\u9215\u91CD\u8A66\uFF09";
+        this.setLiveStatus({
+          active: false,
+          stage: movedIds.length > 0 ? "done" : "warning",
+          message: msg,
+          percent: 100
+        });
+        this.showToast(msg, movedIds.length > 0 ? "success" : "warning");
+        void this.syncInlineSBCBarDom();
+        this.deps.onStateChange?.();
+        if (this.isOpen) await this.renderDrawer();
+        return { movedCount: movedIds.length, message: msg };
+      } catch (err) {
+        const msg = `\u8F49\u6703\u540C\u5361\u9001\u8FD4\u7403\u6703\u5931\u6557\uFF1A${String(err)}`;
+        this.setLiveStatus({ active: false, stage: "warning", message: msg, percent: 100 });
+        this.showToast(msg, "warning");
+        void this.syncInlineSBCBarDom();
+        return { movedCount: 0, message: msg };
+      } finally {
+        this.busy = false;
+        this.syncLiveStatusDom();
+      }
+    }
     handlePoolMutated(event) {
       this.slotSwapHistory.clear();
       this.excludedSwapIds.clear();
       this.openSwapPickerSlot = null;
+      const unblockedTlDefIds = this.collectUnblockedTransferDefIds(event);
       if (event.reason === "sbc_submit") {
         this.softbanTracker.recordSubmit(event.challengeId);
         this.solvedChallengeId = null;
@@ -10209,7 +10347,8 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
         this.poolStale = false;
         if (!this.busy) {
           const countSuffix = this.lastPoolCount !== null ? ` \xB7 \u5269\u9918 ${this.lastPoolCount} \u5F35` : "";
-          const msg = event.reason === "sbc_submit" ? `\u2705 SBC \u5DF2\u63D0\u4EA4\uFF1A\u5DF2\u5F9E\u5FEB\u53D6\u6263\u9664 ${idSet.size} \u5F35\u5361${countSuffix}\uFF08\u514D\u91CD\u8B80\u7403\u6703\uFF09` : `\u2705 \u5DF2\u5F9E\u5FEB\u53D6\u6263\u9664 ${idSet.size} \u5F35\u5361${countSuffix}\uFF08\u514D\u91CD\u8B80\u7403\u6703\uFF09`;
+          const tlReturnHint = event.reason === "sbc_submit" && unblockedTlDefIds.size > 0 ? this.deps.settings.autoReturnTransferDuplicatesAfterSubmit ? ` \xB7 \u5373\u5C07\u81EA\u52D5\u9001\u56DE ${unblockedTlDefIds.size} \u4F4D\u8F49\u6703\u540C\u5361` : ` \xB7 \u53EF\u9001\u56DE ${unblockedTlDefIds.size} \u4F4D\u8F49\u6703\u540C\u5361` : "";
+          const msg = event.reason === "sbc_submit" ? `\u2705 SBC \u5DF2\u63D0\u4EA4\uFF1A\u5DF2\u5F9E\u5FEB\u53D6\u6263\u9664 ${idSet.size} \u5F35\u5361${countSuffix}${tlReturnHint}\uFF08\u514D\u91CD\u8B80\u7403\u6703\uFF09` : `\u2705 \u5DF2\u5F9E\u5FEB\u53D6\u6263\u9664 ${idSet.size} \u5F35\u5361${countSuffix}\uFF08\u514D\u91CD\u8B80\u7403\u6703\uFF09`;
           this.setLiveStatus({
             active: false,
             stage: "done",
@@ -10221,6 +10360,9 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
             this.showToast(msg, "success");
           }
           this.deps.onStateChange?.();
+        }
+        if (event.reason === "sbc_submit") {
+          this.onPostSubmitUnblockedTransferDuplicates(unblockedTlDefIds);
         }
         if (this.isOpen && this.activeTab !== "templates") {
           const activeEl = document.activeElement;
@@ -10329,6 +10471,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
             resetTimer: true
           });
         }
+        this.onPostSubmitUnblockedTransferDuplicates(unblockedTlDefIds);
         if (this.isOpen && this.activeTab === "sbc") {
           void this.renderDrawer();
         }
@@ -11064,6 +11207,17 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
             bindRow.style.display = "none";
           }
         }
+        const returnTlBtn = bar.querySelector('[data-act="return-tl"]');
+        if (returnTlBtn) {
+          const pendingCount = this.pendingReturnTlDefIds.size;
+          if (pendingCount > 0) {
+            returnTlBtn.style.display = "";
+            returnTlBtn.textContent = `\u{1F4E5} \u8F49\u6703\u540C\u5361\u9001\u8FD4\u7403\u6703 (${pendingCount})`;
+            returnTlBtn.disabled = this.busy;
+          } else {
+            returnTlBtn.style.display = "none";
+          }
+        }
         const plansRow = bar.querySelector('[data-el="inline-plans"]');
         if (plansRow) {
           if (plans.length > 0) {
@@ -11105,6 +11259,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
         <button type="button" class="fc27e-btn fc27e-btn-sm" data-act="dups">\u{1F4A7} \u53EA\u4EA4\u91CD\u8907\u5361</button>
         <button type="button" class="fc27e-btn fc27e-btn-sm" data-act="tpl">\u{1F4CB} \u5957\u7528\u6A21\u677F</button>
         <button type="button" class="fc27e-btn fc27e-btn-sm" data-act="bind-toggle" title="\u7D81\u5B9A\u5E38\u7528\u6A21\u677F\u5230\u5462\u500B SBC\uFF08\u4E4B\u5F8C\u4E00\u6309\u6216 Alt+T \u5373\u7528\uFF09">\u{1F4CC}</button>
+        <button type="button" class="fc27e-btn fc27e-btn-success fc27e-btn-sm" data-act="return-tl" style="display:none;" title="\u5C07\u525B\u624D\u63D0\u4EA4 SBC \u6240\u91CB\u653E\u5605\u8F49\u6703\u540D\u55AE\u540C\u5361\u9001\u8FD4\u7403\u6703">\u{1F4E5} \u8F49\u6703\u540C\u5361\u9001\u8FD4\u7403\u6703</button>
         <button type="button" class="fc27e-btn fc27e-btn-sm" data-act="clear" title="\u6E05\u7A7A\u76EE\u524D\u9663\u5BB9">\u{1F9F9}</button>
         <button type="button" class="fc27e-btn fc27e-btn-sm" data-act="open">\u2699\uFE0F \u5DE5\u5177\u7BB1</button>
       </div>
@@ -11129,6 +11284,9 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
       bar.querySelector('[data-act="bind-toggle"]')?.addEventListener("click", () => {
         this.inlineBindOpen = !this.inlineBindOpen;
         void this.syncInlineSBCBarDom();
+      });
+      bar.querySelector('[data-act="return-tl"]')?.addEventListener("click", () => {
+        void this.handleReturnUnblockedTransferToClub();
       });
       bar.querySelector('[data-act="clear"]')?.addEventListener("click", () => {
         void this.handleClearCurrent();
@@ -11329,15 +11487,11 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
             message: `\u6B63\u5728\u5C07\u300C${preferred2.badge} ${preferred2.name}\u300D\u5BEB\u5165 EA \u4F3A\u670D\u5668...`,
             percent: 95
           });
-          const movedTlIds = res2.squad.filter((p) => Boolean(p && p.isTransferList)).map((p) => p.id);
           const saveRes = await this.deps.bridge.saveTraditionalSquad(challenge, res2.squad);
-          if (saveRes.success && movedTlIds.length > 0) {
-            this.syncMovedTransferItemsInState(movedTlIds);
-          }
           const validCount2 = plans2.filter((p) => p.result.success).length;
           const tlFreed2 = countTransferListSlotsFreed(res2.squad);
           if (res2.success && saveRes.success) {
-            const tlHint = tlFreed2.total > 0 ? ` \xB7 \u{1F4E4} \u91CB\u653E\u8F49\u6703 ${tlFreed2.total} \u4F4D` : "";
+            const tlHint = tlFreed2.dupUnblock > 0 ? ` \xB7 \u{1F4E4} \u63D0\u4EA4\u5F8C\u53EF\u9001\u56DE\u8F49\u6703\u540C\u5361 ${tlFreed2.dupUnblock} \u4F4D` : "";
             const msg = `\u2705 \u5DF2\u51FA ${validCount2}/${plans2.length} \u500B\u9054\u6A19\u65B9\u6848\uFF01\u5DF2\u5957\u7528\u300C${preferred2.name}\u300DOVR ${res2.evaluation.squadRating} / \u5316\u5B78 ${res2.evaluation.totalChem}${tlHint}`;
             this.setLiveStatus({ active: false, stage: "done", message: msg, percent: 100 });
             this.showToast(msg, "success");
@@ -11417,7 +11571,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
         const validCount = plans.filter((p) => p.result.success).length;
         const tlFreed = countTransferListSlotsFreed(res.selectedItems);
         if (res.selectedItems.length > 0) {
-          const tlHint = tlFreed.total > 0 ? ` \xB7 \u{1F4E4} \u91CB\u653E\u8F49\u6703 ${tlFreed.total} \u4F4D` : "";
+          const tlHint = tlFreed.dupUnblock > 0 ? ` \xB7 \u{1F4E4} \u63D0\u4EA4\u5F8C\u53EF\u9001\u56DE\u8F49\u6703\u540C\u5361 ${tlFreed.dupUnblock} \u4F4D` : "";
           const msg = res.success ? `\u2705 Streamlined \u5DF2\u51FA ${validCount}/${plans.length} \u500B\u9054\u6A19\u65B9\u6848\uFF01\u9810\u9078\u300C${preferred.name}\u300D(+${res.addedScore} \u5206${tlHint})` : `\u{1F4A7} \u90E8\u5206\u9032\u5EA6\u300C${preferred.name}\u300D\uFF1A\u9078\u4E2D ${res.selectedItems.length} \u5F35 (+${res.addedScore} \u5206${tlHint})`;
           this.setLiveStatus({ active: false, stage: "done", message: msg, percent: 100 });
           this.showToast(msg, res.success ? "success" : "info");
@@ -11438,22 +11592,6 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
       } finally {
         this.busy = false;
         this.syncLiveStatusDom();
-      }
-    }
-    syncMovedTransferItemsInState(movedIds) {
-      const idSet = new Set(movedIds);
-      const mark = (p) => {
-        if (!p || !idSet.has(p.id)) return;
-        p.isTransferList = false;
-        p.freedFromTransferList = true;
-        if (p.sourceTag === "TL") p.sourceTag = p.isTradeable ? "TRD" : "UT";
-      };
-      for (const p of this.lastSolvePool) mark(p);
-      for (const plan of this.tradPlans) {
-        for (const p of plan.result.squad) mark(p);
-      }
-      for (const plan of this.streamPlans) {
-        for (const p of plan.result.selectedItems) mark(p);
       }
     }
     async handleSelectPlan(planId) {
@@ -11489,13 +11627,9 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
             resetTimer: true
           });
           try {
-            const movedTlIds = plan2.result.squad.filter((p) => Boolean(p && p.isTransferList)).map((p) => p.id);
             const saveRes = await this.deps.bridge.saveTraditionalSquad(challenge, plan2.result.squad);
-            if (saveRes.success && movedTlIds.length > 0) {
-              this.syncMovedTransferItemsInState(movedTlIds);
-            }
             const tlFreed = countTransferListSlotsFreed(plan2.result.squad);
-            const tlHint = tlFreed.total > 0 ? ` \xB7 \u{1F4E4} \u91CB\u653E\u8F49\u6703 ${tlFreed.total} \u4F4D` : "";
+            const tlHint = tlFreed.dupUnblock > 0 ? ` \xB7 \u{1F4E4} \u63D0\u4EA4\u5F8C\u53EF\u9001\u56DE\u8F49\u6703\u540C\u5361 ${tlFreed.dupUnblock} \u4F4D` : "";
             const msg = saveRes.success ? `\u5DF2\u5207\u63DB\u81F3\u300C${plan2.badge} ${plan2.name}\u300DOVR ${plan2.result.evaluation.squadRating} / \u5316\u5B78 ${plan2.result.evaluation.totalChem}${tlHint}` : saveRes.message;
             this.setLiveStatus({
               active: false,
@@ -12296,7 +12430,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
         const rb = getNonCommonRarityBadge(p);
         const rarityHtml = rb ? `<span class="fc27e-rarity-badge is-inline is-${rb.variant}" title="${esc(rb.title)}">${esc(rb.label)}</span>` : "";
         const utBadge = p.isTradeable ? '<span class="fc27e-ut-badge is-trd" title="\u53EF\u4EA4\u6613">TRD</span>' : '<span class="fc27e-ut-badge is-ut" title="\u4E0D\u53EF\u4EA4\u6613">\u2298UT</span>';
-        const tlBadge = p.isTransferList || p.freedFromTransferList ? '<span class="fc27e-ut-badge is-tl" title="\u4F86\u81EA\u8F49\u6703\u540D\u55AE\uFF08\u586B\u5165 SBC \u6642\u81EA\u52D5\u79FB\u5165\u7403\u6703\uFF0C\u5373\u6642\u9A30\u51FA\u8F49\u6703\u540D\u55AE\u4F4D\uFF09">\u{1F4E4}TL</span>' : p.hasTransferListDuplicate ? `<span class="fc27e-ut-badge is-tl-dup" title="\u8F49\u6703\u540D\u55AE\u6709 ${p.transferListDupCount ?? 1} \u5F35\u540C\u5361\u7B49\u5165\u6703\uFF0C\u4EA4\u8D70\u5462\u5F35\u5373\u53EF\u9A30\u51FA\u8F49\u6703\u540D\u55AE\u4F4D">\u{1F4E4}\u91CB\u653ETL</span>` : "";
+        const tlBadge = p.hasTransferListDuplicate ? `<span class="fc27e-ut-badge is-tl-dup" title="\u8F49\u6703\u540D\u55AE\u6709 ${p.transferListDupCount ?? 1} \u5F35\u540C\u5361\u7B49\u5165\u6703\uFF1B\u5148\u7528\u7403\u6703\u5462\u5F35\u63D0\u4EA4 SBC\uFF0C\u63D0\u4EA4\u5F8C\u518D\u5C07\u8F49\u6703\u540C\u5361\u9001\u8FD4\u7403\u6703\uFF01">\u{1F4E4}\u91CB\u653ETL</span>` : "";
         const origin = p.sourceTag !== "UT" && p.sourceTag !== "TRD" && p.sourceTag !== "TL" ? `<span class="fc27e-source-tag fc27e-tag-${p.sourceTag.toLowerCase()}">${p.sourceTag}</span>` : "";
         return `<span class="fc27e-row" style="gap:3px;">${rarityHtml}${utBadge}${tlBadge}${origin}</span>`;
       };
@@ -12493,6 +12627,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
             <button type="button" class="fc27e-btn fc27e-btn-primary" data-el="btn-solve">\u26A1 \u591A\u65B9\u6848\u4E00\u9375\u6C42\u89E3</button>
             <button type="button" class="fc27e-btn" data-el="btn-clear">\u{1F9F9} \u6E05\u7A7A</button>
             <button type="button" class="fc27e-btn fc27e-btn-sm" data-el="btn-refresh-pool" title="\u7ACB\u5373\u91CD\u65B0\u8B80\u53D6\u7403\u6703\u3001\u5009\u5EAB\u8207\u672A\u5206\u914D\u5361\u6C60">\u21BB \u5237\u65B0\u5361\u6C60</button>
+            ${this.pendingReturnTlDefIds.size > 0 ? `<button type="button" class="fc27e-btn fc27e-btn-success fc27e-btn-sm" data-el="btn-return-tl" title="\u5C07\u525B\u624D\u63D0\u4EA4 SBC \u6240\u91CB\u653E\u5605\u8F49\u6703\u540D\u55AE\u540C\u5361\u9001\u8FD4\u7403\u6703">\u{1F4E5} \u8F49\u6703\u540C\u5361\u9001\u8FD4\u7403\u6703 (${this.pendingReturnTlDefIds.size})</button>` : ""}
           </div>
           <div style="display:flex;flex-wrap:wrap;gap:5px;">
             ${ev ? ev.details.map(
@@ -12520,9 +12655,9 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
             <div class="fc27e-stat"><div class="fc27e-stat-val">${sbsCost}</div><div class="fc27e-stat-lbl">Streamline\u5206</div></div>
           </div>
           <div style="font-size:11px;color:#94a3b8;margin-bottom:4px;">
-            \u4F86\u6E90\uFF1A\u8F49\u6703\u540D\u55AE ${this.lastTradResult.usedScopesSummary.transfer} \xB7 \u5009\u5EAB ${this.lastTradResult.usedScopesSummary.storage} \xB7 \u91CD\u8907\u5361 ${this.lastTradResult.usedScopesSummary.duplicate} \xB7 \u7403\u6703 ${this.lastTradResult.usedScopesSummary.club} \xB7 \u672A\u5206\u914D ${this.lastTradResult.usedScopesSummary.unassigned}${(() => {
+            \u4F86\u6E90\uFF1A\u5009\u5EAB ${this.lastTradResult.usedScopesSummary.storage} \xB7 \u91CD\u8907\u5361 ${this.lastTradResult.usedScopesSummary.duplicate} \xB7 \u7403\u6703 ${this.lastTradResult.usedScopesSummary.club} \xB7 \u672A\u5206\u914D ${this.lastTradResult.usedScopesSummary.unassigned}${(() => {
           const dupUnblock = countTransferListSlotsFreed(this.lastTradResult.squad).dupUnblock;
-          return dupUnblock > 0 ? ` \xB7 <strong style="color:#34d399;">\u53E6\u91CB\u653E\u8F49\u6703\u540C\u5361 ${dupUnblock} \u4F4D</strong>` : "";
+          return dupUnblock > 0 ? ` \xB7 <strong style="color:#34d399;">\u{1F4E4} \u63D0\u4EA4\u5F8C\u53EF\u9001\u56DE\u8F49\u6703\u540C\u5361 ${dupUnblock} \u4F4D</strong>` : "";
         })()}
           </div>
           <div style="font-size:10px;color:#64748b;margin-bottom:6px;">
@@ -12643,6 +12778,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
             <button type="button" class="fc27e-btn" data-el="btn-solve-dups">\u{1F4A7} \u53EA\u4EA4\u91CD\u8907\u5361</button>
             <button type="button" class="fc27e-btn" data-el="btn-clear">\u{1F9F9} \u91CD\u7F6E</button>
             <button type="button" class="fc27e-btn fc27e-btn-sm" data-el="btn-refresh-pool" title="\u7ACB\u5373\u91CD\u65B0\u8B80\u53D6\u7403\u6703\u3001\u5009\u5EAB\u8207\u672A\u5206\u914D\u5361\u6C60">\u21BB \u5237\u65B0\u5361\u6C60</button>
+            ${this.pendingReturnTlDefIds.size > 0 ? `<button type="button" class="fc27e-btn fc27e-btn-success fc27e-btn-sm" data-el="btn-return-tl" title="\u5C07\u525B\u624D\u63D0\u4EA4 SBC \u6240\u91CB\u653E\u5605\u8F49\u6703\u540D\u55AE\u540C\u5361\u9001\u8FD4\u7403\u6703">\u{1F4E5} \u8F49\u6703\u540C\u5361\u9001\u8FD4\u7403\u6703 (${this.pendingReturnTlDefIds.size})</button>` : ""}
           </div>
           ${boundTplBarHtml}
         </div>
@@ -12800,6 +12936,9 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
       body.querySelector('[data-el="btn-refresh-pool"]')?.addEventListener("click", () => {
         void this.handleManualRefreshPool();
       });
+      body.querySelector('[data-el="btn-return-tl"]')?.addEventListener("click", () => {
+        void this.handleReturnUnblockedTransferToClub();
+      });
       body.querySelector('[data-el="btn-submit-stream"]')?.addEventListener("click", () => {
         void this.handleSubmitStreamlined();
       });
@@ -12923,7 +13062,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
           name,
           description: formattedRecipe ? `\u591A\u6BB5\u914D\u65B9\uFF1A${formattedRecipe}\uFF08${ut ? "\u4E0D\u53EF\u4EA4\u6613" : "\u5168\u90E8"}${rarityNote}\uFF09` : `\u81EA\u8A02 ${minR ?? 45}\u2013${maxR ?? 99} OVR ${ut ? "\u4E0D\u53EF\u4EA4\u6613" : "\u5168\u90E8"}${rarityNote} \u6A21\u677F`,
           targetMode: "traditional",
-          includeScopes: ["storage", "unassigned", "club", "transfer"],
+          includeScopes: ["storage", "unassigned", "club"],
           minRating: segments.length > 0 ? void 0 : minR,
           maxRating: segments.length > 0 ? void 0 : maxR,
           rarityFilter: rarity !== "any" ? rarity : void 0,
@@ -13235,7 +13374,8 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
         <label class="fc27e-toggle-row"><span>\u5DE6\u5074 EA \u539F\u751F\u5C0E\u89BD\u6B04\u6574\u5408\uFF08FUT.to \u5168\u9801\u5DE5\u4F5C\u53F0\u6A21\u5F0F\uFF09</span><input type="checkbox" data-s="enableNativeNav" ${s.enableNativeNav ? "checked" : ""} /></label>
         <label class="fc27e-toggle-row"><span>SBC \u5217\u8868\u539F\u751F\u7BE9\u9078\uFF0F\u6392\u5E8F\uFF0F\u6536\u85CF\uFF0F\u96B1\u85CF\u5DE5\u5177\u5217</span><input type="checkbox" data-s="enableSbcHubToolbar" ${s.enableSbcHubToolbar ? "checked" : ""} /></label>
         <label class="fc27e-toggle-row"><span>\u7403\u54E1\u8A73\u60C5\u9762\u677F\u6578\u64DA\u5217\uFF08SM/WF\u3001PS+\u3001\u7A05\u5F8C\u50F9\u3001\u91CD\u639B\u6B21\u6578\u3001\u5916\u93C8\uFF09</span><input type="checkbox" data-s="enablePlayerDetailBar" ${s.enablePlayerDetailBar ? "checked" : ""} /></label>
-        <label class="fc27e-toggle-row"><span>SBC \u6700\u512A\u89E3\u512A\u5148\u4F7F\u7528\u8F49\u6703\u540D\u55AE\u9592\u7F6E\u7403\u54E1\uFF08\u91CB\u653E\u540D\u55AE\u4F4D\uFF09</span><input type="checkbox" data-s="preferTransferList" ${s.preferTransferList ? "checked" : ""} /></label>
+        <label class="fc27e-toggle-row"><span>SBC \u512A\u5148\u6D88\u8017\u300C\u8F49\u6703\u540D\u55AE\u6709\u540C\u5361\u300D\u5605\u7403\u6703\u7403\u54E1\uFF08\u4E0D\u76F4\u63A5\u52D5\u8F49\u6703\u540D\u55AE\uFF09</span><input type="checkbox" data-s="preferTransferList" ${s.preferTransferList ? "checked" : ""} /></label>
+        <label class="fc27e-toggle-row"><span>SBC \u63D0\u4EA4\u5B8C\u6210\u5F8C\uFF0C\u81EA\u52D5\u5C07\u525B\u91CB\u653E\u5605\u8F49\u6703\u540D\u55AE\u540C\u5361\u9001\u8FD4\u7403\u6703</span><input type="checkbox" data-s="autoReturnTransferDuplicatesAfterSubmit" ${s.autoReturnTransferDuplicatesAfterSubmit ? "checked" : ""} /></label>
         <label class="fc27e-toggle-row"><span>\u512A\u5148\u6D88\u8017\u91CD\u8907\u5361\u8207 SBC \u5009\u5EAB</span><input type="checkbox" data-s="preferStorageAndDuplicates" ${s.preferStorageAndDuplicates ? "checked" : ""} /></label>
         <label class="fc27e-toggle-row"><span>SBC\uFF0F\u642C\u5361\uFF0F\u68C4\u7F6E\u6642\u5373\u6642\u540C\u6B65\u672C\u5730\u5FEB\u53D6\uFF08\u514D\u80CC\u666F\u91CD\u6383\u7403\u6703\uFF09</span><input type="checkbox" data-s="autoRefreshPool" ${s.autoRefreshPool ? "checked" : ""} /></label>
         <label class="fc27e-toggle-row"><span>\u986F\u793A\u5361\u9762\u5FBD\u7AE0 / \u50F9\u683C\u53CA SBC \u8A55\u7D1A\u6A19\u7C64</span><input type="checkbox" data-s="showCardBadges" ${s.showCardBadges ? "checked" : ""} /></label>
@@ -15024,6 +15164,9 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
       }
       if (typeof parsed.preferTransferList === "boolean") {
         merged.preferTransferList = parsed.preferTransferList;
+      }
+      if (typeof parsed.autoReturnTransferDuplicatesAfterSubmit === "boolean") {
+        merged.autoReturnTransferDuplicatesAfterSubmit = parsed.autoReturnTransferDuplicatesAfterSubmit;
       }
       if (typeof parsed.skipPackAnimation === "boolean") {
         merged.skipPackAnimation = parsed.skipPackAnimation;

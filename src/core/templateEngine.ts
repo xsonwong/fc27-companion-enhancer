@@ -114,7 +114,7 @@ export const PRESET_TEMPLATES: SBCTemplate[] = [
     description: 'PaleTools 經典分段配方：2×85 + 7×84 + 2×82（精準達標 84 OVR，倉庫/重複優先）。',
     targetMode: 'traditional',
     isPreset: true,
-    includeScopes: ['storage', 'unassigned', 'club', 'transfer'],
+    includeScopes: ['storage', 'unassigned', 'club'],
     untradeableOnly: true,
     duplicatesFirst: true,
     ignorePosition: true,
@@ -133,7 +133,7 @@ export const PRESET_TEMPLATES: SBCTemplate[] = [
     description: 'PaleTools 經典分段配方：2×84 + 7×83 + 2×81（精準達標 83 OVR，倉庫/重複優先）。',
     targetMode: 'traditional',
     isPreset: true,
-    includeScopes: ['storage', 'unassigned', 'club', 'transfer'],
+    includeScopes: ['storage', 'unassigned', 'club'],
     untradeableOnly: true,
     duplicatesFirst: true,
     ignorePosition: true,
@@ -402,11 +402,11 @@ export class TemplateStore {
 }
 
 function scopeMatches(item: NormalizedPlayerItem, scopes: PlayerSourceScope[]): boolean {
+  if (item.isTransferList) return false;
   if (scopes.length === 0) return true;
-  if (item.isTransferList && scopes.includes('transfer')) return true;
   if (item.isStorage && scopes.includes('storage')) return true;
   if (item.isUnassigned && scopes.includes('unassigned')) return true;
-  if (!item.isStorage && !item.isUnassigned && !item.isTransferList && scopes.includes('club')) {
+  if (!item.isStorage && !item.isUnassigned && scopes.includes('club')) {
     return true;
   }
   return false;
@@ -429,11 +429,11 @@ function compareByTemplate(
 ): number {
   if (duplicatesFirst) {
     const aDup =
-      a.isDuplicate || a.isStorage || a.isUnassigned || a.isTransferList || a.hasTransferListDuplicate
+      a.isDuplicate || a.isStorage || a.isUnassigned || a.hasTransferListDuplicate
         ? 1
         : 0;
     const bDup =
-      b.isDuplicate || b.isStorage || b.isUnassigned || b.isTransferList || b.hasTransferListDuplicate
+      b.isDuplicate || b.isStorage || b.isUnassigned || b.hasTransferListDuplicate
         ? 1
         : 0;
     if (bDup !== aDup) return bDup - aDup;
@@ -467,6 +467,7 @@ export function applyTemplate(
   const duplicatesFirst = template.duplicatesFirst !== false;
 
   const matchesRule = (item: NormalizedPlayerItem, seg?: SBCTemplateSegment): boolean => {
+    if (item.isTransferList) return false;
     const scopes = seg?.includeScopes ?? template.includeScopes;
     if (!scopeMatches(item, scopes)) return false;
     const minR = seg?.minRating ?? template.minRating;

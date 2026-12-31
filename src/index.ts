@@ -78,6 +78,9 @@ function loadSettings(): PluginSettings {
     if (typeof parsed.preferTransferList === 'boolean') {
       merged.preferTransferList = parsed.preferTransferList;
     }
+    if (typeof parsed.autoReturnTransferDuplicatesAfterSubmit === 'boolean') {
+      merged.autoReturnTransferDuplicatesAfterSubmit = parsed.autoReturnTransferDuplicatesAfterSubmit;
+    }
     if (typeof parsed.skipPackAnimation === 'boolean') {
       merged.skipPackAnimation = parsed.skipPackAnimation;
     }

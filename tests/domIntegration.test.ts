@@ -112,11 +112,18 @@ test('Built min bundle mounts idempotently in jsdom and runs SBC solve, Streamli
   const planCards = win.document.querySelectorAll('.fc27e-plan-card');
   assert.equal(planCards.length, 7);
   assert.ok(win.document.querySelector('[data-plan-id="balanced"]')?.classList.contains('is-featured'));
-  assert.ok(win.document.querySelector('[data-plan-id="transfer_first"]'), 'Expected transfer_first plan card');
+  const tlPlanBtn = win.document.querySelector('[data-plan-id="transfer_first"]') as HTMLButtonElement;
+  assert.ok(tlPlanBtn, 'Expected transfer_first plan card');
+  assert.equal(
+    win.document.querySelector('#fc27e-drawer .fc27e-ut-badge.is-tl'),
+    null,
+    'SBC solve must NEVER directly place a Transfer List (.is-tl) card'
+  );
+  tlPlanBtn.click();
+  await new Promise((r) => setTimeout(r, 30));
   assert.ok(
-    win.document.querySelector('#fc27e-drawer .fc27e-ut-badge.is-tl') ||
-      win.document.querySelector('#fc27e-drawer .fc27e-ut-badge.is-tl-dup'),
-    'Balanced SBC solve should highlight freed Transfer List badge in Drawer'
+    win.document.querySelector('#fc27e-drawer .fc27e-ut-badge.is-tl-dup'),
+    'transfer_first plan should highlight Club card with Transfer List duplicate (.is-tl-dup) in Drawer'
   );
   const noStorageBtn = win.document.querySelector('[data-plan-id="no_storage"]') as HTMLButtonElement;
   assert.ok(noStorageBtn);
@@ -199,6 +206,8 @@ test('Built min bundle mounts idempotently in jsdom and runs SBC solve, Streamli
   await api.ui.handleSubmitStreamlined();
   const updatedChallenge = await api.bridge.getCurrentChallenge();
   assert.ok(updatedChallenge.currentScore >= updatedChallenge.targetScore);
+  // Let any post-submit Transfer List duplicate auto-return (25ms in mock mode) settle before measuring pack syncMainViewCount
+  await new Promise((r) => setTimeout(r, 60));
 
   // Main-screen Pack Results / Unassigned sticky overlay bar + click-through organize
   api.settings.rateLimitMinDelayMs = 0;
@@ -804,7 +813,7 @@ test('v2.0.0 FUT.to Native UI × PaleTools SBC Suite: native left-nav workspace,
     win.eval(bundleCode);
     const api = win.__FC27_ENHANCER__;
     assert.ok(api);
-    assert.equal(api.version, '2.0.0');
+    assert.equal(api.version, '2.0.1');
 
     // 1. Native Left-Nav (.ut-tab-bar) + FUT.to full-workspace mode + backup FAB pill
     api.ui.syncNativeNav();
@@ -1018,6 +1027,135 @@ test('v2.0.0 FUT.to Native UI × PaleTools SBC Suite: native left-nav workspace,
     assert.equal(win.document.querySelector('.fc27e-sbc-hub-toolbar'), null);
     assert.equal(win.document.querySelector('.fc27e-inline-sbc-bar'), null);
     assert.equal(win.document.querySelector('.fc27e-detail-bar'), null);
+  } finally {
+    win.__FC27_ENHANCER__?.unmount();
+    dom.window.close();
+  }
+});
+
+test('v2.0.1 Club-only Transfer List SBC rule: never uses Transfer List players directly, returns unblocked TL duplicates to Club ONLY AFTER sbc_submit (auto + manual)', async () => {
+  const bundleCode = await readFile(minBundlePath, 'utf8');
+  const dom = new JSDOM(
+    `<!DOCTYPE html><html><head></head><body><div id="sbc-panel"></div></body></html>`,
+    {
+      runScripts: 'dangerously',
+      url: 'https://www.ea.com/ea-sports-fc/ultimate-team/web-app/',
+    }
+  );
+  const win = dom.window as unknown as Window & typeof globalThis & Record<string, any>;
+  win.__FC27_FORCE_MOCK__ = true;
+  try {
+    if (win.document.readyState === 'loading') {
+      await new Promise<void>((r) =>
+        win.document.addEventListener('DOMContentLoaded', () => r(), { once: true })
+      );
+    }
+    win.eval(bundleCode);
+    const api = win.__FC27_ENHANCER__;
+    assert.ok(api);
+
+    // Ensure actionQueue runs quickly in test
+    api.actionQueue.updateOptions({ minDelayMs: 0, maxDelayMs: 0 });
+    const sbcPanel = win.document.getElementById('sbc-panel')!;
+    api.ui.injectInlineSBCBar(sbcPanel);
+    await api.bridge.selectChallenge?.('trad-84-hybrid');
+
+    // 1. Solve & switch to transfer_first plan -> must use ONLY Club/Storage cards (incl. Club Modric id 1210),
+    //    NEVER Transfer List cards (id 4001 Modric or id 4002 Maddison)!
+    await api.ui.handleSolveCurrent('complete');
+    await api.ui.handleSelectPlan('transfer_first');
+
+    const curChallenge = await api.bridge.getCurrentChallenge();
+    const savedSquad: any[] = curChallenge.existingPlayers.filter(Boolean);
+    assert.equal(savedSquad.length, 11);
+    assert.equal(
+      savedSquad.some((p: any) => p.isTransferList || p.id === 4001 || p.id === 4002),
+      false,
+      'SBC squad must NEVER directly include Transfer List cards (4001/4002)'
+    );
+    assert.equal(
+      savedSquad.some((p: any) => p.id === 1210 && p.hasTransferListDuplicate === true),
+      true,
+      'transfer_first must prioritize Club Modric (1210) whose duplicate is waiting on Transfer List'
+    );
+
+    // Before SBC submit, BOTH Transfer List cards (4001 & 4002) must still remain untouched on Transfer List!
+    const tlBeforeSubmit = await api.bridge.getTransferPlayers(true);
+    assert.deepEqual(
+      Array.from(tlBeforeSubmit, (p: any) => p.id).sort((a: number, b: number) => a - b),
+      [4001, 4002],
+      'Transfer List must NOT be touched before SBC is actually submitted'
+    );
+
+    // 2. Simulate user submitting the SBC (autoReturnTransferDuplicatesAfterSubmit = true by default)
+    api.ui.handlePoolMutated({
+      reason: 'sbc_submit',
+      challengeId: 'trad-84-hybrid',
+      removedIds: savedSquad.map((p: any) => p.id),
+      label: 'Submitted trad-84-hybrid',
+    });
+
+    // Wait for polite post-submit return task (25ms in mock mode)
+    await new Promise((r) => setTimeout(r, 120));
+
+    const tlAfterAutoReturn = await api.bridge.getTransferPlayers(true);
+    const clubAfterAutoReturn = await api.bridge.getClubPlayers(false);
+    assert.equal(
+      tlAfterAutoReturn.some((p: any) => p.id === 4001),
+      false,
+      'Unblocked Transfer List Modric (4001) must be automatically returned to Club AFTER submit'
+    );
+    assert.equal(
+      clubAfterAutoReturn.some((p: any) => p.id === 4001),
+      true,
+      'Modric (4001) must now reside in Club'
+    );
+    assert.equal(
+      tlAfterAutoReturn.some((p: any) => p.id === 4002),
+      true,
+      'Unrelated Transfer List Maddison (4002) must stay safely untouched on Transfer List'
+    );
+
+    // 3. Manual mode: turn OFF autoReturnTransferDuplicatesAfterSubmit, move Maddison (4002) not yet in Club?
+    //    Instead put a new duplicate of Club Modric (4001, defId 6210) on Transfer List, submit 4001, and verify manual button!
+    api.settings.autoReturnTransferDuplicatesAfterSubmit = false;
+    api.bridge.applyLocalMoveToCache?.(
+      [
+        {
+          ...clubAfterAutoReturn.find((p: any) => p.id === 4001),
+          id: 4099,
+          isTransferList: true,
+          sourceTag: 'TL',
+        },
+      ],
+      'transfer'
+    );
+    // Refresh warm pool so Club Modric (4001) is tagged with hasTransferListDuplicate = true for copy 4099
+    await api.ui.handleManualRefreshPool();
+    api.ui.handlePoolMutated({
+      reason: 'sbc_submit',
+      challengeId: 'trad-84-hybrid-2',
+      removedIds: [4001],
+      label: 'Submitted 2nd SBC with Club Modric 4001',
+    });
+    await new Promise((r) => setTimeout(r, 60));
+
+    // Copy 4099 must STILL wait on Transfer List because auto-return is OFF, and inline return-tl button must appear!
+    assert.equal(
+      (await api.bridge.getTransferPlayers(true)).some((p: any) => p.id === 4099),
+      true,
+      'With auto-return OFF, unblocked TL duplicate 4099 must wait for user click'
+    );
+    const returnBtn = sbcPanel.querySelector('[data-act="return-tl"]') as HTMLButtonElement;
+    assert.ok(returnBtn && returnBtn.style.display === '', 'Inline return-tl button must become visible');
+    assert.ok(returnBtn.textContent?.includes('(1)'));
+
+    // Click manual return button -> moves 4099 to Club while leaving 4002 untouched
+    returnBtn.click();
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal((await api.bridge.getClubPlayers(false)).some((p: any) => p.id === 4099), true);
+    assert.equal((await api.bridge.getTransferPlayers(true)).some((p: any) => p.id === 4002), true);
+    assert.equal(returnBtn.style.display, 'none', 'Inline return-tl button must hide once all pending TL duplicates returned');
   } finally {
     win.__FC27_ENHANCER__?.unmount();
     dom.window.close();

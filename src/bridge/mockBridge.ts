@@ -239,7 +239,7 @@ export class MockEABridge implements CompanionBridge {
         relistCount: 3,
         boughtFor: 6800,
       },
-      // Direct idle Transfer List fodder (not in Club) -> auto-moved to Club & placed directly into SBC
+      // Unrelated idle Transfer List card (not in Club) -> MUST NEVER be picked directly by SBC or moved before/after submit
       {
         ...makePlayer({ id: 4002, defId: 6491, name: 'J. Maddison', rating: 84, pos: 'CAM', altPos: ['CM'], teamId: 18, leagueId: 13, nationId: 14, isTradeable: true, isTransferList: true, price: 1650 }),
         relistCount: 1,
@@ -539,24 +539,23 @@ export class MockEABridge implements CompanionBridge {
     challenge: TraditionalSBCChallenge,
     squad: (NormalizedPlayerItem | null)[]
   ): Promise<{ success: boolean; message: string }> {
-    const tlItems = squad.filter((p): p is NormalizedPlayerItem => Boolean(p && p.isTransferList));
-    if (tlItems.length > 0) {
-      await this.moveItemsBatch(tlItems, 'club');
-      for (const it of tlItems) {
-        it.isTransferList = false;
-        it.freedFromTransferList = true;
-        if (it.sourceTag === 'TL') it.sourceTag = 'TRD';
-      }
+    if (squad.some((p) => Boolean(p && p.isTransferList))) {
+      return {
+        success: false,
+        message:
+          '不可直接用轉會名單（Transfer List）球員填入 SBC；請只使用球會／SBC 倉庫球員，提交後再將轉會名單同卡送返球會',
+      };
     }
     const idx = this.challenges.findIndex((c) => c.id === challenge.id);
     if (idx >= 0 && this.challenges[idx].kind === 'traditional') {
       (this.challenges[idx] as TraditionalSBCChallenge).existingPlayers = squad.slice(0, 11);
     }
+    const unblockCount = squad.filter((p) => Boolean(p && p.hasTransferListDuplicate)).length;
     return {
       success: true,
       message:
-        tlItems.length > 0
-          ? `已自動將 ${tlItems.length} 位轉會名單球員移入球會並填入「${challenge.name}」（騰出 ${tlItems.length} 個轉會名單位）`
+        unblockCount > 0
+          ? `已填入球會／倉庫陣容（含 ${unblockCount} 位轉會同卡，提交後即可將轉會同卡送返球會）`
           : `已將 ${squad.filter(Boolean).length} 位球員填入「${challenge.name}」`,
     };
   }
@@ -565,21 +564,19 @@ export class MockEABridge implements CompanionBridge {
     challenge: StreamlinedSBCChallenge,
     items: NormalizedPlayerItem[]
   ): Promise<{ success: boolean; newScore: number; message: string }> {
-    const tlItems = items.filter((p) => p.isTransferList);
-    if (tlItems.length > 0) {
-      await this.moveItemsBatch(tlItems, 'club');
-      for (const it of tlItems) {
-        it.isTransferList = false;
-        it.freedFromTransferList = true;
-        if (it.sourceTag === 'TL') it.sourceTag = 'TRD';
-      }
+    if (items.some((p) => Boolean(p && p.isTransferList))) {
+      return {
+        success: false,
+        newScore: challenge.currentScore,
+        message:
+          '不可直接用轉會名單（Transfer List）球員提交 SBC；請只使用球會／SBC 倉庫球員，提交後再將轉會名單同卡送返球會',
+      };
     }
     const added = items.reduce((s, p) => s + calcStreamlinedItemScore(p), 0);
     const ids = new Set(items.map((p) => p.id));
     this.storagePlayers = this.storagePlayers.filter((p) => !ids.has(p.id));
     this.unassignedPlayers = this.unassignedPlayers.filter((p) => !ids.has(p.id));
     this.clubPlayers = this.clubPlayers.filter((p) => !ids.has(p.id));
-    this.transferPlayers = this.transferPlayers.filter((p) => !ids.has(p.id));
 
     const newScore = challenge.currentScore + added;
     const idx = this.challenges.findIndex((c) => c.id === challenge.id);
@@ -589,10 +586,7 @@ export class MockEABridge implements CompanionBridge {
     return {
       success: true,
       newScore,
-      message:
-        tlItems.length > 0
-          ? `已提交 ${items.length} 位球員 (+${added} 分，同時騰出 ${tlItems.length} 個轉會名單位)`
-          : `已提交 ${items.length} 位球員 (+${added} 分，總進度 ${newScore}/${challenge.targetScore})`,
+      message: `已提交 ${items.length} 位球員 (+${added} 分，總進度 ${newScore}/${challenge.targetScore})`,
     };
   }
 
