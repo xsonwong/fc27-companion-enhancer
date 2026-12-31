@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FC 27 Companion Enhancer (SBC 一鍵填陣 / fut.to 卡面增強)
 // @namespace    https://github.com/xsonwong/fc27-companion-enhancer
-// @version      2.0.1
+// @version      2.1.0
 // @description  EA SPORTS FC 27 Web App / Companion 插件：支援傳統 11 人及 FC 27 Streamlined 分數制一鍵 SBC、SBC 性價比「值唔值得做」評級與 FUT.GG/FUTBIN 快速查評、條件模板、卡面價格/Meta 徽章、Holographic/主力防呆鎖定、Fodder 庫存分析及重複卡整理。
 // @author       FC 27 Community
 // @license      MIT
@@ -2837,6 +2837,9 @@
             const slotEl = sv?.getRootElement?.();
             const cardEl = sv?._itemView?.__mainViewDiv || sv?._itemView?.__root || slotEl?.querySelector?.(".ut-item-view, .item.player") || slotEl;
             if (cardEl && item && Number(item.id ?? 0) > 0 && Number(item.definitionId ?? 0) > 0) {
+              if (cardEl instanceof HTMLElement) {
+                cardEl.dataset.fc27ePitchCard = "1";
+              }
               pw.__FC27E_HOOK_HANDLERS__?.current?.onRenderCard(cardEl, normalizeEAItem(item));
             }
           });
@@ -5410,23 +5413,25 @@
     }
     bar.dataset.playerDefId = String(item.definitionId);
     bar.dataset.playerItemId = String(item.id);
+    const lockSvg = (isLocked) => isLocked ? `<svg class="fc27e-ico fc27e-ico-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.2" y="7.2" width="9.6" height="6.8" rx="1.6"/><path d="M5.4 7.2V5.2a2.6 2.6 0 0 1 5.2 0v2"/></svg>` : `<svg class="fc27e-ico fc27e-ico-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.2" y="7.2" width="9.6" height="6.8" rx="1.6"/><path d="M5.4 7.2V5.1a2.6 2.6 0 0 1 4.8-1.3"/></svg>`;
+    const extSvg = `<svg class="fc27e-ico fc27e-ico-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.5 3H13v3.5"/><path d="M13 3 7.5 8.5"/><path d="M11 9.2V12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h2.8"/></svg>`;
     const chips = [
-      `<span class="fc27e-detail-chip" data-detail="sm-wf" title="\u82B1\u5F0F\u6280\u5DE7 / \u9006\u8DB3">\u2B50 SM ${item.stats.skillMoves}\u2605 / WF ${item.stats.weakFoot}\u2605</span>`,
-      `<span class="fc27e-detail-chip" data-detail="ps-plus" title="PlayStyle+ \u6578\u91CF${item.playStylePlusNames?.length ? `\uFF1A${esc(item.playStylePlusNames.join("\u3001"))}` : ""}">\u26A1 PS+ ${item.stats.playStylesPlusCount}${item.stats.playStylesCount ? ` \xB7 PS ${item.stats.playStylesCount}` : ""}</span>`,
-      `<span class="fc27e-detail-chip" data-detail="price" title="FUT.GG \u53C3\u8003\u50F9${afterTaxText ? `\uFF08\u6263\u9664 EA 5% \u4EA4\u6613\u7A05\u5BE6\u888B\u7D04 ${afterTaxText}\uFF09` : ""}">\u{1F4B0} ${priceInfo.isEstimated ? "~" : ""}${esc(priceText)}${afterTaxText ? ` <small>(\u7A05\u5F8C ${esc(afterTaxText)})</small>` : ""}</span>`
+      `<span class="fc27e-detail-chip" data-detail="sm-wf" title="\u82B1\u5F0F\u6280\u5DE7 / \u9006\u8DB3">SM ${item.stats.skillMoves}\u2605 / WF ${item.stats.weakFoot}\u2605</span>`,
+      `<span class="fc27e-detail-chip" data-detail="ps-plus" title="PlayStyle+ \u6578\u91CF${item.playStylePlusNames?.length ? `\uFF1A${esc(item.playStylePlusNames.join("\u3001"))}` : ""}">PS+ ${item.stats.playStylesPlusCount}${item.stats.playStylesCount ? ` \xB7 PS ${item.stats.playStylesCount}` : ""}</span>`,
+      `<span class="fc27e-detail-chip" data-detail="price" title="FUT.GG \u53C3\u8003\u50F9${afterTaxText ? `\uFF08\u6263\u9664 EA 5% \u4EA4\u6613\u7A05\u5BE6\u888B\u7D04 ${afterTaxText}\uFF09` : ""}">${priceInfo.isEstimated ? "~" : ""}${esc(priceText)}${afterTaxText ? ` <small>(\u7A05\u5F8C ${esc(afterTaxText)})</small>` : ""}</span>`
     ];
     if (typeof item.relistCount === "number" && item.relistCount > 0) {
       chips.push(
-        `<span class="fc27e-detail-chip is-warn" data-detail="relist">\u{1F501} \u91CD\u639B ${item.relistCount} \u6B21</span>`
+        `<span class="fc27e-detail-chip is-warn" data-detail="relist">\u91CD\u639B ${item.relistCount} \u6B21</span>`
       );
     }
     if (typeof item.boughtFor === "number" && item.boughtFor > 0) {
       chips.push(
-        `<span class="fc27e-detail-chip" data-detail="bought">\u{1F3F7}\uFE0F \u8CB7\u5165 ${esc(formatCompactPrice(item.boughtFor))}</span>`
+        `<span class="fc27e-detail-chip" data-detail="bought">\u8CB7\u5165 ${esc(formatCompactPrice(item.boughtFor))}</span>`
       );
     }
     if (item.isFirstOwner) {
-      chips.push(`<span class="fc27e-detail-chip is-accent" data-detail="first-owner">\u{1F451} \u9996\u4EFB</span>`);
+      chips.push(`<span class="fc27e-detail-chip is-accent" data-detail="first-owner">\u9996\u4EFB</span>`);
     }
     const roleChemText = [meta.bestRole, meta.bestChemStyle].filter(Boolean).join(" \xB7 ");
     bar.innerHTML = `
@@ -5437,14 +5442,14 @@
         ${roleChemText ? `<span class="fc27e-detail-role" title="EasySBC \u6700\u4F73\u89D2\u8272\u8207\u5316\u5B78">${esc(roleChemText)}</span>` : ""}
       </div>
       <button type="button" class="fc27e-detail-lock ${locked ? "is-locked" : ""}" data-detail-act="lock" title="\u9396\u5B9A/\u89E3\u9396\u6B64\u7403\u54E1\uFF08\u9632 SBC \u8AA4\u4EA4\uFF09">
-        ${locked ? "\u{1F512} \u5DF2\u9396" : "\u{1F513} \u9396\u5B9A"}
+        ${lockSvg(locked)}<span>${locked ? "\u5DF2\u9396\u5B9A" : "\u9396\u5B9A"}</span>
       </button>
     </div>
     <div class="fc27e-detail-chips">${chips.join("")}</div>
     <div class="fc27e-detail-links">
-      <a class="fc27e-detail-link" href="${esc(links.easySbcUrl)}" target="_blank" rel="noopener noreferrer" data-player-link="easysbc">\u26A1 EasySBC</a>
-      <a class="fc27e-detail-link" href="${esc(links.futGgUrl)}" target="_blank" rel="noopener noreferrer" data-player-link="futgg">\u{1F310} FUT.GG</a>
-      <a class="fc27e-detail-link" href="${esc(links.futbinUrl)}" target="_blank" rel="noopener noreferrer" data-player-link="futbin">\u{1F4CA} FUTBIN</a>
+      <a class="fc27e-detail-link" href="${esc(links.easySbcUrl)}" target="_blank" rel="noopener noreferrer" data-player-link="easysbc">EasySBC ${extSvg}</a>
+      <a class="fc27e-detail-link" href="${esc(links.futGgUrl)}" target="_blank" rel="noopener noreferrer" data-player-link="futgg">FUT.GG ${extSvg}</a>
+      <a class="fc27e-detail-link" href="${esc(links.futbinUrl)}" target="_blank" rel="noopener noreferrer" data-player-link="futbin">FUTBIN ${extSvg}</a>
     </div>
   `;
     const lockBtn = bar.querySelector('[data-detail-act="lock"]');
@@ -5539,7 +5544,7 @@
       rarityEl.title = "";
     }
     const lockBtn = overlay.querySelector(".fc27e-lock-btn");
-    lockBtn.textContent = locked ? "\u{1F512}" : "\u{1F513}";
+    lockBtn.innerHTML = locked ? `<svg class="fc27e-ico fc27e-ico-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.2" y="7.2" width="9.6" height="6.8" rx="1.6"/><path d="M5.4 7.2V5.2a2.6 2.6 0 0 1 5.2 0v2"/></svg><span class="fc27e-sr-only">\u{1F512}</span>` : `<svg class="fc27e-ico fc27e-ico-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.2" y="7.2" width="9.6" height="6.8" rx="1.6"/><path d="M5.4 7.2V5.1a2.6 2.6 0 0 1 4.8-1.3"/></svg><span class="fc27e-sr-only">\u{1F513}</span>`;
     lockBtn.classList.toggle("is-locked", locked);
     lockBtn.onclick = (ev) => {
       ev.stopPropagation();
@@ -8808,7 +8813,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
   }
 
   // src/types.ts
-  var PLUGIN_VERSION = "2.0.1";
+  var PLUGIN_VERSION = "2.1.0";
   var REPO_HOMEPAGE_URL = "https://github.com/xsonwong/fc27-companion-enhancer";
   var USERSCRIPT_DOWNLOAD_URL = "https://raw.githubusercontent.com/xsonwong/fc27-companion-enhancer/main/dist/fc27-companion-enhancer.user.js";
   var DEFAULT_SETTINGS = {
@@ -8824,6 +8829,8 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
     showCardBadges: true,
     showCardPositions: true,
     enableNativeNav: true,
+    hideFabWhenNativeNav: true,
+    enableHeaderSbcActions: true,
     enableSbcHubToolbar: true,
     enablePlayerDetailBar: true,
     enableKeyboardShortcuts: true,
@@ -9594,6 +9601,28 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
     warning: "\u63D0\u793A",
     error: "\u932F\u8AA4"
   };
+  var UI_ICONS = {
+    navLogo: `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2.5 21 7.6 21 16.4 12 21.5 3 16.4 3 7.6 12 2.5"/><path d="M13 6.8 8.8 12.6h3.4l-1.2 4.6 4.2-5.8h-3.4L13 6.8Z" fill="currentColor" stroke="none"/></svg>`,
+    brandMark: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2.5 21 7.6 21 16.4 12 21.5 3 16.4 3 7.6 12 2.5"/><path d="M13 6.8 8.8 12.6h3.4l-1.2 4.6 4.2-5.8h-3.4L13 6.8Z" fill="currentColor" stroke="none"/></svg>`,
+    backChevron: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>`,
+    bolt: `<svg class="fc27e-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.2 1.8 3.6 9h4.1l-.9 5.2L12.4 7H8.3l.9-5.2Z"/></svg>`,
+    layers: `<svg class="fc27e-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m8 2 6 3.2L8 8.4 2 5.2 8 2Z"/><path d="m2 8.4 6 3.2 6-3.2"/><path d="m2 11.4 6 3.2 6-3.2"/></svg>`,
+    doc: `<svg class="fc27e-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="2.2" width="10" height="11.6" rx="1.6"/><path d="M5.6 6h4.8M5.6 8.8h4.8M5.6 11.4h3"/></svg>`,
+    pin: `<svg class="fc27e-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5.5 2.5h5l-.8 4 2 2H4.3l2-2-.8-4Z"/><path d="M8 8.5v5"/></svg>`,
+    inbox: `<svg class="fc27e-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 9.5h3.2l1 1.6h2.6l1-1.6h3.2"/><path d="M3.5 3.5h9l1 6v3.2a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1V9.5l1-6Z"/></svg>`,
+    trash: `<svg class="fc27e-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4.5h10M6.2 4.5V3.1a.9.9 0 0 1 .9-.9h1.8a.9.9 0 0 1 .9.9v1.4"/><path d="M4.5 4.5l.6 8.5a1 1 0 0 0 1 .9h3.8a1 1 0 0 0 1-.9l.6-8.5"/></svg>`,
+    sliders: `<svg class="fc27e-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11"/><circle cx="5.5" cy="4.5" r="1.4" fill="currentColor"/><circle cx="10.5" cy="8" r="1.4" fill="currentColor"/><circle cx="6.5" cy="11.5" r="1.4" fill="currentColor"/></svg>`,
+    pack: `<svg class="fc27e-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="2.2" width="10" height="11.6" rx="1.6"/><path d="M3 6.2h10"/><path d="M6.4 9.5h3.2"/></svg>`,
+    check: `<svg class="fc27e-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m3.5 8.3 3 3 6-6.2"/></svg>`,
+    stop: `<svg class="fc27e-ico" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><rect x="4" y="4" width="8" height="8" rx="1.2"/></svg>`,
+    refresh: `<svg class="fc27e-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.3-3.4"/><path d="M13 2.8v2.7h-2.7"/></svg>`,
+    close: `<svg class="fc27e-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8"/></svg>`,
+    shield: `<svg class="fc27e-ico fc27e-ico-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.2 13 4.2v3.6c0 3.1-2.1 5.2-5 6.2-2.9-1-5-3.1-5-6.2V4.2L8 2.2Z"/></svg>`,
+    star: `<svg class="fc27e-ico fc27e-ico-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true"><path d="m8 2.2 1.8 3.6 4 .6-2.9 2.8.7 4L8 11.3l-3.6 1.9.7-4-2.9-2.8 4-.6L8 2.2Z"/></svg>`,
+    repeat: `<svg class="fc27e-ico fc27e-ico-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.5 2.8 13.5 4.8l-2 2"/><path d="M3 7.5V6.2a1.4 1.4 0 0 1 1.4-1.4h9.1"/><path d="M4.5 13.2 2.5 11.2l2-2"/><path d="M13 8.5v1.3a1.4 1.4 0 0 1-1.4 1.4H2.5"/></svg>`,
+    eyeOff: `<svg class="fc27e-ico fc27e-ico-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 2.5 13.5 13.5"/><path d="M6.4 6.5a2.2 2.2 0 0 0 3.1 3.1"/><path d="M3.2 5.4A7.6 7.6 0 0 0 1.8 8c1.1 2.2 3.4 3.8 6.2 3.8 1.2 0 2.3-.3 3.2-.8"/><path d="M6.5 4.4A6.7 6.7 0 0 1 8 4.2c2.8 0 5.1 1.6 6.2 3.8a7.4 7.4 0 0 1-1.3 1.9"/></svg>`,
+    eye: `<svg class="fc27e-ico fc27e-ico-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1.8 8C2.9 5.8 5.2 4.2 8 4.2s5.1 1.6 6.2 3.8c-1.1 2.2-3.4 3.8-6.2 3.8S2.9 10.2 1.8 8Z"/><circle cx="8" cy="8" r="2"/></svg>`
+  };
   var SETTINGS_LS_KEY = "fc27_enhancer_settings_v1";
   var DEFAULT_AUTO_REFRESH_TIMINGS = {
     sbcSubmitMs: 1200,
@@ -9730,8 +9759,9 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
       }
     }
     /**
-     * Idempotently mounts or removes the FUT.to-style native left navigation item inside EA's `.ut-tab-bar`.
-     * When mounted, the floating FAB automatically shrinks into a subtle backup pill.
+     * Idempotently mounts or removes the EA-native left navigation item inside `.ut-tab-bar`.
+     * When mounted, the floating FAB shrinks to backup mode and automatically hides when
+     * `hideFabWhenNativeNav` is enabled so no floating corner widget clutters the screen.
      */
     syncNativeNav() {
       if (typeof document === "undefined" || !this.mounted) return;
@@ -9739,7 +9769,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
       if (!this.deps.settings.enableNativeNav || !tabBar) {
         document.querySelectorAll(".fc27e-nav-btn").forEach((el) => el.remove());
         this.nativeNavBtn = null;
-        this.fab?.classList.remove("is-backup");
+        this.fab?.classList.remove("is-backup", "is-hidden-native");
         if (this.isNativeWorkspaceMode) {
           this.isNativeWorkspaceMode = false;
           this.drawer?.classList.remove("is-native-workspace");
@@ -9752,8 +9782,8 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
         navBtn.type = "button";
         navBtn.className = "ut-tab-bar-item fc27e-nav-btn";
         navBtn.dataset.el = "fc27e-native-nav";
-        navBtn.title = "FC 27 Companion Enhancer\uFF08FUT.to \u539F\u751F\u5DE5\u4F5C\u53F0\uFF09";
-        navBtn.innerHTML = `<span class="fc27e-nav-icon">\u26A1<span class="fc27e-nav-dot"></span></span><span>FC27</span>`;
+        navBtn.title = "FC 27 Companion Enhancer\uFF08\u539F\u751F\u5168\u9801\u5DE5\u4F5C\u53F0\uFF09";
+        navBtn.innerHTML = `<span class="fc27e-nav-icon">${UI_ICONS.navLogo}<span class="fc27e-nav-dot"></span></span><span>FC27</span>`;
         navBtn.addEventListener("click", (e) => {
           e.preventDefault();
           e.stopPropagation();
@@ -9768,12 +9798,152 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
       this.nativeNavBtn = navBtn;
       navBtn.classList.toggle("is-active", this.isOpen && this.isNativeWorkspaceMode);
       this.fab?.classList.add("is-backup");
+      this.fab?.classList.toggle("is-hidden-native", Boolean(this.deps.settings.hideFabWhenNativeNav));
       if (this.drawer) {
         const rect = tabBar.getBoundingClientRect?.();
         const offset = rect && rect.width >= 48 && rect.width <= 160 ? Math.round(rect.width) : 76;
         this.drawer.style.setProperty("--fc27e-nav-offset", `${offset}px`);
       }
       this.applyConnectionStatusDom();
+    }
+    /**
+     * Idempotently mounts compact EA-styled SBC action controls directly inside EA's native top
+     * navigation header bar (`.ut-navigation-bar-view`) while on an SBC squad/challenge screen,
+     * and removes them cleanly on non-SBC views so other EA screens stay untouched.
+     */
+    async syncNativeHeaderSbcActions() {
+      if (typeof document === "undefined" || !this.mounted) return;
+      if (!this.deps.settings.enableHeaderSbcActions) {
+        document.querySelectorAll(".fc27e-header-sbc-actions").forEach((el) => el.remove());
+        return;
+      }
+      const navBars = Array.from(
+        document.querySelectorAll(".ut-navigation-bar-view")
+      );
+      if (navBars.length === 0) return;
+      const isOnSbcScreen = Boolean(
+        document.querySelector(
+          '.ut-sbc-squad-split-view, .ut-sbc-challenge-requirements-view, .ut-one-click-sbc-work-area-view, .fc27e-inline-sbc-bar, [data-fc27e-sbc-screen="1"]'
+        )
+      );
+      if (!isOnSbcScreen) {
+        document.querySelectorAll(".fc27e-header-sbc-actions").forEach((el) => el.remove());
+        return;
+      }
+      const targetNavBar = navBars.find((el) => {
+        if (el.closest?.("#fc27e-drawer")) return false;
+        const st = typeof getComputedStyle === "function" ? getComputedStyle(el) : null;
+        return !st || st.display !== "none" && st.visibility !== "hidden";
+      }) ?? navBars.find((el) => !el.closest?.("#fc27e-drawer"));
+      if (!targetNavBar) return;
+      document.querySelectorAll(".fc27e-header-sbc-actions").forEach((el) => {
+        if (el.parentElement !== targetNavBar) el.remove();
+      });
+      let strip = targetNavBar.querySelector(":scope > .fc27e-header-sbc-actions");
+      if (!strip) {
+        strip = document.createElement("div");
+        strip.className = "fc27e-header-sbc-actions";
+        strip.innerHTML = `
+        <button type="button" class="fc27e-hdr-btn is-primary" data-hdr-act="solve" title="\u667A\u80FD\u4E00\u9375\u6C42\u89E3\u4E26\u586B\u5165\u9663\u5BB9 (Alt+S)">${UI_ICONS.bolt}<span>\u4E00\u9375\u586B\u9663</span></button>
+        <button type="button" class="fc27e-hdr-btn" data-hdr-act="dups" title="\u53EA\u4F7F\u7528\u91CD\u8907\u5361\uFF0FSBC \u5009\u5EAB\u586B\u5165">${UI_ICONS.layers}<span>\u91CD\u8907\u5361</span></button>
+        <button type="button" class="fc27e-hdr-btn" data-hdr-act="tpl" title="\u5957\u7528\u5DF2\u7D81\u5B9A\u6216\u5E38\u7528\u6A21\u677F (Alt+T)">${UI_ICONS.doc}<span data-hdr-el="tpl-label">\u6A21\u677F</span></button>
+        <button type="button" class="fc27e-hdr-btn is-success" data-hdr-act="return-tl" style="display:none;" title="\u5C07\u525B\u63D0\u4EA4 SBC \u91CB\u653E\u5605\u8F49\u6703\u540D\u55AE\u540C\u5361\u9001\u8FD4\u7403\u6703">${UI_ICONS.inbox}<span data-hdr-el="return-tl-label">\u9001\u8FD4TL</span></button>
+        <span class="fc27e-hdr-divider" aria-hidden="true"></span>
+        <button type="button" class="fc27e-hdr-btn is-icon-only" data-hdr-act="clear" title="\u6E05\u7A7A\u76EE\u524D SBC \u9663\u5BB9" aria-label="\u6E05\u7A7A\u9663\u5BB9">${UI_ICONS.trash}</button>
+        <button type="button" class="fc27e-hdr-btn is-icon-only" data-hdr-act="open" title="\u6253\u958B FC 27 \u5DE5\u5177\u9762\u677F (Alt+P)" aria-label="\u6253\u958B\u5DE5\u5177\u9762\u677F">${UI_ICONS.sliders}</button>
+      `;
+        for (const evName of ["mousedown", "pointerdown", "click"]) {
+          strip.addEventListener(evName, (e) => e.stopPropagation());
+        }
+        strip.querySelector('[data-hdr-act="solve"]')?.addEventListener("click", () => {
+          void this.handleSolveCurrent("complete");
+        });
+        strip.querySelector('[data-hdr-act="dups"]')?.addEventListener("click", () => {
+          void this.handleSolveCurrent("duplicates_only");
+        });
+        strip.querySelector('[data-hdr-act="tpl"]')?.addEventListener("click", async () => {
+          const challenge2 = await this.deps.bridge.getCurrentChallenge();
+          const bound = challenge2 ? this.deps.templateStore.getBoundTemplate(challenge2) : null;
+          if (bound) {
+            await this.handleApplyTemplate(bound);
+          } else {
+            this.openDrawer("templates");
+          }
+        });
+        strip.querySelector('[data-hdr-act="return-tl"]')?.addEventListener("click", () => {
+          void this.handleReturnUnblockedTransferToClub();
+        });
+        strip.querySelector('[data-hdr-act="clear"]')?.addEventListener("click", () => {
+          void this.handleClearCurrent();
+        });
+        strip.querySelector('[data-hdr-act="open"]')?.addEventListener("click", () => {
+          this.openDrawer("sbc");
+        });
+        targetNavBar.appendChild(strip);
+      }
+      const challenge = await this.deps.bridge.getCurrentChallenge();
+      const boundTpl = challenge ? this.deps.templateStore.getBoundTemplate(challenge) : null;
+      const tplBtn = strip.querySelector('[data-hdr-act="tpl"]');
+      const tplLabel = strip.querySelector('[data-hdr-el="tpl-label"]');
+      if (tplBtn && tplLabel) {
+        if (boundTpl) {
+          const shortName = boundTpl.name.length > 9 ? `${boundTpl.name.slice(0, 9)}\u2026` : boundTpl.name;
+          tplLabel.textContent = shortName;
+          tplBtn.title = `\u5DF2\u7D81\u5B9A\u6A21\u677F\u300C${boundTpl.name}\u300D\u2014 \u9EDE\u64CA\u6216 Alt+T \u7ACB\u5373\u5957\u7528`;
+          tplBtn.dataset.boundTplId = boundTpl.id;
+        } else {
+          tplLabel.textContent = "\u6A21\u677F";
+          tplBtn.title = "\u6253\u958B\u689D\u4EF6\u6A21\u677F\uFF08\u6216 Alt+T \u5957\u7528\uFF09";
+          delete tplBtn.dataset.boundTplId;
+        }
+      }
+      const returnTlBtn = strip.querySelector('[data-hdr-act="return-tl"]');
+      const returnTlLabel = strip.querySelector('[data-hdr-el="return-tl-label"]');
+      if (returnTlBtn && returnTlLabel) {
+        const pendingCount = this.pendingReturnTlDefIds.size;
+        if (pendingCount > 0) {
+          returnTlBtn.style.display = "";
+          returnTlLabel.textContent = `\u9001\u8FD4TL (${pendingCount})`;
+          returnTlBtn.disabled = this.busy;
+        } else {
+          returnTlBtn.style.display = "none";
+        }
+      }
+      const solveBtn = strip.querySelector('[data-hdr-act="solve"]');
+      const dupsBtn = strip.querySelector('[data-hdr-act="dups"]');
+      if (solveBtn) solveBtn.disabled = this.busy;
+      if (dupsBtn) dupsBtn.disabled = this.busy;
+    }
+    /**
+     * Appends a subtle native inline decimal rating suffix directly beside EA's SBC pitch Rating value.
+     */
+    syncNativePitchDecimal(dec) {
+      if (typeof document === "undefined") return;
+      const ratingHosts = Array.from(
+        document.querySelectorAll(
+          ".ut-sbc-challenge-requirements-view .rating, .ut-sbc-challenge-requirements-view .squad-rating, .ut-squad-pitch-view .rating-value, [data-fc27e-pitch-rating]"
+        )
+      );
+      if (ratingHosts.length === 0) return;
+      for (const host of ratingHosts) {
+        if (host.closest?.("#fc27e-drawer") || host.closest?.(".fc27e-inline-sbc-bar")) continue;
+        let pill = host.querySelector(":scope > .fc27e-pitch-decimal");
+        if (!dec || dec.filledCount === 0) {
+          pill?.remove();
+          continue;
+        }
+        if (!pill) {
+          pill = document.createElement("span");
+          pill.className = "fc27e-pitch-decimal";
+          pill.dataset.el = "pitch-decimal";
+          host.appendChild(pill);
+        }
+        const decStr = dec.decimalRating.toFixed(2);
+        const gapHtml = dec.pointsToNext > 0 && dec.nextRating <= 99 ? `<small>+${dec.pointsToNext}\u2192${dec.nextRating}</small>` : "";
+        pill.innerHTML = `${decStr}${gapHtml ? ` ${gapHtml}` : ""}`;
+        pill.title = `EA \u5B98\u65B9\u7CBE\u78BA\u9663\u5BB9\u8A55\u5206\uFF1A${dec.integerRating}\uFF08\u5C0F\u6578 ${decStr} \xB7 \u5DF2\u653E ${dec.filledCount}/11 \u4EBA${dec.pointsToNext > 0 && dec.nextRating <= 99 ? ` \xB7 \u518D\u52A0 ${dec.pointsToNext} \u8A55\u5206\u9EDE\u5347\u81F3 ${dec.nextRating}` : ""}\uFF09`;
+        pill.dataset.decimalRating = decStr;
+      }
     }
     setAutoRefreshTimings(timings) {
       this.autoRefreshTimings = { ...this.autoRefreshTimings, ...timings };
@@ -9802,7 +9972,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
       const fab = document.createElement("button");
       fab.id = "fc27e-fab";
       fab.type = "button";
-      fab.innerHTML = `<span class="fc27e-fab-dot"></span><span class="fc27e-fab-label">\u26A1 FC27</span>`;
+      fab.innerHTML = `<span class="fc27e-fab-dot"></span>${UI_ICONS.brandMark}<span class="fc27e-fab-label">FC27</span>`;
       this.attachDragAndClick(fab);
       document.body.appendChild(fab);
       this.fab = fab;
@@ -9814,6 +9984,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
       document.body.appendChild(drawer);
       this.drawer = drawer;
       this.syncNativeNav();
+      void this.syncNativeHeaderSbcActions();
       this.nativeNavClickHandler = (e) => {
         if (!this.isOpen || !this.isNativeWorkspaceMode) return;
         const target = e.target;
@@ -9869,6 +10040,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
       });
       this.unsubscribeTemplates = this.deps.templateStore.onChange(() => {
         void this.syncInlineSBCBarDom();
+        void this.syncNativeHeaderSbcActions();
       });
       this.keyHandler = (e) => {
         if (!this.deps.settings.enableKeyboardShortcuts) return;
@@ -9925,6 +10097,8 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
       document.getElementById("fc27e-fab")?.remove();
       document.getElementById("fc27e-drawer")?.remove();
       document.querySelectorAll(".fc27e-nav-btn").forEach((el) => el.remove());
+      document.querySelectorAll(".fc27e-header-sbc-actions").forEach((el) => el.remove());
+      document.querySelectorAll(".fc27e-pitch-decimal").forEach((el) => el.remove());
       document.querySelectorAll(".fc27e-toast").forEach((el) => el.remove());
       document.querySelectorAll(".fc27e-inline-sbc-bar").forEach((el) => el.remove());
       document.querySelectorAll(".fc27e-inline-pack-bar").forEach((el) => el.remove());
@@ -10888,12 +11062,12 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
       bar.className = "fc27e-sbc-hub-toolbar";
       bar.style.order = "-9999";
       bar.innerHTML = `
-      <input type="search" class="fc27e-hub-search" data-hub="search" placeholder="\u{1F50D} \u641C\u5C0B SBC \u540D\u7A31 / \u734E\u52F5..." />
-      <button type="button" class="fc27e-hub-chip" data-hub-toggle="onlyFavorites">\u2B50 \u6536\u85CF</button>
-      <button type="button" class="fc27e-hub-chip" data-hub-toggle="onlyRepeatable">\u267B\uFE0F \u53EF\u91CD\u8907</button>
-      <button type="button" class="fc27e-hub-chip" data-hub-toggle="onlyHighCommunity">\u{1F44D} \u597D\u8A55 \u226575%</button>
-      <button type="button" class="fc27e-hub-chip" data-hub-toggle="onlyWorthDoing">\u{1F525} \u5FC5\u505A/\u503C\u5F97</button>
-      <button type="button" class="fc27e-hub-chip" data-hub-toggle="showHidden">\u{1F648} \u5DF2\u96B1\u85CF</button>
+      <input type="search" class="fc27e-hub-search" data-hub="search" placeholder="\u641C\u5C0B SBC \u540D\u7A31 / \u734E\u52F5..." />
+      <button type="button" class="fc27e-hub-chip" data-hub-toggle="onlyFavorites">${UI_ICONS.star}<span>\u6536\u85CF</span></button>
+      <button type="button" class="fc27e-hub-chip" data-hub-toggle="onlyRepeatable">${UI_ICONS.repeat}<span>\u53EF\u91CD\u8907</span></button>
+      <button type="button" class="fc27e-hub-chip" data-hub-toggle="onlyHighCommunity"><span>\u597D\u8A55 \u226575%</span></button>
+      <button type="button" class="fc27e-hub-chip" data-hub-toggle="onlyWorthDoing"><span>\u5FC5\u505A / \u503C\u5F97</span></button>
+      <button type="button" class="fc27e-hub-chip" data-hub-toggle="showHidden">${UI_ICONS.eyeOff}<span>\u5DF2\u96B1\u85CF</span></button>
       <select class="fc27e-hub-sort" data-hub="sort" aria-label="SBC \u6392\u5E8F">
         <option value="default">\u6392\u5E8F\uFF1A\u9810\u8A2D\uFF08\u6536\u85CF\u7F6E\u9802\uFF09</option>
         <option value="community_desc">\u6392\u5E8F\uFF1A\u793E\u7FA4\u597D\u8A55\u9AD8\u2192\u4F4E</option>
@@ -10901,9 +11075,9 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
         <option value="cost_asc">\u6392\u5E8F\uFF1A\u9810\u4F30\u6210\u672C\u4F4E\u2192\u9AD8</option>
         <option value="name_asc">\u6392\u5E8F\uFF1A\u540D\u7A31 A\u2192Z</option>
       </select>
-      <button type="button" class="fc27e-btn fc27e-btn-sm" data-hub="unhide-all" style="display:none;">\u{1F441} \u5168\u90E8\u9084\u539F</button>
+      <button type="button" class="fc27e-btn fc27e-btn-sm" data-hub="unhide-all" style="display:none;">${UI_ICONS.eye}<span>\u5168\u90E8\u9084\u539F</span></button>
       ${this.renderSoftbanPillHtml()}
-      <span style="margin-left:auto;color:#94a3b8;font-size:10px;" data-hub="count"></span>
+      <span style="margin-left:auto;color:var(--fc-text-2);font-size:10px;" data-hub="count"></span>
     `;
       for (const evName of ["mousedown", "pointerdown", "click", "keydown"]) {
         bar.addEventListener(evName, (e) => e.stopPropagation());
@@ -10927,7 +11101,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
         const restored = this.sbcHubPrefs.unhideAll();
         if (restored > 0) {
           this.redecorateVisibleCards();
-          this.showToast(`\u{1F441} \u5DF2\u9084\u539F ${restored} \u500B\u5DF2\u96B1\u85CF SBC`, "info");
+          this.showToast(`\u5DF2\u9084\u539F ${restored} \u500B\u5DF2\u96B1\u85CF SBC`, "info");
         }
       });
       containerEl.prepend(bar);
@@ -10946,14 +11120,14 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
         const toggleLabels = {
           onlyFavorites: {
             active: f.onlyFavorites,
-            text: counts.favoriteCount > 0 ? `\u2B50 \u6536\u85CF (${counts.favoriteCount})` : "\u2B50 \u6536\u85CF"
+            html: `${UI_ICONS.star}<span>${counts.favoriteCount > 0 ? `\u6536\u85CF (${counts.favoriteCount})` : "\u6536\u85CF"}</span>`
           },
-          onlyRepeatable: { active: f.onlyRepeatable, text: "\u267B\uFE0F \u53EF\u91CD\u8907" },
-          onlyHighCommunity: { active: f.onlyHighCommunity, text: "\u{1F44D} \u597D\u8A55 \u226575%" },
-          onlyWorthDoing: { active: f.onlyWorthDoing, text: "\u{1F525} \u5FC5\u505A/\u503C\u5F97" },
+          onlyRepeatable: { active: f.onlyRepeatable, html: `${UI_ICONS.repeat}<span>\u53EF\u91CD\u8907</span>` },
+          onlyHighCommunity: { active: f.onlyHighCommunity, html: "<span>\u597D\u8A55 \u226575%</span>" },
+          onlyWorthDoing: { active: f.onlyWorthDoing, html: "<span>\u5FC5\u505A / \u503C\u5F97</span>" },
           showHidden: {
             active: f.showHidden,
-            text: counts.hiddenCount > 0 ? `\u{1F648} \u5DF2\u96B1\u85CF (${counts.hiddenCount})` : "\u{1F648} \u5DF2\u96B1\u85CF"
+            html: `${UI_ICONS.eyeOff}<span>${counts.hiddenCount > 0 ? `\u5DF2\u96B1\u85CF (${counts.hiddenCount})` : "\u5DF2\u96B1\u85CF"}</span>`
           }
         };
         bar.querySelectorAll("[data-hub-toggle]").forEach((btn) => {
@@ -10961,7 +11135,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
           const info = toggleLabels[key];
           if (!info) return;
           btn.classList.toggle("is-active", info.active);
-          btn.textContent = info.text;
+          btn.innerHTML = info.html;
         });
         const sortEl = bar.querySelector('[data-hub="sort"]');
         if (sortEl && sortEl.value !== f.sortBy) {
@@ -11069,14 +11243,14 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
     formatDecimalPillContent(dec) {
       if (!dec || dec.filledCount === 0) {
         return {
-          html: "\u{1F4CA} OVR \u2014",
+          html: "OVR \u2014",
           title: "\u7CBE\u78BA\u5C0F\u6578\u9663\u5BB9\u8A55\u5206\uFF08\u586B\u5165\u7403\u54E1\u5F8C\u5373\u6642\u8A08\u7B97\uFF09"
         };
       }
       const decStr = dec.decimalRating.toFixed(2);
       const gapHtml = dec.pointsToNext > 0 && dec.nextRating <= 99 ? ` <small>\xB7 \u5DEE ${dec.pointsToNext} \u5206\u5347 ${dec.nextRating}</small>` : "";
       return {
-        html: `\u{1F4CA} ${decStr}${gapHtml}`,
+        html: `OVR ${decStr}${gapHtml}`,
         title: `EA \u5B98\u65B9\u7CBE\u78BA\u9663\u5BB9\u8A55\u5206\uFF1A${dec.integerRating}\uFF08\u5C0F\u6578 ${decStr} \xB7 \u5DF2\u653E ${dec.filledCount}/11 \u4EBA${dec.pointsToNext > 0 && dec.nextRating <= 99 ? ` \xB7 \u518D\u52A0 ${dec.pointsToNext} \u8A55\u5206\u9EDE\u5347\u81F3 ${dec.nextRating}` : ""}\uFF09`
       };
     }
@@ -11091,6 +11265,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
         el.dataset.decimalRating = this.liveDecimalRating ? this.liveDecimalRating.decimalRating.toFixed(2) : "";
         el.dataset.pointsToNext = this.liveDecimalRating ? String(this.liveDecimalRating.pointsToNext) : "";
       });
+      this.syncNativePitchDecimal(this.liveDecimalRating);
     }
     async handleApplyBoundOrDefaultTemplate() {
       const challenge = await this.deps.bridge.getCurrentChallenge();
@@ -11112,12 +11287,14 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
     async syncInlineSBCBarDom() {
       if (typeof document === "undefined") return;
       const bars = Array.from(document.querySelectorAll(".fc27e-inline-sbc-bar"));
+      void this.syncNativeHeaderSbcActions();
       if (bars.length === 0) return;
       const challenge = await this.deps.bridge.getCurrentChallenge();
       const boundTpl = challenge ? this.deps.templateStore.getBoundTemplate(challenge) : null;
       const allTemplates = this.deps.templateStore.getAll();
       const effectiveDec = challenge?.kind === "streamlined" ? null : this.liveDecimalRating ?? (this.lastTradResult && this.solvedChallengeId === challenge?.id ? calcSquadRatingDecimal(this.lastTradResult.squad.map((p) => p?.rating ?? 0)) : null);
       const decFmt = this.formatDecimalPillContent(effectiveDec);
+      this.syncNativePitchDecimal(effectiveDec);
       let verdictBadgeHtml = "";
       let verdictClass = "fc27e-verdict-pill";
       let verdictTitle = "";
@@ -11181,12 +11358,12 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
         if (tplBtn) {
           if (boundTpl) {
             const shortName = boundTpl.name.length > 12 ? `${boundTpl.name.slice(0, 12)}\u2026` : boundTpl.name;
-            tplBtn.textContent = `\u{1F4CB} ${shortName}`;
+            tplBtn.innerHTML = `${UI_ICONS.doc}<span>${this.escapeHtml(shortName)}</span>`;
             tplBtn.title = `\u5DF2\u7D81\u5B9A\u6A21\u677F\u300C${boundTpl.name}\u300D${boundTpl.recipeText ? ` (${boundTpl.recipeText})` : ""} \u2014 \u9EDE\u64CA\u6216 Alt+T \u7ACB\u5373\u5957\u7528`;
             tplBtn.dataset.boundTplId = boundTpl.id;
           } else {
-            tplBtn.textContent = "\u{1F4CB} \u5957\u7528\u6A21\u677F";
-            tplBtn.title = "\u6253\u958B\u6A21\u677F\u9801\uFF08\u6309 \u{1F4CC} \u53EF\u70BA\u5462\u500B SBC \u7D81\u5B9A\u5C08\u5C6C\u6A21\u677F\uFF0CAlt+T \u4E00\u9375\u5957\u7528\uFF09";
+            tplBtn.innerHTML = `${UI_ICONS.doc}<span>\u5957\u7528\u6A21\u677F</span>`;
+            tplBtn.title = "\u6253\u958B\u6A21\u677F\u9801\uFF08\u6309\u7D81\u5B9A\u5716\u793A\u53EF\u70BA\u5462\u500B SBC \u7D81\u5B9A\u5C08\u5C6C\u6A21\u677F\uFF0CAlt+T \u4E00\u9375\u5957\u7528\uFF09";
             delete tplBtn.dataset.boundTplId;
           }
         }
@@ -11195,7 +11372,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
           if (this.inlineBindOpen && challenge) {
             bindRow.style.display = "";
             bindRow.innerHTML = `
-            <span>\u{1F4CC} \u7D81\u5B9A\u6A21\u677F\u5230\u6B64 SBC\uFF1A</span>
+            <span>\u7D81\u5B9A\u6A21\u677F\u5230\u6B64 SBC\uFF1A</span>
             <select class="fc27e-hub-sort" data-act="bind-select" style="flex:1;min-width:140px;">
               <option value="">\uFF08\u672A\u7D81\u5B9A\uFF09</option>
               ${allTemplates.map(
@@ -11212,7 +11389,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
           const pendingCount = this.pendingReturnTlDefIds.size;
           if (pendingCount > 0) {
             returnTlBtn.style.display = "";
-            returnTlBtn.textContent = `\u{1F4E5} \u8F49\u6703\u540C\u5361\u9001\u8FD4\u7403\u6703 (${pendingCount})`;
+            returnTlBtn.innerHTML = `${UI_ICONS.inbox}<span>\u8F49\u6703\u540C\u5361\u9001\u8FD4\u7403\u6703 (${pendingCount})</span>`;
             returnTlBtn.disabled = this.busy;
           } else {
             returnTlBtn.style.display = "none";
@@ -11246,7 +11423,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
       bar.innerHTML = `
       <div class="fc27e-inline-sbc-top">
         <div class="fc27e-inline-sbc-meta">
-          <span class="fc27e-decimal-pill" data-el="decimal-pill">\u{1F4CA} OVR \u2014</span>
+          <span class="fc27e-decimal-pill" data-el="decimal-pill">OVR \u2014</span>
           <span class="fc27e-verdict-pill" data-el="inline-verdict" style="display:none;"></span>
         </div>
         <div class="fc27e-inline-sbc-meta">
@@ -11255,13 +11432,13 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
         </div>
       </div>
       <div class="fc27e-inline-sbc-actions">
-        <button type="button" class="fc27e-btn fc27e-btn-primary fc27e-btn-sm" data-act="solve">\u26A1 \u667A\u80FD\u4E00\u9375\u586B\u9663</button>
-        <button type="button" class="fc27e-btn fc27e-btn-sm" data-act="dups">\u{1F4A7} \u53EA\u4EA4\u91CD\u8907\u5361</button>
-        <button type="button" class="fc27e-btn fc27e-btn-sm" data-act="tpl">\u{1F4CB} \u5957\u7528\u6A21\u677F</button>
-        <button type="button" class="fc27e-btn fc27e-btn-sm" data-act="bind-toggle" title="\u7D81\u5B9A\u5E38\u7528\u6A21\u677F\u5230\u5462\u500B SBC\uFF08\u4E4B\u5F8C\u4E00\u6309\u6216 Alt+T \u5373\u7528\uFF09">\u{1F4CC}</button>
-        <button type="button" class="fc27e-btn fc27e-btn-success fc27e-btn-sm" data-act="return-tl" style="display:none;" title="\u5C07\u525B\u624D\u63D0\u4EA4 SBC \u6240\u91CB\u653E\u5605\u8F49\u6703\u540D\u55AE\u540C\u5361\u9001\u8FD4\u7403\u6703">\u{1F4E5} \u8F49\u6703\u540C\u5361\u9001\u8FD4\u7403\u6703</button>
-        <button type="button" class="fc27e-btn fc27e-btn-sm" data-act="clear" title="\u6E05\u7A7A\u76EE\u524D\u9663\u5BB9">\u{1F9F9}</button>
-        <button type="button" class="fc27e-btn fc27e-btn-sm" data-act="open">\u2699\uFE0F \u5DE5\u5177\u7BB1</button>
+        <button type="button" class="fc27e-btn fc27e-btn-primary fc27e-btn-sm" data-act="solve">${UI_ICONS.bolt}<span>\u667A\u80FD\u4E00\u9375\u586B\u9663</span></button>
+        <button type="button" class="fc27e-btn fc27e-btn-sm" data-act="dups">${UI_ICONS.layers}<span>\u53EA\u4EA4\u91CD\u8907\u5361</span></button>
+        <button type="button" class="fc27e-btn fc27e-btn-sm" data-act="tpl">${UI_ICONS.doc}<span>\u5957\u7528\u6A21\u677F</span></button>
+        <button type="button" class="fc27e-btn fc27e-btn-sm" data-act="bind-toggle" title="\u7D81\u5B9A\u5E38\u7528\u6A21\u677F\u5230\u5462\u500B SBC\uFF08\u4E4B\u5F8C\u4E00\u6309\u6216 Alt+T \u5373\u7528\uFF09" aria-label="\u7D81\u5B9A\u6A21\u677F">${UI_ICONS.pin}</button>
+        <button type="button" class="fc27e-btn fc27e-btn-success fc27e-btn-sm" data-act="return-tl" style="display:none;" title="\u5C07\u525B\u624D\u63D0\u4EA4 SBC \u6240\u91CB\u653E\u5605\u8F49\u6703\u540D\u55AE\u540C\u5361\u9001\u8FD4\u7403\u6703">${UI_ICONS.inbox}<span>\u8F49\u6703\u540C\u5361\u9001\u8FD4\u7403\u6703</span></button>
+        <button type="button" class="fc27e-btn fc27e-btn-sm" data-act="clear" title="\u6E05\u7A7A\u76EE\u524D\u9663\u5BB9" aria-label="\u6E05\u7A7A\u9663\u5BB9">${UI_ICONS.trash}</button>
+        <button type="button" class="fc27e-btn fc27e-btn-sm" data-act="open">${UI_ICONS.sliders}<span>\u9762\u677F</span></button>
       </div>
       <div class="fc27e-inline-bind-row" data-el="inline-bind-row" style="display:none;"></div>
       <div class="fc27e-inline-plans" data-el="inline-plans" style="display:none;"></div>
@@ -11313,7 +11490,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
           this.showToast(`\u5DF2\u53D6\u6D88\u300C${challenge.name}\u300D\u5605\u6A21\u677F\u7D81\u5B9A`, "info");
         } else if (this.deps.templateStore.bindToChallenge(challenge, tplId)) {
           const tpl = this.deps.templateStore.getById(tplId);
-          this.showToast(`\u{1F4CC} \u5DF2\u5C07\u6A21\u677F\u300C${tpl?.name ?? tplId}\u300D\u7D81\u5B9A\u81F3\u300C${challenge.name}\u300D`, "success");
+          this.showToast(`\u5DF2\u5C07\u6A21\u677F\u300C${tpl?.name ?? tplId}\u300D\u7D81\u5B9A\u81F3\u300C${challenge.name}\u300D`, "success");
         }
         this.inlineBindOpen = false;
         void this.syncInlineSBCBarDom();
@@ -11335,11 +11512,11 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
         bar = document.createElement("div");
         bar.className = "fc27e-inline-pack-bar";
         bar.innerHTML = `
-        <span class="fc27e-inline-pack-meta" data-el="pack-bar-meta">\u{1F381} \u958B\u5305\uFF0F\u672A\u5206\u914D</span>
-        <button type="button" class="fc27e-btn fc27e-btn-success fc27e-btn-sm" data-act="smart-org" title="\u65B0\u5361\u5165\u7403\u6703\u3001\u4E0D\u53EF\u4EA4\u6613\u91CD\u8907\u5165 SBC \u5009\u5EAB\u3001\u53EF\u4EA4\u6613\u91CD\u8907\u5165\u8F49\u6703\u540D\u55AE\uFF08\u7D55\u4E0D Quick Sell\uFF09">\u{1F9F9} \u4E00\u9375\u5168\u6574\u7406</button>
-        <button type="button" class="fc27e-btn fc27e-btn-primary fc27e-btn-sm" data-act="dup-storage" title="\u53EA\u5C07\u4E0D\u53EF\u4EA4\u6613\u91CD\u8907\u5361\u6279\u91CF\u9001\u5165 SBC \u5009\u5EAB">\u{1F4E6} \u91CD\u8907\u5361\u5165\u5009\u5EAB</button>
-        <button type="button" class="fc27e-btn fc27e-btn-danger fc27e-btn-sm" data-act="abort">\u23F9 \u505C\u6B62</button>
-        <button type="button" class="fc27e-btn fc27e-btn-sm" data-act="open-pack" title="\u6253\u958B\u958B\u5305\u8207\u8A2D\u5B9A\u5206\u9801">\u2699\uFE0F \u5DE5\u5177\u7BB1</button>
+        <span class="fc27e-inline-pack-meta" data-el="pack-bar-meta">${UI_ICONS.pack}<span>\u958B\u5305\uFF0F\u672A\u5206\u914D</span></span>
+        <button type="button" class="fc27e-btn fc27e-btn-success fc27e-btn-sm" data-act="smart-org" title="\u65B0\u5361\u5165\u7403\u6703\u3001\u4E0D\u53EF\u4EA4\u6613\u91CD\u8907\u5165 SBC \u5009\u5EAB\u3001\u53EF\u4EA4\u6613\u91CD\u8907\u5165\u8F49\u6703\u540D\u55AE\uFF08\u7D55\u4E0D Quick Sell\uFF09">${UI_ICONS.check}<span>\u4E00\u9375\u5168\u6574\u7406</span></button>
+        <button type="button" class="fc27e-btn fc27e-btn-primary fc27e-btn-sm" data-act="dup-storage" title="\u53EA\u5C07\u4E0D\u53EF\u4EA4\u6613\u91CD\u8907\u5361\u6279\u91CF\u9001\u5165 SBC \u5009\u5EAB">${UI_ICONS.inbox}<span>\u91CD\u8907\u5361\u5165\u5009\u5EAB</span></button>
+        <button type="button" class="fc27e-btn fc27e-btn-danger fc27e-btn-sm" data-act="abort">${UI_ICONS.stop}<span>\u505C\u6B62</span></button>
+        <button type="button" class="fc27e-btn fc27e-btn-sm" data-act="open-pack" title="\u6253\u958B\u958B\u5305\u8207\u8A2D\u5B9A\u5206\u9801">${UI_ICONS.sliders}<span>\u9762\u677F</span></button>
         <span class="fc27e-inline-status"></span>
       `;
         const blockParentGestures = (e) => {
@@ -11361,14 +11538,14 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
       const metaEl = bar.querySelector('[data-el="pack-bar-meta"]');
       if (metaEl) {
         if (typeof stats?.totalCount === "number" && stats.totalCount > 0) {
-          metaEl.textContent = typeof stats.duplicateCount === "number" ? `\u{1F381} \u958B\u5305\u7D50\u679C\uFF1A${stats.totalCount} \u5F35\uFF08\u91CD\u8907 ${stats.duplicateCount}\uFF09` : `\u{1F381} \u958B\u5305\u7D50\u679C\uFF1A${stats.totalCount} \u5F35`;
+          metaEl.innerHTML = typeof stats.duplicateCount === "number" ? `${UI_ICONS.pack}<span>\u958B\u5305\u7D50\u679C\uFF1A${stats.totalCount} \u5F35\uFF08\u91CD\u8907 ${stats.duplicateCount}\uFF09</span>` : `${UI_ICONS.pack}<span>\u958B\u5305\u7D50\u679C\uFF1A${stats.totalCount} \u5F35</span>`;
         } else {
-          metaEl.textContent = "\u{1F381} \u958B\u5305\uFF0F\u672A\u5206\u914D\u4E00\u9375\u8655\u7406";
+          metaEl.innerHTML = `${UI_ICONS.pack}<span>\u958B\u5305\uFF0F\u672A\u5206\u914D\u4E00\u9375\u8655\u7406</span>`;
         }
       }
       const dupBtn = bar.querySelector('[data-act="dup-storage"]');
       if (dupBtn) {
-        dupBtn.textContent = typeof stats?.duplicateCount === "number" && stats.duplicateCount > 0 ? `\u{1F4E6} \u91CD\u8907\u5361\u5165\u5009\u5EAB (${stats.duplicateCount})` : "\u{1F4E6} \u91CD\u8907\u5361\u5165\u5009\u5EAB";
+        dupBtn.innerHTML = typeof stats?.duplicateCount === "number" && stats.duplicateCount > 0 ? `${UI_ICONS.inbox}<span>\u91CD\u8907\u5361\u5165\u5009\u5EAB (${stats.duplicateCount})</span>` : `${UI_ICONS.inbox}<span>\u91CD\u8907\u5361\u5165\u5009\u5EAB</span>`;
       }
       this.syncLiveStatusDom();
     }
@@ -12346,13 +12523,15 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
       this.drawer.innerHTML = `
       <div class="fc27e-drawer-header">
         <div class="fc27e-brand">
-          <span>\u26A1 FC27 Enhancer</span>
+          <button type="button" class="fc27e-ws-back" data-action="close" title="\u8FD4\u56DE EA \u4E3B\u756B\u9762" aria-label="\u8FD4\u56DE">${UI_ICONS.backChevron}</button>
+          ${UI_ICONS.brandMark}
+          <span>FC27 Enhancer</span>
           <span class="fc27e-version-tag" data-el="plugin-version">v${PLUGIN_VERSION}</span>
           <span class="fc27e-mode-badge ${status !== "live" ? "is-mock" : ""}">${modeLabel}</span>
         </div>
         <div class="fc27e-row">
-          <button type="button" class="fc27e-btn fc27e-btn-sm" data-action="reload" title="\u71B1\u91CD\u8F09\u63D2\u4EF6">\u21BB \u91CD\u8F09</button>
-          <button type="button" class="fc27e-btn fc27e-btn-sm" data-action="close" aria-label="\u95DC\u9589">\u2715</button>
+          <button type="button" class="fc27e-btn fc27e-btn-sm" data-action="reload" title="\u71B1\u91CD\u8F09\u63D2\u4EF6">${UI_ICONS.refresh}<span>\u91CD\u8F09</span></button>
+          <button type="button" class="fc27e-btn fc27e-btn-sm" data-action="close" aria-label="\u95DC\u9589">${UI_ICONS.close}</button>
         </div>
       </div>
       <div class="fc27e-tabs">
@@ -12364,8 +12543,10 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
       <div class="fc27e-drawer-body"></div>
     `;
       this.syncLiveStatusDom();
-      this.drawer.querySelector('[data-action="close"]')?.addEventListener("click", () => {
-        this.closeDrawer();
+      this.drawer.querySelectorAll('[data-action="close"]').forEach((btn) => {
+        btn.addEventListener("click", () => {
+          this.closeDrawer();
+        });
       });
       this.drawer.querySelector('[data-action="reload"]')?.addEventListener("click", () => {
         this.deps.onHotReload?.();
@@ -12411,7 +12592,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
         body.innerHTML = `${selectorHtml}
         <div class="fc27e-card">
           <div class="fc27e-card-title">\u5C1A\u672A\u5075\u6E2C\u5230 SBC \u6311\u6230</div>
-          <p style="margin:0;color:#94a3b8;">\u8ACB\u5148\u55BA FC 27 Web App \u6253\u958B\u4EFB\u4F55\u50B3\u7D71\u6216 Streamlined SBC \u756B\u9762\uFF0C\u518D\u6309\u300C\u667A\u80FD\u4E00\u9375\u586B\u9663\u300D\u3002</p>
+          <p style="margin:0;color:var(--fc-text-2);">\u8ACB\u5148\u55BA FC 27 Web App \u6253\u958B\u4EFB\u4F55\u50B3\u7D71\u6216 Streamlined SBC \u756B\u9762\uFF0C\u518D\u6309\u300C\u667A\u80FD\u4E00\u9375\u586B\u9663\u300D\u3002</p>
         </div>`;
         return;
       }
@@ -12454,7 +12635,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
           )}</div>`;
           cashLblHtml = `<div class="fc27e-stat-lbl">\u4F60\u5BE6\u4ED8 (${assessment.untradeableCoveragePct ?? 0}% UT)</div>`;
         } else {
-          cashValHtml = `<div class="fc27e-stat-val" data-el="verdict-cash" style="font-size:12px;color:#94a3b8;">\u5F85\u6C42\u89E3</div>`;
+          cashValHtml = `<div class="fc27e-stat-val" data-el="verdict-cash" style="font-size:12px;color:var(--fc-text-2);">\u5F85\u6C42\u89E3</div>`;
           cashLblHtml = `<div class="fc27e-stat-lbl">\u6309\u6C42\u89E3\u8A08\u5BE6\u4ED8</div>`;
         }
         const rewardValText = assessment.estimatedRewardValue !== null ? formatCompactPrice(assessment.estimatedRewardValue) : assessment.rewardMetaTier ? `Meta ${assessment.rewardMetaTier}` : "\u67E5\u793E\u7FA4";
@@ -12593,7 +12774,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
                             </span>
                             <span class="fc27e-row" style="gap:3px;flex-shrink:0;">
                               ${renderBadges(c.player)}
-                              <span style="color:#94a3b8;font-size:10px;">OVR ${c.squadRating} \xB7 \u{1F4B0}${formatCompactPrice(
+                              <span style="color:var(--fc-text-2);font-size:10px;">OVR ${c.squadRating} \xB7 \u{1F4B0}${formatCompactPrice(
                 c.coinValue
               )}</span>
                             </span>
@@ -12646,7 +12827,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
         <div class="fc27e-card">
           <div class="fc27e-card-title">
             <span>${activePlan ? `${activePlan.badge} ${activePlan.name}` : "\u6C42\u89E3\u7D50\u679C"} ${this.lastTradResult.success ? "\u2705 \u9054\u6A19" : "\u26A0\uFE0F \u90E8\u5206\u7B26\u5408"}</span>
-            <span style="font-size:11px;color:#94a3b8;">${this.lastTradResult.elapsedMs}ms</span>
+            <span style="font-size:11px;color:var(--fc-text-2);">${this.lastTradResult.elapsedMs}ms</span>
           </div>
           <div style="display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:5px;margin-bottom:8px;">
             <div class="fc27e-stat" title="EA \u5B98\u65B9 11 \u4EBA\u7CBE\u78BA\u516C\u5F0F\uFF08\u5C0F\u6578 ${tradDecimal ? tradDecimal.decimalRating.toFixed(2) : "\u2014"}${tradDecimal && tradDecimal.pointsToNext > 0 && tradDecimal.nextRating <= 99 ? ` \xB7 \u518D\u52A0 ${tradDecimal.pointsToNext} \u5206\u5347 ${tradDecimal.nextRating}` : ""}\uFF09"><div class="fc27e-stat-val">${this.lastTradResult.evaluation.squadRating}</div><div class="fc27e-stat-lbl" data-el="drawer-decimal-rating">${tradDecimal ? `${tradDecimal.decimalRating.toFixed(2)}${tradDecimal.pointsToNext > 0 && tradDecimal.nextRating <= 99 ? ` \xB7 \u5DEE${tradDecimal.pointsToNext}\u5347${tradDecimal.nextRating}` : ""}` : trad.brickIndices.length > 0 ? `\u8A55\u5206(\u542B${trad.brickIndices.length}\u78DA)` : "\u8A55\u5206"}</div></div>
@@ -12654,7 +12835,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
             <div class="fc27e-stat"><div class="fc27e-stat-val">${formatCompactPrice(this.lastTradResult.totalCoinValue)}</div><div class="fc27e-stat-lbl">\u9810\u4F30\u91D1\u5E63</div></div>
             <div class="fc27e-stat"><div class="fc27e-stat-val">${sbsCost}</div><div class="fc27e-stat-lbl">Streamline\u5206</div></div>
           </div>
-          <div style="font-size:11px;color:#94a3b8;margin-bottom:4px;">
+          <div style="font-size:11px;color:var(--fc-text-2);margin-bottom:4px;">
             \u4F86\u6E90\uFF1A\u5009\u5EAB ${this.lastTradResult.usedScopesSummary.storage} \xB7 \u91CD\u8907\u5361 ${this.lastTradResult.usedScopesSummary.duplicate} \xB7 \u7403\u6703 ${this.lastTradResult.usedScopesSummary.club} \xB7 \u672A\u5206\u914D ${this.lastTradResult.usedScopesSummary.unassigned}${(() => {
           const dupUnblock = countTransferListSlotsFreed(this.lastTradResult.squad).dupUnblock;
           return dupUnblock > 0 ? ` \xB7 <strong style="color:#34d399;">\u{1F4E4} \u63D0\u4EA4\u5F8C\u53EF\u9001\u56DE\u8F49\u6703\u540C\u5361 ${dupUnblock} \u4F4D</strong>` : "";
@@ -12740,8 +12921,8 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
                             </span>
                             <span class="fc27e-row" style="gap:3px;flex-shrink:0;">
                               ${renderBadges(c.player)}
-                              <strong style="color:#38bdf8;font-size:10px;">+${calcStreamlinedItemScore(c.player)}</strong>
-                              <span style="color:#94a3b8;font-size:10px;">\u{1F4B0}${formatCompactPrice(c.coinValue)}</span>
+                              <strong style="color:var(--fc-accent);font-size:10px;">+${calcStreamlinedItemScore(c.player)}</strong>
+                              <span style="color:var(--fc-text-2);font-size:10px;">\u{1F4B0}${formatCompactPrice(c.coinValue)}</span>
                             </span>
                           </button>`
             ).join("")}
@@ -12753,7 +12934,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
                 </span>
                 <span class="fc27e-row" style="gap:3px;flex-shrink:0;">
                   ${renderBadges(p)}
-                  <strong style="color:#38bdf8;font-size:11px;">+${calcStreamlinedItemScore(p)}</strong>
+                  <strong style="color:var(--fc-accent);font-size:11px;">+${calcStreamlinedItemScore(p)}</strong>
                   <button type="button" class="fc27e-swap-btn" data-swap-stream="${idx}" title="\u55AE\u9EDE\u5373\u6642\u66F4\u63DB\u6B64\u5F35\u5361">\u{1F504} \u63DB</button>
                   <button type="button" class="fc27e-swap-btn ${pickerOpen ? "is-active" : ""}" data-pick-stream="${idx}" title="\u5C55\u958B\u5019\u9078\u66FF\u4EE3\u7403\u54E1\u6E05\u55AE">\u25BE</button>
                 </span>
@@ -12766,7 +12947,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
             <span>${esc(st.name)}</span>
             <span class="fc27e-row" style="gap:4px;">${softbanPillHtml}${poolBadgeHtml}<span class="fc27e-chip is-pass">FC 27 \u5206\u6578\u5236</span></span>
           </div>
-          <div style="display:flex;justify-content:space-between;font-size:11px;margin-bottom:4px;color:#cbd5e1;">
+          <div style="display:flex;justify-content:space-between;font-size:11px;margin-bottom:4px;color:var(--fc-text-2);">
             <span>\u76EE\u524D\u9032\u5EA6\uFF1A<strong>${st.currentScore}</strong> / ${st.targetScore}</span>
             <span>${pct}%</span>
           </div>
@@ -12966,7 +13147,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
                 <span class="fc27e-chip">${t.targetMode === "streamlined" ? "\u5206\u6578\u5236" : "11 \u4EBA"}</span>
               </span>
             </div>
-            <div style="font-size:11px;color:#94a3b8;">${esc(t.description)}</div>
+            <div style="font-size:11px;color:var(--fc-text-2);">${esc(t.description)}</div>
             <div class="fc27e-row">
               <button type="button" class="fc27e-btn fc27e-btn-primary fc27e-btn-sm" data-tpl-apply="${esc(t.id)}">\u5957\u7528\u6A21\u677F</button>
               ${currentChallenge ? `<button type="button" class="fc27e-btn fc27e-btn-sm ${isBound ? "fc27e-btn-success" : ""}" data-tpl-bind="${esc(t.id)}">${isBound ? "\u2713 \u5DF2\u7D81\u5B9A\uFF08\u53D6\u6D88\uFF09" : "\u{1F4CC} \u7D81\u5B9A\u5230\u6B64 SBC"}</button>` : ""}
@@ -12980,7 +13161,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
         <div style="display:flex;flex-direction:column;gap:6px;">
           <input class="fc27e-input" data-el="tpl-name" placeholder="\u6A21\u677F\u540D\u7A31\uFF0C\u4F8B\u5982\uFF1A84 \u968A\u7CBE\u6E96\u914D\u6BD4 / 82-84 \u5009\u5132\u6E05\u5009" />
           <input class="fc27e-input" data-el="tpl-recipe" placeholder="\u591A\u6BB5\u914D\u65B9\uFF08\u9078\u586B\uFF09\uFF0C\u4F8B\uFF1A2x85 + 7x84 + 2x82 \u6216 1x84 TOTW + 10x82 Rare" />
-          <div style="font-size:10px;color:#94a3b8;">\u7559\u7A7A\u5247\u6309\u4E0B\u65B9 OVR \u5340\u9593\u586B\u9663\uFF1B\u586B\u5BEB\u914D\u65B9\u6642\u6703\u56B4\u683C\u6309\u5206\u6BB5\u6578\u91CF\u62BD\u53D6\u3002</div>
+          <div style="font-size:10px;color:var(--fc-text-2);">\u7559\u7A7A\u5247\u6309\u4E0B\u65B9 OVR \u5340\u9593\u586B\u9663\uFF1B\u586B\u5BEB\u914D\u65B9\u6642\u6703\u56B4\u683C\u6309\u5206\u6BB5\u6578\u91CF\u62BD\u53D6\u3002</div>
           <div class="fc27e-grid-2">
             <input class="fc27e-input" data-el="tpl-min" type="number" min="45" max="99" placeholder="\u6700\u4F4E OVR" value="81" />
             <input class="fc27e-input" data-el="tpl-max" type="number" min="45" max="99" placeholder="\u6700\u9AD8 OVR" value="84" />
@@ -13250,7 +13431,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
             <div class="fc27e-stat"><div class="fc27e-stat-val">${report.totalStorage}</div><div class="fc27e-stat-lbl">SBC \u5009\u5EAB</div></div>
             <div class="fc27e-stat"><div class="fc27e-stat-val">${report.totalDuplicates}</div><div class="fc27e-stat-lbl">\u91CD\u8907\u5361</div></div>
           </div>
-          <div style="font-size:11px;color:#94a3b8;margin-top:8px;">
+          <div style="font-size:11px;color:var(--fc-text-2);margin-top:8px;">
             \u7B26\u5408\u7E3D\u5361\u6578\uFF1A${report.totalCards}\uFF08\u4FDD\u8B77\u9396\u5B9A ${report.totalProtected}\u3001\u672A\u5206\u914D ${report.totalUnassigned}${report.totalTransfer > 0 ? `\u3001\u8F49\u6703\u540D\u55AE\u9592\u7F6E ${report.totalTransfer}` : ""}${excludedParts.length > 0 ? `\uFF1B\u5DF2\u5254\u9664 ${excludedParts.join("\u3001")}` : ""}\uFF09\xB7 \u4F30\u7B97\u7E3D\u503C\uFF1A${formatCompactPrice(report.totalEstimatedValue)}
           </div>
         </div>
@@ -13279,7 +13460,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
                           <td>${b.duplicates}</td>
                           <td>${formatCompactPrice(b.estimatedValue)}</td>
                         </tr>`
-        ).join("") : '<tr><td colspan="6" style="text-align:center;color:#94a3b8;padding:10px;">\u76EE\u524D\u7BE9\u9078\u7BC4\u570D\u4E0B\u7121\u7B26\u5408\u5605\u80A5\u6599\u5361</td></tr>'}
+        ).join("") : '<tr><td colspan="6" style="text-align:center;color:var(--fc-text-2);padding:10px;">\u76EE\u524D\u7BE9\u9078\u7BC4\u570D\u4E0B\u7121\u7B26\u5408\u5605\u80A5\u6599\u5361</td></tr>'}
             </tbody>
           </table>
         </div>
@@ -13318,10 +13499,10 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
           <span>\u958B\u5305\u91CD\u8907\u5361 & \u8F49\u6703\u540D\u55AE\u6574\u7406</span>
           <span class="fc27e-chip">${storageChip}</span>
         </div>
-        <div style="font-size:12px;color:#cbd5e1;margin-bottom:4px;">
+        <div style="font-size:12px;color:var(--fc-text-2);margin-bottom:4px;">
           ${unassignedText} \xB7 ${transferText}
         </div>
-        <div style="font-size:11px;color:#94a3b8;margin-bottom:8px;display:flex;justify-content:space-between;align-items:center;gap:6px;">
+        <div style="font-size:11px;color:var(--fc-text-2);margin-bottom:8px;display:flex;justify-content:space-between;align-items:center;gap:6px;">
           <span>${clubCacheText}</span>
           <button type="button" class="fc27e-btn fc27e-btn-sm" data-el="btn-refresh-pool-pack" title="\u624B\u52D5\u5B8C\u6574\u91CD\u65B0\u8B80\u53D6\u7403\u6703\u3001SBC \u5009\u5EAB\u3001\u8F49\u6703\u540D\u55AE\u8207\u672A\u5206\u914D">\u21BB \u5237\u65B0\u5361\u6C60</button>
         </div>
@@ -13334,11 +13515,11 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
         <div style="border-top:1px solid rgba(148,163,184,0.16);margin-top:8px;padding-top:6px;">
           <label class="fc27e-toggle-row"><span>\u26A1 \u8DF3\u904E\u958B\u5305\u52D5\u756B\uFF08\u5373\u6642\u76F4\u5165\u958B\u5305\u7D50\u679C\uFF0C\u907F\u514D\u5361\u9813\uFF09</span><input type="checkbox" data-s="skipPackAnimation" ${s.skipPackAnimation ? "checked" : ""} /></label>
           <div class="fc27e-toggle-row">
-            <span style="font-size:11px;color:#94a3b8;">\u4FDD\u7559\u9AD8\u5206 Walkout \u52D5\u756B\u9580\u6ABB\uFF08OVR\uFF0C0 = \u5168\u90E8\u8DF3\u904E\uFF09</span>
+            <span style="font-size:11px;color:var(--fc-text-2);">\u4FDD\u7559\u9AD8\u5206 Walkout \u52D5\u756B\u9580\u6ABB\uFF08OVR\uFF0C0 = \u5168\u90E8\u8DF3\u904E\uFF09</span>
             <input type="number" class="fc27e-input" style="width:74px;" data-s="skipPackAnimationKeepMinOvr" value="${s.skipPackAnimationKeepMinOvr}" min="0" max="99" />
           </div>
         </div>
-        <div class="fc27e-queue-status" style="font-size:11px;color:#38bdf8;">${this.statusText}</div>
+        <div class="fc27e-queue-status" style="font-size:11px;color:var(--fc-accent);">${this.statusText}</div>
       </div>
       <div class="fc27e-card">
         <div class="fc27e-card-title">
@@ -13348,12 +13529,12 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
         <label class="fc27e-toggle-row"><span>\u81EA\u52D5\u6293\u53D6 EasySBC \u6B0A\u5A01 Meta \u8A55\u5206\uFF087 \u65E5\u672C\u5730\u5FEB\u53D6\uFF09</span><input type="checkbox" data-s="autoFetchMetaRatings" ${s.autoFetchMetaRatings ? "checked" : ""} /></label>
         <label class="fc27e-toggle-row"><span>\u81EA\u52D5\u540C\u6B65 EasySBC SBC \u793E\u7FA4\u8A55\u5206\uFF0815 \u5206\u9418\u5FEB\u53D6\uFF09</span><input type="checkbox" data-s="autoFetchSbcCommunity" ${s.autoFetchSbcCommunity ? "checked" : ""} /></label>
         <label class="fc27e-toggle-row"><span>\u81EA\u52D5\u540C\u6B65 FUT.GG \u5168\u5EAB\u5BE6\u6642\u5E02\u50F9\uFF08R2 \u516C\u958B\u6E90\uFF09</span><input type="checkbox" data-s="autoFetchPrices" ${s.autoFetchPrices ? "checked" : ""} /></label>
-        <div style="font-size:10px;color:#94a3b8;margin:6px 0 4px;">\u5E02\u50F9\u5E73\u53F0\uFF08\u5957\u7528\u65BC\u5361\u9762\u3001SBC \u6C42\u89E3\u3001\u80A5\u6599\u4F30\u503C\u8207\u9AD8\u50F9\u9396\uFF09</div>
+        <div style="font-size:10px;color:var(--fc-text-2);margin:6px 0 4px;">\u5E02\u50F9\u5E73\u53F0\uFF08\u5957\u7528\u65BC\u5361\u9762\u3001SBC \u6C42\u89E3\u3001\u80A5\u6599\u4F30\u503C\u8207\u9AD8\u50F9\u9396\uFF09</div>
         <div class="fc27e-seg-toggle" role="tablist" aria-label="\u5E02\u50F9\u5E73\u53F0\u9078\u64C7" style="margin-bottom:8px;">
           <button type="button" class="fc27e-seg-btn ${s.pricePlatform === "console" ? "is-active" : ""}" data-price-platform="console">\u{1F3AE} Console (PS5/Xbox)</button>
           <button type="button" class="fc27e-seg-btn ${s.pricePlatform === "pc" ? "is-active" : ""}" data-price-platform="pc">\u{1F4BB} PC</button>
         </div>
-        <div style="font-size:11px;color:#cbd5e1;line-height:1.5;margin-bottom:8px;" data-el="ext-data-stats">
+        <div style="font-size:11px;color:var(--fc-text-2);line-height:1.5;margin-bottom:8px;" data-el="ext-data-stats">
           ${this.formatExternalDataStatsHtml()}
         </div>
         <div class="fc27e-row">
@@ -13367,11 +13548,13 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
           <span>\u986F\u793A\u8207\u5B89\u5168\u8A2D\u5B9A\uFF08FUT.to \u539F\u751F\u878D\u5408 & \u9632 Softban\uFF09</span>
           ${this.renderSoftbanPillHtml()}
         </div>
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:11px;color:#cbd5e1;margin-bottom:8px;padding-bottom:6px;border-bottom:1px solid rgba(148,163,184,0.16);">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:11px;color:var(--fc-text-2);margin-bottom:8px;padding-bottom:6px;border-bottom:1px solid rgba(148,163,184,0.16);">
           <span>\u{1F6E1}\uFE0F SBC \u63D0\u4EA4\u76E3\u6E2C\uFF08\u9632 Softban\uFF09\uFF1A\u904E\u53BB 1h / 24h \u81EA\u52D5\u8A08\u6578</span>
           <button type="button" class="fc27e-btn fc27e-btn-sm" data-el="btn-reset-softban">\u21BB \u91CD\u7F6E\u8A08\u6578</button>
         </div>
-        <label class="fc27e-toggle-row"><span>\u5DE6\u5074 EA \u539F\u751F\u5C0E\u89BD\u6B04\u6574\u5408\uFF08FUT.to \u5168\u9801\u5DE5\u4F5C\u53F0\u6A21\u5F0F\uFF09</span><input type="checkbox" data-s="enableNativeNav" ${s.enableNativeNav ? "checked" : ""} /></label>
+        <label class="fc27e-toggle-row"><span>\u5DE6\u5074 EA \u539F\u751F\u5C0E\u89BD\u6B04\u6574\u5408\uFF08\u5168\u9801\u5DE5\u4F5C\u53F0\u6A21\u5F0F\uFF09</span><input type="checkbox" data-s="enableNativeNav" ${s.enableNativeNav ? "checked" : ""} /></label>
+        <label class="fc27e-toggle-row"><span>\u5DF2\u6574\u5408\u5DE6\u5074\u5C0E\u89BD\u6B04\u6642\uFF0C\u81EA\u52D5\u96B1\u85CF\u53F3\u4E0B\u6D6E\u52D5\u6309\u9215</span><input type="checkbox" data-s="hideFabWhenNativeNav" ${s.hideFabWhenNativeNav ? "checked" : ""} /></label>
+        <label class="fc27e-toggle-row"><span>\u65BC SBC \u9802\u90E8\u539F\u751F\u6A19\u984C\u6B04\u6574\u5408\u5FEB\u6377\u6309\u9215\uFF08\u4E00\u9375\u586B\u9663\uFF0F\u6A21\u677F\uFF0F\u6E05\u7A7A\uFF09</span><input type="checkbox" data-s="enableHeaderSbcActions" ${s.enableHeaderSbcActions ? "checked" : ""} /></label>
         <label class="fc27e-toggle-row"><span>SBC \u5217\u8868\u539F\u751F\u7BE9\u9078\uFF0F\u6392\u5E8F\uFF0F\u6536\u85CF\uFF0F\u96B1\u85CF\u5DE5\u5177\u5217</span><input type="checkbox" data-s="enableSbcHubToolbar" ${s.enableSbcHubToolbar ? "checked" : ""} /></label>
         <label class="fc27e-toggle-row"><span>\u7403\u54E1\u8A73\u60C5\u9762\u677F\u6578\u64DA\u5217\uFF08SM/WF\u3001PS+\u3001\u7A05\u5F8C\u50F9\u3001\u91CD\u639B\u6B21\u6578\u3001\u5916\u93C8\uFF09</span><input type="checkbox" data-s="enablePlayerDetailBar" ${s.enablePlayerDetailBar ? "checked" : ""} /></label>
         <label class="fc27e-toggle-row"><span>SBC \u512A\u5148\u6D88\u8017\u300C\u8F49\u6703\u540D\u55AE\u6709\u540C\u5361\u300D\u5605\u7403\u6703\u7403\u54E1\uFF08\u4E0D\u76F4\u63A5\u52D5\u8F49\u6703\u540D\u55AE\uFF09</span><input type="checkbox" data-s="preferTransferList" ${s.preferTransferList ? "checked" : ""} /></label>
@@ -13387,31 +13570,31 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
         </div>
         <div class="fc27e-grid-2" style="margin-top:6px;">
           <div>
-            <div style="font-size:10px;color:#94a3b8;margin-bottom:2px;">\u6700\u5C0F\u5EF6\u9072 (ms)</div>
+            <div style="font-size:10px;color:var(--fc-text-2);margin-bottom:2px;">\u6700\u5C0F\u5EF6\u9072 (ms)</div>
             <input type="number" class="fc27e-input" data-s="rateLimitMinDelayMs" value="${s.rateLimitMinDelayMs}" min="100" max="3000" />
           </div>
           <div>
-            <div style="font-size:10px;color:#94a3b8;margin-bottom:2px;">\u6700\u5927\u5EF6\u9072 (ms)</div>
+            <div style="font-size:10px;color:var(--fc-text-2);margin-bottom:2px;">\u6700\u5927\u5EF6\u9072 (ms)</div>
             <input type="number" class="fc27e-input" data-s="rateLimitMaxDelayMs" value="${s.rateLimitMaxDelayMs}" min="100" max="5000" />
           </div>
         </div>
       </div>
       <div class="fc27e-card">
         <div class="fc27e-card-title">
-          <span>\u{1F504} \u7248\u672C\u8207\u81EA\u52D5\u66F4\u65B0</span>
+          <span>\u7248\u672C\u8207\u81EA\u52D5\u66F4\u65B0</span>
           <span class="fc27e-version-tag">v${PLUGIN_VERSION}</span>
         </div>
-        <div style="font-size:11px;color:#cbd5e1;line-height:1.45;margin-bottom:8px;">
+        <div style="font-size:11px;color:var(--fc-text-2);line-height:1.45;margin-bottom:8px;">
           Tampermonkey / Violentmonkey \u6703\u81EA\u52D5\u7D93 GitHub \u6AA2\u67E5\u65B0\u7248\u672C\uFF1B\u5982\u679C\u60F3\u5373\u6642\u624B\u52D5\u62C9\u53D6\u6700\u65B0\u66F4\u65B0\uFF0C\u76F4\u63A5\u6309\u4E0B\u65B9\u6309\u9215\uFF08\u6703\u5F48\u51FA\u64F4\u5145\u5957\u4EF6\u66F4\u65B0\u8996\u7A97\uFF09\uFF1A
         </div>
         <div class="fc27e-row">
-          <a class="fc27e-btn fc27e-btn-primary fc27e-btn-sm" style="text-decoration:none;" href="${USERSCRIPT_DOWNLOAD_URL}" target="_blank" rel="noopener noreferrer" data-el="btn-check-update">\u{1F504} \u4E00\u9375\u6AA2\u67E5\uFF0F\u66F4\u65B0\u81F3\u6700\u65B0\u7248</a>
-          <a class="fc27e-btn fc27e-btn-sm" style="text-decoration:none;" href="${REPO_HOMEPAGE_URL}" target="_blank" rel="noopener noreferrer" data-el="btn-github-repo">\u{1F4E6} GitHub</a>
+          <a class="fc27e-btn fc27e-btn-primary fc27e-btn-sm" style="text-decoration:none;" href="${USERSCRIPT_DOWNLOAD_URL}" target="_blank" rel="noopener noreferrer" data-el="btn-check-update">${UI_ICONS.refresh}<span>\u4E00\u9375\u6AA2\u67E5\uFF0F\u66F4\u65B0\u81F3\u6700\u65B0\u7248</span></a>
+          <a class="fc27e-btn fc27e-btn-sm" style="text-decoration:none;" href="${REPO_HOMEPAGE_URL}" target="_blank" rel="noopener noreferrer" data-el="btn-github-repo">GitHub</a>
         </div>
       </div>
       <div class="fc27e-card">
-        <div style="font-size:11px;color:#94a3b8;line-height:1.5;">
-          \u26A0\uFE0F <strong>\u5B89\u5168\u8072\u660E</strong>\uFF1A\u672C\u63D2\u4EF6\u53EA\u8F14\u52A9\u4F60\u5DF2\u767B\u5165\u5605 Companion / Web App \u64CD\u4F5C\uFF0C\u4E0D\u542B\u4EFB\u4F55\u81EA\u52D5\u6436\u5361\uFF08Sniping\uFF09\u6216\u9A57\u8B49\u78BC\u7E5E\u904E\u529F\u80FD\u3002\u6240\u6709\u6279\u91CF\u79FB\u52D5\u6703\u7D93\u7531\u901F\u7387\u9650\u5236\u4F47\u5217\u57F7\u884C\u3002
+        <div style="font-size:11px;color:var(--fc-text-2);line-height:1.5;">
+          <strong>\u5B89\u5168\u8072\u660E</strong>\uFF1A\u672C\u63D2\u4EF6\u53EA\u8F14\u52A9\u4F60\u5DF2\u767B\u5165\u5605 Companion / Web App \u64CD\u4F5C\uFF0C\u4E0D\u542B\u4EFB\u4F55\u81EA\u52D5\u6436\u5361\uFF08Sniping\uFF09\u6216\u9A57\u8B49\u78BC\u7E5E\u904E\u529F\u80FD\u3002\u6240\u6709\u6279\u91CF\u79FB\u52D5\u6703\u7D93\u7531\u901F\u7387\u9650\u5236\u4F47\u5217\u57F7\u884C\u3002
         </div>
       </div>
     `;
@@ -13521,8 +13704,11 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
           } else {
             const checked = input.checked;
             this.deps.settings[key] = checked;
-            if (key === "enableNativeNav") {
+            if (key === "enableNativeNav" || key === "hideFabWhenNativeNav") {
               this.syncNativeNav();
+            }
+            if (key === "enableHeaderSbcActions") {
+              void this.syncNativeHeaderSbcActions();
             }
             if (key === "enableSbcHubToolbar") {
               if (!checked) {
@@ -13548,72 +13734,137 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
 
   // src/ui/styles.ts
   var PLUGIN_CSS = `
-/* \u2500\u2500\u2500 FC 27 Companion Enhancer Styles \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500 */
+/* \u2500\u2500\u2500 FC 27 Companion Enhancer \u2014 Native EA FC 27 Charcoal Design System (v2.1.0) \u2500\u2500\u2500 */
+:root {
+  --fc-bg-0: #14171d;
+  --fc-bg-1: #1c2028;
+  --fc-bg-2: #222731;
+  --fc-bg-3: #2a303d;
+  --fc-bg-4: #343b4b;
+  --fc-border: rgba(255, 255, 255, 0.08);
+  --fc-border-strong: rgba(255, 255, 255, 0.16);
+  --fc-text-1: #f2f4f8;
+  --fc-text-2: #9ba3b2;
+  --fc-text-3: #6c7484;
+  --fc-accent: #6392ff;
+  --fc-accent-hover: #7aa3ff;
+  --fc-accent-soft: rgba(99, 146, 255, 0.16);
+  --fc-green: #45d87e;
+  --fc-green-soft: rgba(69, 216, 126, 0.15);
+  --fc-gold: #e6c667;
+  --fc-amber: #f0b44c;
+  --fc-danger: #ef5350;
+  --fc-danger-soft: rgba(239, 83, 80, 0.16);
+  --fc-font: "UltimateTeam-Sans", "EA Text", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang HK", "Noto Sans TC", sans-serif;
+}
+
+.fc27e-sr-only {
+  position: absolute !important;
+  width: 1px !important;
+  height: 1px !important;
+  padding: 0 !important;
+  margin: -1px !important;
+  overflow: hidden !important;
+  clip: rect(0, 0, 0, 0) !important;
+  white-space: nowrap !important;
+  border: 0 !important;
+}
+
+.fc27e-ico {
+  display: inline-block;
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
+  vertical-align: -2px;
+}
+.fc27e-ico-sm {
+  width: 11px;
+  height: 11px;
+}
+
+/* \u2500\u2500\u2500 Card Overlay (Native, Low-Z Non-Bleeding, Pitch-Safe) \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500 */
 .fc27e-card-host {
   position: relative !important;
-  isolation: isolate;
 }
 
 .fc27e-card-overlay {
   position: absolute;
   inset: 0;
   pointer-events: none;
-  z-index: 10;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang HK", "Noto Sans TC", sans-serif;
+  z-index: 2;
+  font-family: var(--fc-font);
 }
 
 .fc27e-meta-badge {
   position: absolute;
   top: 2px;
   left: 2px;
-  min-width: 18px;
-  height: 18px;
-  padding: 0 5px;
-  border-radius: 5px;
-  font-size: 10px;
+  min-width: 17px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 4px;
+  font-size: 9.5px;
   font-weight: 800;
-  line-height: 18px;
+  line-height: 16px;
   text-align: center;
   letter-spacing: 0.02em;
   white-space: nowrap;
   pointer-events: auto;
   cursor: help;
-  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.45);
-  color: #fff;
+  color: #f8fafc;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.45);
 }
 .fc27e-meta-badge.is-verified {
-  border: 1px solid rgba(255, 255, 255, 0.55);
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.55);
+  border-color: rgba(255, 255, 255, 0.42);
 }
-.fc27e-meta-s { background: linear-gradient(135deg, #f59e0b, #d97706); color: #111; }
-.fc27e-meta-a { background: linear-gradient(135deg, #ec4899, #9333ea); }
-.fc27e-meta-b { background: linear-gradient(135deg, #3b82f6, #0284c7); }
-.fc27e-meta-c { background: linear-gradient(135deg, #10b981, #059669); }
-.fc27e-meta-d { background: rgba(71, 85, 105, 0.9); }
-.fc27e-meta-e { background: rgba(51, 65, 85, 0.85); color: #cbd5e1; }
+.fc27e-meta-s { background: #d4a438; color: #14171d; }
+.fc27e-meta-a { background: #8b5cf6; color: #fff; }
+.fc27e-meta-b { background: #4a78e0; color: #fff; }
+.fc27e-meta-c { background: #2d8a60; color: #fff; }
+.fc27e-meta-d { background: rgba(42, 48, 61, 0.92); color: #cbd5e1; }
+.fc27e-meta-e { background: rgba(34, 39, 49, 0.88); color: #9ba3b2; }
 
 .fc27e-lock-btn {
   position: absolute;
-  top: 4px;
-  right: 4px;
-  width: 22px;
-  height: 22px;
+  top: 3px;
+  right: 3px;
+  width: 20px;
+  height: 20px;
   padding: 0;
-  border: 1px solid rgba(255, 255, 255, 0.2);
-  border-radius: 6px;
-  background: rgba(15, 23, 42, 0.68);
-  color: #f8fafc;
-  font-size: 11px;
-  line-height: 20px;
-  text-align: center;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 4px;
+  background: rgba(20, 23, 29, 0.78);
+  color: #d0d6e2;
+  font-size: 10px;
+  line-height: 1;
   cursor: pointer;
   pointer-events: auto;
-  transition: transform 0.12s ease, background 0.12s ease;
+  opacity: 0.65;
+  transition: opacity 0.14s ease, background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
 }
-.fc27e-lock-btn:hover { transform: scale(1.08); background: rgba(15, 23, 42, 0.9); }
+@media (hover: hover) {
+  .fc27e-lock-btn {
+    opacity: 0;
+  }
+}
+.fc27e-card-host:hover .fc27e-lock-btn,
+.fc27e-lock-btn:focus-visible,
 .fc27e-lock-btn.is-locked {
-  background: rgba(239, 68, 68, 0.9);
-  border-color: rgba(254, 202, 202, 0.8);
+  opacity: 1;
+}
+.fc27e-lock-btn:hover {
+  background: rgba(34, 39, 49, 0.96);
+  border-color: rgba(255, 255, 255, 0.32);
+  color: #ffffff;
+}
+.fc27e-lock-btn.is-locked {
+  background: rgba(198, 40, 40, 0.92);
+  border-color: rgba(255, 180, 180, 0.55);
+  color: #ffffff;
 }
 
 .fc27e-price-pill {
@@ -13625,92 +13876,186 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
   align-items: center;
   gap: 3px;
   padding: 1px 5px;
-  border-radius: 5px;
-  background: rgba(10, 15, 28, 0.88);
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  font-size: 10px;
+  border-radius: 4px;
+  background: rgba(20, 23, 29, 0.9);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  font-size: 9.5px;
   font-weight: 700;
   line-height: 14px;
   white-space: nowrap;
   pointer-events: auto;
   cursor: help;
-  color: #fde047;
-  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.45);
+  color: var(--fc-gold);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
+  font-variant-numeric: tabular-nums;
 }
 .fc27e-price-pill.is-precious {
-  background: rgba(185, 28, 28, 0.94);
-  border-color: rgba(252, 165, 165, 0.7);
+  background: rgba(168, 36, 36, 0.94);
+  border-color: rgba(252, 165, 165, 0.55);
   color: #fff;
+}
+
+/* Pitch slot cards: lift price pill above EA's ST/LM/CDM label & chem diamond so nothing clips */
+[data-fc27e-pitch-card="1"] > .fc27e-card-overlay .fc27e-price-pill,
+.ut-squad-slot-view .fc27e-card-overlay .fc27e-price-pill {
+  bottom: 16px;
+  padding: 0 4px;
+  font-size: 9px;
+  line-height: 13px;
+  gap: 2px;
+}
+[data-fc27e-pitch-card="1"] > .fc27e-card-overlay .fc27e-pos-stack,
+.ut-squad-slot-view .fc27e-card-overlay .fc27e-pos-stack {
+  top: 24px;
+  right: 2px;
 }
 
 .fc27e-ut-badge {
-  font-size: 9px;
+  font-size: 8.5px;
   font-weight: 800;
-  padding: 0 4px;
+  padding: 0 3.5px;
   border-radius: 3px;
-  letter-spacing: 0.01em;
+  letter-spacing: 0.02em;
 }
 .fc27e-ut-badge.is-ut {
-  background: rgba(234, 88, 12, 0.92);
+  background: rgba(180, 96, 36, 0.88);
   color: #fff7ed;
-  border: 1px solid rgba(253, 186, 116, 0.55);
+  border: 1px solid rgba(246, 173, 108, 0.35);
 }
 .fc27e-ut-badge.is-trd {
-  background: rgba(2, 132, 199, 0.92);
-  color: #f0f9ff;
-  border: 1px solid rgba(125, 211, 252, 0.55);
+  background: rgba(58, 106, 198, 0.88);
+  color: #eff6ff;
+  border: 1px solid rgba(147, 197, 253, 0.35);
 }
 .fc27e-ut-badge.is-tl {
-  background: rgba(217, 119, 6, 0.95);
+  background: rgba(180, 118, 28, 0.92);
   color: #fffbeb;
-  border: 1px solid rgba(252, 211, 77, 0.7);
+  border: 1px solid rgba(246, 206, 102, 0.45);
 }
 .fc27e-ut-badge.is-tl-dup {
-  background: rgba(16, 185, 129, 0.92);
+  background: rgba(45, 138, 96, 0.92);
   color: #ecfdf5;
-  border: 1px solid rgba(110, 231, 183, 0.7);
+  border: 1px solid rgba(110, 231, 183, 0.45);
 }
 
 .fc27e-source-tag {
-  font-size: 9px;
+  font-size: 8.5px;
   font-weight: 800;
   padding: 0 3px;
   border-radius: 3px;
-  color: #fff;
-  background: #475569;
+  color: #f2f4f8;
+  background: #3a4252;
 }
-.fc27e-tag-ut { background: #334155; }
-.fc27e-tag-trd { background: #0284c7; }
-.fc27e-tag-sbc { background: #b45309; }
-.fc27e-tag-obj { background: #2563eb; }
-.fc27e-tag-sp { background: #7c3aed; }
-.fc27e-tag-evo { background: #059669; }
-.fc27e-tag-dup { background: #dc2626; }
-.fc27e-tag-sto { background: #0d9488; }
-.fc27e-tag-tl { background: #d97706; }
-.fc27e-tag-holo { background: linear-gradient(90deg, #ec4899, #8b5cf6, #06b6d4); }
+.fc27e-tag-ut { background: #363e4f; }
+.fc27e-tag-trd { background: #3b6cc7; }
+.fc27e-tag-sbc { background: #9c6222; }
+.fc27e-tag-obj { background: #3d63b8; }
+.fc27e-tag-sp { background: #6b4db8; }
+.fc27e-tag-evo { background: #267d59; }
+.fc27e-tag-dup { background: #b83737; }
+.fc27e-tag-sto { background: #257a74; }
+.fc27e-tag-tl { background: #a8701f; }
+.fc27e-tag-holo { background: linear-gradient(90deg, #9d5bd2, #6392ff, #38b2ac); }
 
 .fc27e-card-locked {
-  box-shadow: 0 0 0 2px rgba(239, 68, 68, 0.85) !important;
+  box-shadow: 0 0 0 1.5px rgba(239, 83, 80, 0.8) !important;
 }
 .fc27e-card-holo {
-  box-shadow: 0 0 0 1px rgba(168, 85, 247, 0.7), 0 0 10px rgba(56, 189, 248, 0.35);
+  box-shadow: 0 0 0 1px rgba(157, 91, 210, 0.55);
 }
 
-/* \u2500\u2500\u2500 In-page SBC & Pack Results Quick Action Bars \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500 */
-.fc27e-inline-sbc-bar {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  padding: 8px;
-  margin: 6px 0;
-  border-radius: 10px;
-  background: rgba(15, 23, 42, 0.92);
-  border: 1px solid rgba(56, 189, 248, 0.32);
-  color: #f8fafc;
-  font-size: 12px;
+/* \u2500\u2500\u2500 Native EA Top Navigation Bar SBC Action Strip (v2.1.0) \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500 */
+.fc27e-header-sbc-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: auto;
+  padding: 0 10px 0 8px;
+  height: 100%;
+  flex-shrink: 0;
+  z-index: 5;
+  font-family: var(--fc-font);
+}
+.fc27e-hdr-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 5px;
+  border: 1px solid var(--fc-border-strong);
+  background: var(--fc-bg-3);
+  color: var(--fc-text-1);
+  font-family: var(--fc-font);
+  font-size: 11.5px;
+  font-weight: 700;
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+.fc27e-hdr-btn:hover {
+  background: var(--fc-bg-4);
+  border-color: rgba(255, 255, 255, 0.28);
+}
+.fc27e-hdr-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.fc27e-hdr-btn.is-primary {
+  background: var(--fc-accent);
+  border-color: transparent;
+  color: #ffffff;
+}
+.fc27e-hdr-btn.is-primary:hover {
+  background: var(--fc-accent-hover);
+}
+.fc27e-hdr-btn.is-success {
+  background: #277952;
+  border-color: rgba(69, 216, 126, 0.45);
+  color: #ecfdf5;
+}
+.fc27e-hdr-btn.is-success:hover {
+  background: #2f8f61;
+}
+.fc27e-hdr-btn.is-icon-only {
+  width: 30px;
+  padding: 0;
+}
+.fc27e-hdr-divider {
+  width: 1px;
+  height: 16px;
+  background: var(--fc-border-strong);
+  margin: 0 2px;
 }
 
+/* Native inline decimal rating suffix beside EA's pitch Rating meter */
+.fc27e-pitch-decimal {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgba(20, 23, 29, 0.78);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  color: var(--fc-accent);
+  font-family: var(--fc-font);
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 16px;
+  font-variant-numeric: tabular-nums;
+  vertical-align: middle;
+  white-space: nowrap;
+}
+.fc27e-pitch-decimal small {
+  color: var(--fc-text-2);
+  font-size: 10px;
+  font-weight: 600;
+}
+
+/* \u2500\u2500\u2500 In-page Pack Results Quick Action Bar \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500 */
 .fc27e-inline-pack-bar {
   position: sticky;
   top: 0;
@@ -13728,13 +14073,13 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
   gap: 6px;
   padding: 8px 10px;
   margin: 0 0 8px 0;
-  border-radius: 10px;
-  background: rgba(11, 17, 32, 0.96);
-  backdrop-filter: blur(8px);
-  border: 1px solid rgba(16, 185, 129, 0.48);
-  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.5);
-  color: #f8fafc;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang HK", "Noto Sans TC", sans-serif;
+  border-radius: 6px;
+  background: var(--fc-bg-1);
+  border: 1px solid var(--fc-border-strong);
+  border-left: 3px solid var(--fc-green);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.36);
+  color: var(--fc-text-1);
+  font-family: var(--fc-font);
   font-size: 12px;
 }
 .fc27e-inline-pack-bar button {
@@ -13747,12 +14092,12 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
   align-items: center;
   gap: 5px;
   font-size: 11px;
-  font-weight: 800;
-  color: #a7f3d0;
-  padding: 2px 7px;
-  border-radius: 999px;
-  background: rgba(16, 185, 129, 0.16);
-  border: 1px solid rgba(16, 185, 129, 0.35);
+  font-weight: 700;
+  color: var(--fc-green);
+  padding: 3px 8px;
+  border-radius: 4px;
+  background: var(--fc-green-soft);
+  border: 1px solid rgba(69, 216, 126, 0.28);
   white-space: nowrap;
 }
 .fc27e-inline-pack-bar [data-act="abort"] {
@@ -13762,7 +14107,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
   display: inline-flex;
 }
 
-/* \u2500\u2500\u2500 Floating Pill Dock \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500 */
+/* \u2500\u2500\u2500 Floating Pill Dock (Fallback when EA Left-Nav absent) \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500 */
 #fc27e-fab {
   position: fixed;
   right: 16px;
@@ -13771,64 +14116,77 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 10px 14px;
-  border: 1px solid rgba(56, 189, 248, 0.55);
-  border-radius: 999px;
-  background: linear-gradient(135deg, #0f172a, #1e293b);
-  color: #f8fafc;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang HK", "Noto Sans TC", sans-serif;
-  font-size: 13px;
+  padding: 8px 13px;
+  border: 1px solid var(--fc-border-strong);
+  border-radius: 6px;
+  background: var(--fc-bg-1);
+  color: var(--fc-text-1);
+  font-family: var(--fc-font);
+  font-size: 12px;
   font-weight: 700;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.42);
+  letter-spacing: 0.02em;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
   cursor: pointer;
   user-select: none;
   touch-action: none;
-  transition: transform 0.14s ease, box-shadow 0.14s ease;
+  transition: transform 0.14s ease, background 0.14s ease, opacity 0.16s ease, border-color 0.14s ease;
 }
 #fc27e-fab:hover {
-  transform: translateY(-2px);
-  box-shadow: 0 12px 28px rgba(14, 165, 233, 0.35);
+  transform: translateY(-1px);
+  background: var(--fc-bg-3);
+  border-color: rgba(255, 255, 255, 0.28);
 }
 #fc27e-fab .fc27e-fab-dot {
-  width: 8px;
-  height: 8px;
+  width: 7px;
+  height: 7px;
   border-radius: 50%;
   background: #f59e0b;
-  box-shadow: 0 0 7px rgba(245, 158, 11, 0.75);
-  transition: background 0.18s ease, box-shadow 0.18s ease;
+  transition: background 0.18s ease;
 }
 #fc27e-fab.is-live .fc27e-fab-dot {
   background: #10b981;
-  box-shadow: 0 0 7px rgba(16, 185, 129, 0.75);
 }
 #fc27e-fab.is-sandbox,
 #fc27e-fab.is-disconnected {
-  border-color: rgba(245, 158, 11, 0.65);
+  border-color: rgba(245, 158, 11, 0.45);
 }
 #fc27e-fab.is-sandbox .fc27e-fab-dot,
 #fc27e-fab.is-disconnected .fc27e-fab-dot {
   background: #f59e0b;
-  box-shadow: 0 0 7px rgba(245, 158, 11, 0.75);
+}
+#fc27e-fab.is-backup {
+  padding: 5px 10px;
+  font-size: 11px;
+  opacity: 0.65;
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.32);
+}
+#fc27e-fab.is-backup:hover {
+  opacity: 1;
+}
+#fc27e-fab.is-hidden-native {
+  opacity: 0 !important;
+  pointer-events: none !important;
+  transform: translateY(10px) scale(0.92);
 }
 
-/* \u2500\u2500\u2500 Slide-over Drawer \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500 */
+/* \u2500\u2500\u2500 Slide-over Drawer & Native Full-Page Workspace \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500 */
 #fc27e-drawer {
   position: fixed;
   top: 0;
   right: 0;
   bottom: 0;
   z-index: 99990;
-  width: min(440px, 100vw);
-  background: #0b1120;
-  color: #e2e8f0;
-  border-left: 1px solid rgba(148, 163, 184, 0.25);
-  box-shadow: -12px 0 40px rgba(0, 0, 0, 0.55);
+  width: min(432px, 100vw);
+  background: var(--fc-bg-0);
+  color: var(--fc-text-1);
+  border-left: 1px solid var(--fc-border-strong);
+  box-shadow: -8px 0 32px rgba(0, 0, 0, 0.55);
   display: flex;
   flex-direction: column;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang HK", "Noto Sans TC", sans-serif;
+  font-family: var(--fc-font);
   font-size: 13px;
   transform: translateX(102%);
-  transition: transform 0.2s ease;
+  transition: transform 0.18s ease;
 }
 #fc27e-drawer.is-open {
   transform: translateX(0);
@@ -13839,66 +14197,98 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 12px 14px;
-  border-bottom: 1px solid rgba(148, 163, 184, 0.2);
-  background: #0f172a;
+  min-height: 52px;
+  padding: 0 14px;
+  border-bottom: 1px solid var(--fc-border);
+  background: #171a21;
+  box-sizing: border-box;
 }
 .fc27e-brand {
   display: flex;
   align-items: center;
   gap: 8px;
-  font-weight: 800;
-  font-size: 14px;
-  color: #f8fafc;
+  font-weight: 700;
+  font-size: 15px;
+  letter-spacing: 0.01em;
+  color: var(--fc-text-1);
 }
+.fc27e-ws-back {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  margin-left: -4px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--fc-text-1);
+  cursor: pointer;
+  transition: background 0.12s ease;
+}
+.fc27e-ws-back:hover {
+  background: rgba(255, 255, 255, 0.08);
+}
+#fc27e-drawer.is-native-workspace .fc27e-ws-back {
+  display: inline-flex;
+}
+
 .fc27e-mode-badge {
   font-size: 10px;
   font-weight: 700;
   padding: 2px 6px;
-  border-radius: 999px;
-  background: rgba(16, 185, 129, 0.18);
-  color: #34d399;
-  border: 1px solid rgba(16, 185, 129, 0.35);
+  border-radius: 4px;
+  background: var(--fc-green-soft);
+  color: var(--fc-green);
+  border: 1px solid rgba(69, 216, 126, 0.28);
+  letter-spacing: 0.03em;
 }
 .fc27e-mode-badge.is-mock {
-  background: rgba(245, 158, 11, 0.18);
-  color: #fbbf24;
-  border-color: rgba(245, 158, 11, 0.35);
+  background: rgba(240, 180, 76, 0.14);
+  color: var(--fc-amber);
+  border-color: rgba(240, 180, 76, 0.3);
 }
 .fc27e-version-tag {
   font-size: 10px;
   font-weight: 700;
-  padding: 1px 5px;
-  border-radius: 999px;
-  background: rgba(56, 189, 248, 0.14);
-  color: #7dd3fc;
-  border: 1px solid rgba(56, 189, 248, 0.32);
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: var(--fc-bg-3);
+  color: var(--fc-text-2);
+  border: 1px solid var(--fc-border);
   font-variant-numeric: tabular-nums;
 }
 
 .fc27e-tabs {
   display: flex;
   overflow-x: auto;
-  border-bottom: 1px solid rgba(148, 163, 184, 0.2);
-  background: #0f172a;
+  padding: 0 8px;
+  gap: 2px;
+  border-bottom: 1px solid var(--fc-border);
+  background: var(--fc-bg-1);
   scrollbar-width: none;
 }
 .fc27e-tabs::-webkit-scrollbar { display: none; }
 .fc27e-tab-btn {
   flex: 0 0 auto;
-  padding: 10px 12px;
+  padding: 11px 12px;
   border: none;
   border-bottom: 2px solid transparent;
   background: transparent;
-  color: #94a3b8;
+  color: var(--fc-text-2);
+  font-family: var(--fc-font);
   font-size: 12px;
   font-weight: 700;
   cursor: pointer;
   white-space: nowrap;
+  transition: color 0.12s ease, border-color 0.12s ease;
+}
+.fc27e-tab-btn:hover {
+  color: var(--fc-text-1);
 }
 .fc27e-tab-btn.is-active {
-  color: #38bdf8;
-  border-bottom-color: #38bdf8;
+  color: #ffffff;
+  border-bottom-color: var(--fc-accent);
 }
 
 .fc27e-drawer-body {
@@ -13907,20 +14297,20 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
   padding: 12px 14px;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 10px;
 }
 
 .fc27e-card {
-  background: #111a2e;
-  border: 1px solid rgba(148, 163, 184, 0.18);
-  border-radius: 10px;
-  padding: 10px 12px;
+  background: var(--fc-bg-2);
+  border: 1px solid var(--fc-border);
+  border-radius: 6px;
+  padding: 11px 12px;
 }
 .fc27e-card-title {
   font-size: 12px;
-  font-weight: 800;
-  color: #f8fafc;
-  margin-bottom: 6px;
+  font-weight: 700;
+  color: var(--fc-text-1);
+  margin-bottom: 8px;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -13933,58 +14323,76 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
   justify-content: center;
   gap: 5px;
   padding: 7px 11px;
-  border-radius: 8px;
-  border: 1px solid rgba(148, 163, 184, 0.28);
-  background: #1e293b;
-  color: #f8fafc;
+  border-radius: 5px;
+  border: 1px solid var(--fc-border-strong);
+  background: var(--fc-bg-3);
+  color: var(--fc-text-1);
+  font-family: var(--fc-font);
   font-size: 12px;
   font-weight: 700;
   cursor: pointer;
-  transition: opacity 0.12s ease, background 0.12s ease;
+  transition: opacity 0.12s ease, background 0.12s ease, border-color 0.12s ease;
 }
-.fc27e-btn:hover { background: #334155; }
-.fc27e-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+.fc27e-btn:hover {
+  background: var(--fc-bg-4);
+  border-color: rgba(255, 255, 255, 0.24);
+}
+.fc27e-btn:disabled { opacity: 0.48; cursor: not-allowed; }
 .fc27e-btn-primary {
-  background: linear-gradient(135deg, #0284c7, #0ea5e9);
-  border-color: rgba(125, 211, 252, 0.5);
-  color: #fff;
+  background: var(--fc-accent);
+  border-color: transparent;
+  color: #ffffff;
 }
-.fc27e-btn-primary:hover { background: linear-gradient(135deg, #0369a1, #0284c7); }
+.fc27e-btn-primary:hover {
+  background: var(--fc-accent-hover);
+  border-color: transparent;
+}
 .fc27e-btn-success {
-  background: linear-gradient(135deg, #059669, #10b981);
-  border-color: rgba(110, 231, 183, 0.5);
-  color: #fff;
+  background: #277952;
+  border-color: rgba(69, 216, 126, 0.35);
+  color: #ecfdf5;
+}
+.fc27e-btn-success:hover {
+  background: #2f8f61;
 }
 .fc27e-btn-danger {
-  background: rgba(185, 28, 28, 0.85);
-  border-color: rgba(252, 165, 165, 0.4);
+  background: rgba(198, 40, 40, 0.88);
+  border-color: rgba(239, 83, 80, 0.4);
   color: #fff;
 }
-.fc27e-btn-sm { padding: 4px 8px; font-size: 11px; border-radius: 6px; }
+.fc27e-btn-danger:hover {
+  background: rgba(211, 47, 47, 0.96);
+}
+.fc27e-btn-sm { padding: 4px 8px; font-size: 11px; border-radius: 5px; }
 
 .fc27e-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .fc27e-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
 .fc27e-grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
 
 .fc27e-stat {
-  background: #0b1120;
-  border: 1px solid rgba(148, 163, 184, 0.16);
-  border-radius: 8px;
-  padding: 6px 8px;
+  background: var(--fc-bg-1);
+  border: 1px solid var(--fc-border);
+  border-radius: 5px;
+  padding: 7px 8px;
   text-align: center;
 }
-.fc27e-stat-val { font-size: 15px; font-weight: 800; color: #f8fafc; font-variant-numeric: tabular-nums; }
-.fc27e-stat-lbl { font-size: 10px; color: #94a3b8; margin-top: 2px; }
+.fc27e-stat-val { font-size: 15px; font-weight: 800; color: var(--fc-text-1); font-variant-numeric: tabular-nums; }
+.fc27e-stat-lbl { font-size: 10px; color: var(--fc-text-2); margin-top: 2px; }
 
 .fc27e-input, .fc27e-select, .fc27e-textarea {
   width: 100%;
-  background: #0b1120;
-  color: #f8fafc;
-  border: 1px solid rgba(148, 163, 184, 0.3);
-  border-radius: 7px;
+  background: var(--fc-bg-0);
+  color: var(--fc-text-1);
+  border: 1px solid var(--fc-border-strong);
+  border-radius: 5px;
   padding: 6px 8px;
+  font-family: var(--fc-font);
   font-size: 12px;
   box-sizing: border-box;
+}
+.fc27e-input:focus, .fc27e-select:focus, .fc27e-textarea:focus {
+  outline: none;
+  border-color: var(--fc-accent);
 }
 
 .fc27e-toggle-row {
@@ -13992,25 +14400,30 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 5px 0;
-  border-bottom: 1px solid rgba(148, 163, 184, 0.1);
+  padding: 6px 0;
+  border-bottom: 1px solid var(--fc-border);
   font-size: 12px;
+  color: var(--fc-text-1);
 }
 .fc27e-toggle-row:last-child { border-bottom: none; }
+.fc27e-toggle-row input[type="checkbox"] {
+  accent-color: var(--fc-accent);
+}
 
 .fc27e-chip {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 2px 6px;
-  border-radius: 999px;
+  padding: 2px 7px;
+  border-radius: 4px;
   font-size: 10px;
   font-weight: 700;
-  background: rgba(148, 163, 184, 0.16);
-  color: #cbd5e1;
+  background: var(--fc-bg-3);
+  color: var(--fc-text-2);
+  border: 1px solid var(--fc-border);
 }
-.fc27e-chip.is-pass { background: rgba(16, 185, 129, 0.18); color: #34d399; }
-.fc27e-chip.is-fail { background: rgba(239, 68, 68, 0.18); color: #f87171; }
+.fc27e-chip.is-pass { background: var(--fc-green-soft); color: var(--fc-green); border-color: rgba(69, 216, 126, 0.25); }
+.fc27e-chip.is-fail { background: var(--fc-danger-soft); color: #f87171; border-color: rgba(239, 83, 80, 0.28); }
 
 .fc27e-player-row {
   display: flex;
@@ -14018,24 +14431,26 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
   justify-content: space-between;
   gap: 8px;
   padding: 6px 8px;
-  border-radius: 8px;
-  background: #0b1120;
-  border: 1px solid rgba(148, 163, 184, 0.14);
+  border-radius: 5px;
+  background: var(--fc-bg-1);
+  border: 1px solid var(--fc-border);
   font-size: 12px;
 }
-.fc27e-player-row + .fc27e-player-row { margin-top: 5px; }
+.fc27e-player-row + .fc27e-player-row { margin-top: 4px; }
 
 .fc27e-toast {
   position: fixed;
   left: 50%;
-  bottom: 72px;
+  bottom: 28px;
   transform: translateX(-50%);
   z-index: 99999;
   padding: 8px 14px;
-  border-radius: 999px;
-  background: rgba(15, 23, 42, 0.96);
-  border: 1px solid rgba(56, 189, 248, 0.45);
-  color: #f8fafc;
+  border-radius: 6px;
+  background: rgba(23, 26, 33, 0.96);
+  border: 1px solid var(--fc-border-strong);
+  border-left: 3px solid var(--fc-accent);
+  color: var(--fc-text-1);
+  font-family: var(--fc-font);
   font-size: 12px;
   font-weight: 700;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
@@ -14043,28 +14458,32 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
   max-width: 90vw;
   text-align: center;
 }
-.fc27e-toast.is-success { border-color: rgba(16, 185, 129, 0.7); color: #6ee7b7; }
-.fc27e-toast.is-error { border-color: rgba(239, 68, 68, 0.7); color: #fca5a5; }
-.fc27e-toast.is-warning { border-color: rgba(245, 158, 11, 0.7); color: #fde68a; }
+.fc27e-toast.is-success { border-left-color: var(--fc-green); color: #d8f8e5; }
+.fc27e-toast.is-error { border-left-color: var(--fc-danger); color: #fecaca; }
+.fc27e-toast.is-warning { border-left-color: var(--fc-amber); color: #fde68a; }
 
 .fc27e-bar-track {
-  height: 8px;
-  border-radius: 999px;
-  background: #1e293b;
+  height: 6px;
+  border-radius: 3px;
+  background: var(--fc-bg-3);
   overflow: hidden;
 }
 .fc27e-bar-fill {
   height: 100%;
-  border-radius: 999px;
-  background: linear-gradient(90deg, #0ea5e9, #10b981);
+  border-radius: 3px;
+  background: var(--fc-accent);
   transition: width 0.25s ease;
 }
 
 .fc27e-table { width: 100%; border-collapse: collapse; font-size: 11px; }
+.fc27e-table th {
+  color: var(--fc-text-2);
+  font-weight: 700;
+}
 .fc27e-table th, .fc27e-table td {
-  padding: 4px 5px;
+  padding: 5px 5px;
   text-align: right;
-  border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+  border-bottom: 1px solid var(--fc-border);
   font-variant-numeric: tabular-nums;
 }
 .fc27e-table th:first-child, .fc27e-table td:first-child { text-align: left; }
@@ -14085,10 +14504,10 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
 
 .fc27e-spinner {
   display: inline-block;
-  width: 13px;
-  height: 13px;
-  border: 2px solid rgba(56, 189, 248, 0.25);
-  border-top-color: #38bdf8;
+  width: 12px;
+  height: 12px;
+  border: 2px solid rgba(99, 146, 255, 0.28);
+  border-top-color: var(--fc-accent);
   border-radius: 50%;
   animation: fc27e-spin 0.7s linear infinite;
   flex-shrink: 0;
@@ -14097,27 +14516,27 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
 #fc27e-live-status {
   display: none;
   flex-direction: column;
-  gap: 6px;
-  padding: 9px 14px;
-  background: rgba(14, 165, 233, 0.12);
-  border-bottom: 1px solid rgba(56, 189, 248, 0.3);
-  color: #e0f2fe;
+  gap: 5px;
+  padding: 8px 14px;
+  background: var(--fc-accent-soft);
+  border-bottom: 1px solid rgba(99, 146, 255, 0.28);
+  color: var(--fc-text-1);
   font-size: 12px;
 }
 #fc27e-live-status.is-visible { display: flex; }
 #fc27e-live-status.is-done {
-  background: rgba(16, 185, 129, 0.12);
-  border-bottom-color: rgba(16, 185, 129, 0.35);
-  color: #d1fae5;
+  background: var(--fc-green-soft);
+  border-bottom-color: rgba(69, 216, 126, 0.28);
+  color: #d8f8e5;
 }
 #fc27e-live-status.is-warning {
-  background: rgba(245, 158, 11, 0.14);
-  border-bottom-color: rgba(245, 158, 11, 0.4);
+  background: rgba(240, 180, 76, 0.14);
+  border-bottom-color: rgba(240, 180, 76, 0.3);
   color: #fef3c7;
 }
 #fc27e-live-status.is-error {
-  background: rgba(239, 68, 68, 0.15);
-  border-bottom-color: rgba(239, 68, 68, 0.4);
+  background: var(--fc-danger-soft);
+  border-bottom-color: rgba(239, 83, 80, 0.32);
   color: #fee2e2;
 }
 
@@ -14141,17 +14560,17 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
 }
 .fc27e-live-status-time {
   font-size: 11px;
-  color: #94a3b8;
+  color: var(--fc-text-2);
   font-variant-numeric: tabular-nums;
   flex-shrink: 0;
 }
 .fc27e-live-stage {
   font-size: 10px;
-  font-weight: 800;
+  font-weight: 700;
   padding: 1px 6px;
-  border-radius: 999px;
-  background: rgba(56, 189, 248, 0.22);
-  color: #7dd3fc;
+  border-radius: 4px;
+  background: rgba(99, 146, 255, 0.22);
+  color: #c7d9ff;
   flex-shrink: 0;
 }
 .fc27e-bar-fill.is-indeterminate {
@@ -14164,22 +14583,21 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
   align-items: center;
   gap: 6px;
   margin-left: auto;
-  padding: 3px 9px;
-  border-radius: 999px;
-  background: rgba(14, 165, 233, 0.18);
-  border: 1px solid rgba(56, 189, 248, 0.4);
-  color: #bae6fd;
+  padding: 2px 8px;
+  border-radius: 4px;
+  background: var(--fc-accent-soft);
+  border: 1px solid rgba(99, 146, 255, 0.32);
+  color: #c7d9ff;
   font-size: 11px;
   font-weight: 700;
 }
 .fc27e-inline-status.is-visible { display: inline-flex; }
 
 #fc27e-fab.is-busy {
-  border-color: rgba(250, 204, 21, 0.75);
-  box-shadow: 0 8px 24px rgba(14, 165, 233, 0.45);
+  border-color: rgba(99, 146, 255, 0.7);
 }
 #fc27e-fab.is-busy .fc27e-fab-dot {
-  background: #38bdf8;
+  background: var(--fc-accent);
   animation: fc27e-pulse 0.8s ease-in-out infinite;
 }
 
@@ -14187,43 +14605,42 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  border-color: rgba(56, 189, 248, 0.7);
-  color: #e0f2fe;
+  border-left-color: var(--fc-accent);
+  color: var(--fc-text-1);
 }
 
 /* \u2500\u2500\u2500 Multi-Plan Selector Cards \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500 */
 .fc27e-plan-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 7px;
+  gap: 6px;
 }
 .fc27e-plan-card {
   display: flex;
   flex-direction: column;
   gap: 4px;
   padding: 8px 9px;
-  border-radius: 9px;
-  border: 1px solid rgba(148, 163, 184, 0.22);
-  background: #0b1120;
-  color: #e2e8f0;
+  border-radius: 6px;
+  border: 1px solid var(--fc-border);
+  background: var(--fc-bg-1);
+  color: var(--fc-text-1);
   text-align: left;
   cursor: pointer;
-  transition: border-color 0.14s ease, background 0.14s ease, transform 0.1s ease;
+  transition: border-color 0.12s ease, background 0.12s ease;
 }
 .fc27e-plan-card:hover {
-  border-color: rgba(56, 189, 248, 0.65);
-  background: #132038;
+  border-color: var(--fc-border-strong);
+  background: var(--fc-bg-3);
 }
 .fc27e-plan-card.is-selected {
-  border-color: #38bdf8;
-  background: rgba(14, 165, 233, 0.16);
-  box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.45);
+  border-color: var(--fc-accent);
+  background: var(--fc-accent-soft);
 }
 .fc27e-plan-card.is-featured {
   grid-column: 1 / -1;
 }
 .fc27e-plan-card.is-failed {
-  opacity: 0.62;
+  opacity: 0.58;
 }
 .fc27e-plan-head {
   display: flex;
@@ -14231,17 +14648,17 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
   justify-content: space-between;
   gap: 4px;
   font-size: 11px;
-  font-weight: 800;
+  font-weight: 700;
 }
 .fc27e-plan-metrics {
   display: flex;
   flex-wrap: wrap;
   gap: 5px;
   font-size: 10px;
-  color: #94a3b8;
+  color: var(--fc-text-2);
   font-variant-numeric: tabular-nums;
 }
-.fc27e-plan-metrics strong { color: #f8fafc; }
+.fc27e-plan-metrics strong { color: var(--fc-text-1); }
 
 /* \u2500\u2500\u2500 Non-Common Rarity Badges (Card Overlay & Drawer Rows) \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500 */
 .fc27e-rarity-badge {
@@ -14252,13 +14669,13 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
   padding: 0 4px;
   height: 15px;
   line-height: 15px;
-  border-radius: 4px;
-  font-size: 9px;
-  font-weight: 900;
+  border-radius: 3px;
+  font-size: 8.5px;
+  font-weight: 800;
   letter-spacing: 0.02em;
   white-space: nowrap;
-  box-shadow: 0 2px 5px rgba(0, 0, 0, 0.55);
-  border: 1px solid rgba(255, 255, 255, 0.25);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.5);
+  border: 1px solid rgba(255, 255, 255, 0.2);
 }
 .fc27e-rarity-badge.is-inline {
   position: static;
@@ -14269,38 +14686,38 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
   box-shadow: none;
 }
 .fc27e-rarity-badge.is-rare {
-  background: linear-gradient(135deg, #ca8a04, #eab308);
-  color: #111827;
-  border-color: rgba(254, 240, 138, 0.8);
+  background: #cfa234;
+  color: #14171d;
+  border-color: rgba(254, 240, 138, 0.55);
 }
 .fc27e-rarity-badge.is-totw {
-  background: linear-gradient(135deg, #09090b, #27272a);
-  color: #fde047;
-  border-color: rgba(250, 204, 21, 0.85);
+  background: #14171d;
+  color: var(--fc-gold);
+  border-color: rgba(230, 198, 103, 0.65);
 }
 .fc27e-rarity-badge.is-icon {
-  background: linear-gradient(135deg, #fef3c7, #f5d08a);
-  color: #451a03;
-  border-color: rgba(217, 119, 6, 0.85);
+  background: #f0dfb4;
+  color: #3c2206;
+  border-color: rgba(212, 164, 56, 0.7);
 }
 .fc27e-rarity-badge.is-hero {
-  background: linear-gradient(135deg, #06b6d4, #6366f1);
+  background: #4e6be0;
   color: #fff;
-  border-color: rgba(165, 243, 252, 0.75);
+  border-color: rgba(165, 195, 255, 0.55);
 }
 .fc27e-rarity-badge.is-special {
-  background: linear-gradient(135deg, #a855f7, #ec4899);
+  background: #8849c7;
   color: #fff;
-  border-color: rgba(244, 114, 182, 0.75);
+  border-color: rgba(216, 180, 254, 0.5);
 }
 
 /* \u2500\u2500\u2500 Single-Player Swap Controls & Candidate Picker \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500 */
 .fc27e-swap-btn {
   padding: 2px 6px;
-  border-radius: 5px;
-  border: 1px solid rgba(56, 189, 248, 0.45);
-  background: rgba(14, 165, 233, 0.16);
-  color: #bae6fd;
+  border-radius: 4px;
+  border: 1px solid var(--fc-border-strong);
+  background: var(--fc-bg-3);
+  color: var(--fc-text-1);
   font-size: 10px;
   font-weight: 700;
   line-height: 14px;
@@ -14309,8 +14726,8 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
   transition: background 0.12s ease, border-color 0.12s ease;
 }
 .fc27e-swap-btn:hover {
-  background: rgba(14, 165, 233, 0.32);
-  border-color: rgba(56, 189, 248, 0.85);
+  background: var(--fc-bg-4);
+  border-color: var(--fc-accent);
   color: #fff;
 }
 .fc27e-swap-btn:disabled {
@@ -14318,17 +14735,17 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
   cursor: not-allowed;
 }
 .fc27e-swap-btn.is-active {
-  background: #0284c7;
+  background: var(--fc-accent);
   color: #fff;
-  border-color: #38bdf8;
+  border-color: var(--fc-accent);
 }
 
 .fc27e-swap-picker {
   margin: 4px 0 8px 0;
   padding: 6px;
-  border-radius: 8px;
-  background: #080e1c;
-  border: 1px solid rgba(56, 189, 248, 0.35);
+  border-radius: 6px;
+  background: var(--fc-bg-0);
+  border: 1px solid var(--fc-border-strong);
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -14338,7 +14755,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
   align-items: center;
   justify-content: space-between;
   font-size: 10px;
-  color: #94a3b8;
+  color: var(--fc-text-2);
   padding: 0 2px 2px;
 }
 .fc27e-swap-option {
@@ -14348,50 +14765,51 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
   justify-content: space-between;
   gap: 6px;
   padding: 5px 7px;
-  border-radius: 6px;
-  border: 1px solid rgba(148, 163, 184, 0.18);
-  background: #0f172a;
-  color: #e2e8f0;
+  border-radius: 5px;
+  border: 1px solid var(--fc-border);
+  background: var(--fc-bg-2);
+  color: var(--fc-text-1);
   font-size: 11px;
   text-align: left;
   cursor: pointer;
   transition: border-color 0.12s ease, background 0.12s ease;
 }
 .fc27e-swap-option:hover {
-  border-color: #38bdf8;
-  background: #172554;
+  border-color: var(--fc-accent);
+  background: var(--fc-bg-3);
 }
 
-/* \u2500\u2500\u2500 Segmented Filter Toggle (Fodder Rarity Mode) \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500 */
+/* \u2500\u2500\u2500 Segmented Filter Toggle \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500 */
 .fc27e-seg-toggle {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 4px;
+  gap: 3px;
   padding: 3px;
-  border-radius: 8px;
-  background: #080e1c;
-  border: 1px solid rgba(148, 163, 184, 0.2);
+  border-radius: 6px;
+  background: var(--fc-bg-0);
+  border: 1px solid var(--fc-border);
   margin-bottom: 8px;
 }
 .fc27e-seg-btn {
   padding: 5px 6px;
   border: 1px solid transparent;
-  border-radius: 6px;
+  border-radius: 4px;
   background: transparent;
-  color: #94a3b8;
+  color: var(--fc-text-2);
+  font-family: var(--fc-font);
   font-size: 11px;
   font-weight: 700;
   cursor: pointer;
-  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
 }
 .fc27e-seg-btn:hover {
-  color: #e2e8f0;
-  background: rgba(56, 189, 248, 0.08);
+  color: var(--fc-text-1);
+  background: rgba(255, 255, 255, 0.04);
 }
 .fc27e-seg-btn.is-active {
-  background: rgba(14, 165, 233, 0.22);
-  border-color: rgba(56, 189, 248, 0.55);
-  color: #e0f2fe;
+  background: var(--fc-bg-3);
+  border-color: var(--fc-border-strong);
+  color: #ffffff;
 }
 
 /* \u2500\u2500\u2500 SBC Hub Tile Verdict Badges (UTSBCSetTileView) \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500 */
@@ -14402,73 +14820,73 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
   position: absolute;
   top: 6px;
   right: 6px;
-  z-index: 12;
+  z-index: 4;
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 2px 7px;
-  border-radius: 999px;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang HK", "Noto Sans TC", sans-serif;
-  font-size: 11px;
-  font-weight: 800;
+  padding: 2px 6px;
+  border-radius: 4px;
+  font-family: var(--fc-font);
+  font-size: 10.5px;
+  font-weight: 700;
   line-height: 16px;
   letter-spacing: 0.01em;
   white-space: nowrap;
   cursor: help;
-  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.55);
-  border: 1px solid rgba(255, 255, 255, 0.24);
-  backdrop-filter: blur(4px);
+  background: rgba(20, 23, 29, 0.92);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
+  border: 1px solid rgba(255, 255, 255, 0.14);
 }
 .fc27e-sbc-tile-sub {
   font-size: 9px;
-  font-weight: 800;
+  font-weight: 700;
   padding: 0 4px;
-  border-radius: 4px;
-  background: rgba(0, 0, 0, 0.34);
+  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.1);
   color: inherit;
 }
 
-/* Shared 5-tier verdict color themes */
+/* Shared 5-tier verdict color themes (refined EA charcoal + semantic edge) */
 .fc27e-sbc-tile-badge.is-must_do,
 .fc27e-verdict-pill.is-must_do {
-  background: linear-gradient(135deg, #059669, #10b981);
-  color: #ecfdf5;
-  border-color: rgba(110, 231, 183, 0.75);
+  background: rgba(31, 98, 66, 0.94);
+  color: #dcfce7;
+  border-color: rgba(69, 216, 126, 0.5);
 }
 .fc27e-sbc-tile-badge.is-worth_it,
 .fc27e-verdict-pill.is-worth_it {
-  background: linear-gradient(135deg, #0284c7, #0ea5e9);
-  color: #f0f9ff;
-  border-color: rgba(125, 211, 252, 0.72);
+  background: rgba(45, 82, 166, 0.94);
+  color: #e0ecff;
+  border-color: rgba(99, 146, 255, 0.5);
 }
 .fc27e-sbc-tile-badge.is-gamble,
 .fc27e-verdict-pill.is-gamble {
-  background: linear-gradient(135deg, #7c3aed, #db2777);
-  color: #fdf4ff;
-  border-color: rgba(244, 114, 182, 0.72);
+  background: rgba(114, 52, 148, 0.94);
+  color: #f3e8ff;
+  border-color: rgba(192, 132, 252, 0.5);
 }
 .fc27e-sbc-tile-badge.is-situational,
 .fc27e-verdict-pill.is-situational {
-  background: rgba(51, 65, 85, 0.95);
-  color: #fde68a;
-  border-color: rgba(251, 191, 36, 0.55);
+  background: rgba(42, 48, 61, 0.95);
+  color: #f5d07a;
+  border-color: rgba(240, 180, 76, 0.45);
 }
 .fc27e-sbc-tile-badge.is-skip,
 .fc27e-verdict-pill.is-skip {
-  background: rgba(153, 27, 27, 0.95);
+  background: rgba(138, 34, 34, 0.94);
   color: #fee2e2;
-  border-color: rgba(252, 165, 165, 0.65);
+  border-color: rgba(239, 83, 80, 0.5);
 }
 
 /* \u2500\u2500\u2500 Drawer SBC Value Verdict Card \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500 */
 .fc27e-verdict-card {
   border-left-width: 3px;
 }
-.fc27e-verdict-card.is-must_do { border-left-color: #10b981; }
-.fc27e-verdict-card.is-worth_it { border-left-color: #0ea5e9; }
-.fc27e-verdict-card.is-gamble { border-left-color: #c026d3; }
-.fc27e-verdict-card.is-situational { border-left-color: #f59e0b; }
-.fc27e-verdict-card.is-skip { border-left-color: #ef4444; }
+.fc27e-verdict-card.is-must_do { border-left-color: var(--fc-green); }
+.fc27e-verdict-card.is-worth_it { border-left-color: var(--fc-accent); }
+.fc27e-verdict-card.is-gamble { border-left-color: #a855f7; }
+.fc27e-verdict-card.is-situational { border-left-color: var(--fc-amber); }
+.fc27e-verdict-card.is-skip { border-left-color: var(--fc-danger); }
 
 .fc27e-verdict-head {
   display: flex;
@@ -14484,23 +14902,23 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
   min-width: 0;
   font-size: 12px;
   font-weight: 700;
-  color: #f8fafc;
+  color: var(--fc-text-1);
 }
 .fc27e-verdict-pill {
   display: inline-flex;
   align-items: center;
-  padding: 2px 8px;
-  border-radius: 999px;
-  border: 1px solid rgba(255, 255, 255, 0.22);
-  font-size: 11px;
-  font-weight: 800;
+  padding: 2px 7px;
+  border-radius: 4px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  font-size: 10.5px;
+  font-weight: 700;
   white-space: nowrap;
   flex-shrink: 0;
 }
 .fc27e-verdict-score {
   font-size: 12px;
   font-weight: 800;
-  color: #38bdf8;
+  color: var(--fc-accent);
   font-variant-numeric: tabular-nums;
   flex-shrink: 0;
 }
@@ -14511,11 +14929,11 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
   margin-bottom: 7px;
 }
 .fc27e-stat-val.is-free {
-  color: #34d399;
+  color: var(--fc-green);
 }
 .fc27e-verdict-reward {
   font-size: 11px;
-  color: #cbd5e1;
+  color: var(--fc-text-2);
   margin-bottom: 6px;
   line-height: 1.4;
 }
@@ -14529,7 +14947,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
   margin: 4px 0 8px 0;
   padding-left: 16px;
   font-size: 11px;
-  color: #cbd5e1;
+  color: var(--fc-text-2);
   line-height: 1.45;
 }
 .fc27e-verdict-reasons li + li {
@@ -14549,31 +14967,31 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
   justify-content: center;
   gap: 4px;
   padding: 6px 8px;
-  border-radius: 7px;
-  border: 1px solid rgba(56, 189, 248, 0.35);
-  background: rgba(15, 23, 42, 0.9);
-  color: #bae6fd;
+  border-radius: 5px;
+  border: 1px solid var(--fc-border-strong);
+  background: var(--fc-bg-1);
+  color: var(--fc-text-1);
   font-size: 11px;
   font-weight: 700;
   text-decoration: none;
-  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
 }
 .fc27e-ext-link:hover {
-  background: rgba(14, 165, 233, 0.22);
-  border-color: rgba(56, 189, 248, 0.75);
+  background: var(--fc-bg-3);
+  border-color: var(--fc-accent);
   color: #fff;
 }
 
-/* \u2500\u2500\u2500 Card Overlay Playable Positions Stack (v1.5.0) \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500 */
+/* \u2500\u2500\u2500 Card Overlay Playable Positions Stack \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500 */
 .fc27e-pos-stack {
   position: absolute;
-  top: 28px;
+  top: 25px;
   right: 3px;
-  z-index: 5;
+  z-index: 2;
   display: flex;
   flex-direction: column;
   align-items: flex-end;
-  gap: 2px;
+  gap: 1.5px;
   pointer-events: auto;
   cursor: help;
 }
@@ -14581,69 +14999,68 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
   display: inline-block;
   padding: 0 3.5px;
   border-radius: 3px;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-  font-size: 8.5px;
+  font-family: var(--fc-font);
+  font-size: 8px;
   font-weight: 800;
   line-height: 12px;
   letter-spacing: 0.02em;
-  background: rgba(15, 23, 42, 0.9);
-  color: #e2e8f0;
-  border: 1px solid rgba(148, 163, 184, 0.5);
-  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.55);
+  background: rgba(20, 23, 29, 0.86);
+  color: #d8dee9;
+  border: 1px solid rgba(255, 255, 255, 0.14);
   white-space: nowrap;
 }
 .fc27e-pos-chip.is-primary {
-  background: rgba(2, 132, 199, 0.94);
-  color: #f0f9ff;
-  border-color: rgba(125, 211, 252, 0.85);
+  background: rgba(58, 106, 198, 0.9);
+  color: #ffffff;
+  border-color: rgba(147, 197, 253, 0.45);
 }
 .fc27e-pos-chip.is-more {
-  background: rgba(51, 65, 85, 0.94);
-  color: #fde68a;
-  border-color: rgba(251, 191, 36, 0.65);
+  background: rgba(42, 48, 61, 0.92);
+  color: var(--fc-gold);
+  border-color: rgba(230, 198, 103, 0.35);
 }
 .fc27e-pos-inline {
   font-size: 10px;
   font-weight: 700;
-  color: #7dd3fc;
+  color: var(--fc-accent);
   margin-left: 3px;
 }
 
-/* \u2500\u2500\u2500 SBC Community Rating Pill & Verdict Bar (v1.5.0) \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500 */
+/* \u2500\u2500\u2500 SBC Community Rating Pill & Verdict Bar \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500 */
 .fc27e-sbc-comm-pill {
   display: inline-flex;
   align-items: center;
   gap: 2px;
   padding: 0 5px;
-  border-radius: 999px;
-  font-size: 10px;
-  font-weight: 800;
-  line-height: 15px;
+  border-radius: 3px;
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 14px;
   font-variant-numeric: tabular-nums;
-  border: 1px solid rgba(255, 255, 255, 0.25);
+  border: 1px solid rgba(255, 255, 255, 0.16);
 }
 .fc27e-sbc-comm-pill.is-high {
-  background: rgba(6, 78, 59, 0.95);
-  color: #6ee7b7;
-  border-color: rgba(52, 211, 153, 0.72);
+  background: rgba(24, 84, 57, 0.92);
+  color: #86efac;
+  border-color: rgba(69, 216, 126, 0.45);
 }
 .fc27e-sbc-comm-pill.is-mid {
-  background: rgba(120, 53, 15, 0.95);
+  background: rgba(110, 68, 22, 0.92);
   color: #fde68a;
-  border-color: rgba(251, 191, 36, 0.68);
+  border-color: rgba(240, 180, 76, 0.45);
 }
 .fc27e-sbc-comm-pill.is-low {
-  background: rgba(127, 29, 29, 0.95);
+  background: rgba(122, 32, 32, 0.92);
   color: #fecaca;
-  border-color: rgba(248, 113, 113, 0.72);
+  border-color: rgba(239, 83, 80, 0.45);
 }
 
 .fc27e-comm-box {
   margin-bottom: 7px;
   padding: 7px 9px;
-  border-radius: 8px;
-  background: #0b1120;
-  border: 1px solid rgba(148, 163, 184, 0.2);
+  border-radius: 5px;
+  background: var(--fc-bg-1);
+  border: 1px solid var(--fc-border);
 }
 .fc27e-comm-head {
   display: flex;
@@ -14657,100 +15074,93 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
   font-weight: 800;
   font-variant-numeric: tabular-nums;
 }
-.fc27e-comm-pct.is-high { color: #34d399; }
-.fc27e-comm-pct.is-mid { color: #fbbf24; }
+.fc27e-comm-pct.is-high { color: var(--fc-green); }
+.fc27e-comm-pct.is-mid { color: var(--fc-amber); }
 .fc27e-comm-pct.is-low { color: #f87171; }
 .fc27e-comm-votes {
   font-size: 10px;
-  color: #94a3b8;
+  color: var(--fc-text-2);
   font-variant-numeric: tabular-nums;
 }
 .fc27e-comm-bar-track {
-  height: 6px;
-  border-radius: 999px;
-  background: rgba(239, 68, 68, 0.45);
+  height: 5px;
+  border-radius: 3px;
+  background: rgba(239, 83, 80, 0.35);
   overflow: hidden;
 }
 .fc27e-comm-bar-up {
   height: 100%;
-  border-radius: 999px 0 0 999px;
-  background: linear-gradient(90deg, #059669, #34d399);
+  border-radius: 3px 0 0 3px;
+  background: var(--fc-green);
   transition: width 0.25s ease;
 }
 
-/* \u2500\u2500\u2500 v2.0.0 FUT.to Minimalist Card Polish \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500 */
-.fc27e-meta-badge,
-.fc27e-price-pill,
-.fc27e-pos-chip {
-  backdrop-filter: blur(4px);
-}
-.fc27e-lock-btn {
-  opacity: 0.72;
-}
-.fc27e-card-host:hover .fc27e-lock-btn,
-.fc27e-lock-btn.is-locked {
-  opacity: 1;
-}
-
-/* \u2500\u2500\u2500 v2.0.0 EA Left Navigation Native Tab (FUT.to Full-Workspace Mode) \u2500\u2500\u2500\u2500\u2500\u2500 */
+/* \u2500\u2500\u2500 EA Left Navigation Native Tab (Matches FC 27 Sidebar 1:1) \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500 */
 .fc27e-nav-btn {
   position: relative;
   display: flex !important;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 3px;
+  gap: 4px;
   width: 100%;
   min-height: 58px;
-  padding: 8px 4px;
+  padding: 9px 4px 11px;
   border: none;
-  border-left: 3px solid transparent;
   background: transparent;
-  color: #cbd5e1;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang HK", "Noto Sans TC", sans-serif;
-  font-size: 10px;
-  font-weight: 800;
-  letter-spacing: 0.03em;
+  color: var(--fc-text-2);
+  font-family: var(--fc-font);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
   cursor: pointer;
-  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+.fc27e-nav-btn::after {
+  content: "";
+  position: absolute;
+  bottom: 4px;
+  left: 50%;
+  transform: translateX(-50%) scaleX(0);
+  width: 28px;
+  height: 2.5px;
+  border-radius: 2px;
+  background: #ffffff;
+  transition: transform 0.15s ease;
 }
 .fc27e-nav-btn:hover {
-  background: rgba(56, 189, 248, 0.12);
-  color: #f8fafc;
+  background: rgba(255, 255, 255, 0.04);
+  color: #ffffff;
 }
 .fc27e-nav-btn.is-active {
-  background: rgba(14, 165, 233, 0.2);
-  color: #38bdf8;
-  border-left-color: #38bdf8;
+  background: rgba(255, 255, 255, 0.06);
+  color: #ffffff;
+  font-weight: 700;
+}
+.fc27e-nav-btn.is-active::after {
+  transform: translateX(-50%) scaleX(1);
 }
 .fc27e-nav-icon {
   position: relative;
-  font-size: 17px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
   line-height: 1;
 }
 .fc27e-nav-dot {
   position: absolute;
-  top: -2px;
-  right: -7px;
-  width: 7px;
-  height: 7px;
+  top: -1px;
+  right: -4px;
+  width: 6px;
+  height: 6px;
   border-radius: 999px;
   background: #f59e0b;
-  box-shadow: 0 0 6px rgba(245, 158, 11, 0.75);
+  border: 1.5px solid #1c2028;
 }
 .fc27e-nav-btn.is-live .fc27e-nav-dot {
-  background: #22c55e;
-  box-shadow: 0 0 6px rgba(34, 197, 94, 0.85);
-}
-
-#fc27e-fab.is-backup {
-  padding: 5px 10px;
-  font-size: 11px;
-  opacity: 0.72;
-  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
-}
-#fc27e-fab.is-backup:hover {
-  opacity: 1;
+  background: #10b981;
 }
 
 #fc27e-drawer.is-native-workspace {
@@ -14758,12 +15168,18 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
   right: 0;
   width: auto;
   max-width: none;
-  border-left: 1px solid rgba(56, 189, 248, 0.28);
-  background: rgba(11, 17, 32, 0.98);
-  backdrop-filter: blur(8px);
+  border-left: 1px solid var(--fc-border);
+  background: var(--fc-bg-0);
+  box-shadow: none;
+}
+#fc27e-drawer.is-native-workspace .fc27e-drawer-header {
+  padding: 0 20px;
+}
+#fc27e-drawer.is-native-workspace .fc27e-tabs {
+  padding: 0 18px;
 }
 #fc27e-drawer.is-native-workspace .fc27e-drawer-body {
-  max-width: 1140px;
+  max-width: 1180px;
   width: 100%;
   margin: 0 auto;
   padding: 16px 20px 28px;
@@ -14780,66 +15196,67 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
   }
 }
 
-/* \u2500\u2500\u2500 v2.0.0 Decimal Rating & Softban Guard Pills \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500 */
+/* \u2500\u2500\u2500 Decimal Rating & Softban Guard Pills \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500 */
 .fc27e-decimal-pill {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 2px 8px;
-  border-radius: 999px;
-  background: rgba(14, 165, 233, 0.16);
-  border: 1px solid rgba(56, 189, 248, 0.45);
-  color: #e0f2fe;
+  padding: 2px 7px;
+  border-radius: 4px;
+  background: var(--fc-bg-1);
+  border: 1px solid var(--fc-border-strong);
+  color: var(--fc-text-1);
   font-size: 11px;
-  font-weight: 800;
+  font-weight: 700;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
 .fc27e-decimal-pill small {
   font-size: 10px;
-  font-weight: 700;
-  color: #7dd3fc;
+  font-weight: 600;
+  color: var(--fc-accent);
 }
 .fc27e-softban-pill {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 2px 8px;
-  border-radius: 999px;
+  padding: 2px 7px;
+  border-radius: 4px;
   font-size: 10px;
-  font-weight: 800;
+  font-weight: 700;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
   cursor: help;
 }
 .fc27e-softban-pill.is-safe {
-  background: rgba(16, 185, 129, 0.16);
-  border: 1px solid rgba(52, 211, 153, 0.45);
-  color: #6ee7b7;
+  background: var(--fc-green-soft);
+  border: 1px solid rgba(69, 216, 126, 0.28);
+  color: var(--fc-green);
 }
 .fc27e-softban-pill.is-caution {
-  background: rgba(245, 158, 11, 0.18);
-  border: 1px solid rgba(251, 191, 36, 0.55);
-  color: #fde68a;
+  background: rgba(240, 180, 76, 0.14);
+  border: 1px solid rgba(240, 180, 76, 0.35);
+  color: var(--fc-amber);
 }
 .fc27e-softban-pill.is-danger {
-  background: rgba(239, 68, 68, 0.22);
-  border: 1px solid rgba(248, 113, 113, 0.72);
+  background: var(--fc-danger-soft);
+  border: 1px solid rgba(239, 83, 80, 0.45);
   color: #fecaca;
 }
 
-/* \u2500\u2500\u2500 v2.0.0 Upgraded Inline SBC Workbench \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500 */
+/* \u2500\u2500\u2500 Native Inline SBC Workbench \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500 */
 .fc27e-inline-sbc-bar {
   display: flex;
   flex-direction: column;
   gap: 6px;
   padding: 8px 10px;
   margin-bottom: 8px;
-  border-radius: 10px;
-  background: rgba(15, 23, 42, 0.92);
-  border: 1px solid rgba(56, 189, 248, 0.32);
-  backdrop-filter: blur(6px);
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang HK", "Noto Sans TC", sans-serif;
+  border-radius: 6px;
+  background: var(--fc-bg-2);
+  border: 1px solid var(--fc-border-strong);
+  color: var(--fc-text-1);
+  font-family: var(--fc-font);
+  font-size: 12px;
 }
 .fc27e-inline-sbc-top,
 .fc27e-inline-sbc-actions,
@@ -14859,36 +15276,37 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
   gap: 5px;
 }
 .fc27e-inline-plan-chip {
-  padding: 2px 7px;
-  border-radius: 999px;
-  border: 1px solid rgba(148, 163, 184, 0.3);
-  background: #0b1120;
-  color: #cbd5e1;
+  padding: 3px 7px;
+  border-radius: 4px;
+  border: 1px solid var(--fc-border-strong);
+  background: var(--fc-bg-1);
+  color: var(--fc-text-2);
+  font-family: var(--fc-font);
   font-size: 10px;
   font-weight: 700;
   cursor: pointer;
-  transition: border-color 0.12s ease, background 0.12s ease;
+  transition: border-color 0.12s ease, background 0.12s ease, color 0.12s ease;
 }
 .fc27e-inline-plan-chip:hover {
-  border-color: rgba(56, 189, 248, 0.65);
-  color: #f8fafc;
+  border-color: rgba(255, 255, 255, 0.28);
+  color: var(--fc-text-1);
 }
 .fc27e-inline-plan-chip.is-selected {
-  background: rgba(14, 165, 233, 0.24);
-  border-color: #38bdf8;
-  color: #e0f2fe;
+  background: var(--fc-accent-soft);
+  border-color: var(--fc-accent);
+  color: #ffffff;
 }
 .fc27e-inline-bind-row {
   display: flex;
   align-items: center;
   gap: 6px;
-  padding-top: 4px;
-  border-top: 1px solid rgba(148, 163, 184, 0.16);
+  padding-top: 6px;
+  border-top: 1px solid var(--fc-border);
   font-size: 11px;
-  color: #cbd5e1;
+  color: var(--fc-text-2);
 }
 
-/* \u2500\u2500\u2500 v2.0.0 SBC Hub Native Filter & Sort Toolbar + Tile Actions \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500 */
+/* \u2500\u2500\u2500 SBC Hub Native Filter & Sort Toolbar + Tile Actions \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500 */
 .fc27e-sbc-hub-toolbar {
   display: flex;
   flex-wrap: wrap;
@@ -14896,14 +15314,13 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
   gap: 6px;
   padding: 8px 10px;
   margin: 0 0 10px 0;
-  border-radius: 10px;
-  background: rgba(15, 23, 42, 0.92);
-  border: 1px solid rgba(56, 189, 248, 0.3);
-  backdrop-filter: blur(6px);
-  color: #e2e8f0;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang HK", "Noto Sans TC", sans-serif;
+  border-radius: 6px;
+  background: var(--fc-bg-1);
+  border: 1px solid var(--fc-border);
+  color: var(--fc-text-1);
+  font-family: var(--fc-font);
   font-size: 11px;
-  z-index: 20;
+  z-index: 6;
   grid-column: 1 / -1;
   width: 100%;
   box-sizing: border-box;
@@ -14913,18 +15330,27 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
   min-width: 120px;
   max-width: 240px;
   padding: 5px 8px;
-  border-radius: 7px;
-  border: 1px solid rgba(148, 163, 184, 0.35);
-  background: #0b1120;
-  color: #f8fafc;
+  border-radius: 5px;
+  border: 1px solid var(--fc-border-strong);
+  background: var(--fc-bg-0);
+  color: var(--fc-text-1);
+  font-family: var(--fc-font);
   font-size: 11px;
 }
+.fc27e-hub-search:focus {
+  outline: none;
+  border-color: var(--fc-accent);
+}
 .fc27e-hub-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   padding: 4px 8px;
-  border-radius: 999px;
-  border: 1px solid rgba(148, 163, 184, 0.32);
-  background: #0b1120;
-  color: #cbd5e1;
+  border-radius: 5px;
+  border: 1px solid var(--fc-border);
+  background: var(--fc-bg-2);
+  color: var(--fc-text-2);
+  font-family: var(--fc-font);
   font-size: 11px;
   font-weight: 700;
   cursor: pointer;
@@ -14932,45 +15358,46 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
   transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
 }
 .fc27e-hub-chip:hover {
-  border-color: rgba(56, 189, 248, 0.65);
-  color: #fff;
+  border-color: var(--fc-border-strong);
+  background: var(--fc-bg-3);
+  color: var(--fc-text-1);
 }
 .fc27e-hub-chip.is-active {
-  background: rgba(14, 165, 233, 0.25);
-  border-color: #38bdf8;
-  color: #e0f2fe;
+  background: var(--fc-accent-soft);
+  border-color: var(--fc-accent);
+  color: #ffffff;
 }
 .fc27e-hub-sort {
   padding: 4px 8px;
-  border-radius: 7px;
-  border: 1px solid rgba(148, 163, 184, 0.35);
-  background: #0b1120;
-  color: #f8fafc;
+  border-radius: 5px;
+  border: 1px solid var(--fc-border-strong);
+  background: var(--fc-bg-0);
+  color: var(--fc-text-1);
+  font-family: var(--fc-font);
   font-size: 11px;
   font-weight: 600;
 }
 .fc27e-tile-act {
   border: none;
-  background: rgba(0, 0, 0, 0.32);
+  background: rgba(0, 0, 0, 0.28);
   color: inherit;
-  border-radius: 4px;
+  border-radius: 3px;
   padding: 0 4px;
   font-size: 10px;
   line-height: 15px;
   cursor: pointer;
   pointer-events: auto;
-  transition: transform 0.1s ease, background 0.12s ease;
+  transition: background 0.12s ease;
 }
 .fc27e-tile-act:hover {
-  background: rgba(0, 0, 0, 0.6);
-  transform: scale(1.08);
+  background: rgba(255, 255, 255, 0.2);
 }
 .fc27e-tile-act.is-fav {
-  background: rgba(245, 158, 11, 0.9);
-  color: #111827;
+  background: var(--fc-gold);
+  color: #14171d;
 }
 .fc27e-sbc-tile-host.fc27e-tile-fav {
-  box-shadow: 0 0 0 2px rgba(251, 191, 36, 0.72) !important;
+  box-shadow: 0 0 0 1.5px rgba(230, 198, 103, 0.72) !important;
 }
 .fc27e-sbc-tile-host.fc27e-tile-hidden {
   display: none !important;
@@ -14979,20 +15406,19 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
   opacity: 0.48;
 }
 
-/* \u2500\u2500\u2500 v2.0.0 FUT.to Native Player Detail Bar \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500 */
+/* \u2500\u2500\u2500 Native Player Detail Action Bar (Matches EA Player Details Panel 1:1) \u2500\u2500 */
 .fc27e-detail-bar {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 7px;
   padding: 9px 10px;
   margin-bottom: 8px;
-  border-radius: 10px;
-  background: rgba(15, 23, 42, 0.94);
-  border: 1px solid rgba(56, 189, 248, 0.34);
-  color: #f8fafc;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang HK", "Noto Sans TC", sans-serif;
+  border-radius: 6px;
+  background: var(--fc-bg-2);
+  border: 1px solid var(--fc-border);
+  color: var(--fc-text-1);
+  font-family: var(--fc-font);
   font-size: 11px;
-  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
 }
 .fc27e-detail-head {
   display: flex;
@@ -15011,37 +15437,46 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
   display: inline-flex;
   align-items: center;
   padding: 1px 6px;
-  border-radius: 5px;
+  border-radius: 4px;
   font-size: 10px;
   font-weight: 800;
   color: #fff;
 }
 .fc27e-detail-pos {
   font-size: 11px;
-  font-weight: 800;
-  color: #7dd3fc;
+  font-weight: 700;
+  color: var(--fc-text-1);
 }
 .fc27e-detail-role {
   font-size: 10px;
-  color: #cbd5e1;
-  background: rgba(148, 163, 184, 0.16);
+  color: var(--fc-text-2);
+  background: var(--fc-bg-1);
+  border: 1px solid var(--fc-border);
   padding: 1px 6px;
   border-radius: 4px;
 }
 .fc27e-detail-lock {
-  padding: 2px 7px;
-  border-radius: 6px;
-  border: 1px solid rgba(148, 163, 184, 0.38);
-  background: rgba(30, 41, 59, 0.9);
-  color: #e2e8f0;
-  font-size: 10px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border-radius: 5px;
+  border: 1px solid var(--fc-border-strong);
+  background: var(--fc-bg-3);
+  color: var(--fc-text-1);
+  font-family: var(--fc-font);
+  font-size: 10.5px;
   font-weight: 700;
   cursor: pointer;
   white-space: nowrap;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+.fc27e-detail-lock:hover {
+  background: var(--fc-bg-4);
 }
 .fc27e-detail-lock.is-locked {
-  background: rgba(220, 38, 38, 0.9);
-  border-color: rgba(254, 202, 202, 0.75);
+  background: rgba(198, 40, 40, 0.9);
+  border-color: rgba(255, 180, 180, 0.5);
   color: #fff;
 }
 .fc27e-detail-chips {
@@ -15054,25 +15489,25 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
   align-items: center;
   gap: 3px;
   padding: 2px 6px;
-  border-radius: 6px;
-  background: #0b1120;
-  border: 1px solid rgba(148, 163, 184, 0.22);
-  color: #e2e8f0;
+  border-radius: 4px;
+  background: var(--fc-bg-1);
+  border: 1px solid var(--fc-border);
+  color: var(--fc-text-1);
   font-size: 10px;
   font-weight: 700;
   font-variant-numeric: tabular-nums;
 }
 .fc27e-detail-chip small {
-  color: #94a3b8;
+  color: var(--fc-text-2);
   font-weight: 600;
 }
 .fc27e-detail-chip.is-warn {
-  border-color: rgba(251, 191, 36, 0.55);
-  color: #fde68a;
+  border-color: rgba(240, 180, 76, 0.45);
+  color: var(--fc-amber);
 }
 .fc27e-detail-chip.is-accent {
-  border-color: rgba(56, 189, 248, 0.55);
-  color: #7dd3fc;
+  border-color: rgba(99, 146, 255, 0.42);
+  color: #b4cbff;
 }
 .fc27e-detail-links {
   display: grid;
@@ -15083,32 +15518,33 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 3px;
-  padding: 4px 6px;
-  border-radius: 6px;
-  border: 1px solid rgba(56, 189, 248, 0.35);
-  background: rgba(11, 17, 32, 0.9);
-  color: #bae6fd;
+  gap: 4px;
+  padding: 5px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--fc-border-strong);
+  background: var(--fc-bg-1);
+  color: var(--fc-text-2);
   font-size: 10px;
   font-weight: 700;
   text-decoration: none;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
 }
 .fc27e-detail-link:hover {
-  background: rgba(14, 165, 233, 0.22);
-  border-color: rgba(56, 189, 248, 0.8);
-  color: #fff;
+  background: var(--fc-bg-3);
+  border-color: var(--fc-accent);
+  color: #ffffff;
 }
 
 .fc27e-recipe-badge {
   display: inline-flex;
   align-items: center;
   padding: 1px 6px;
-  border-radius: 5px;
-  background: rgba(14, 165, 233, 0.16);
-  border: 1px solid rgba(56, 189, 248, 0.4);
-  color: #7dd3fc;
+  border-radius: 4px;
+  background: var(--fc-accent-soft);
+  border: 1px solid rgba(99, 146, 255, 0.35);
+  color: #c7d9ff;
   font-size: 10px;
-  font-weight: 800;
+  font-weight: 700;
   font-variant-numeric: tabular-nums;
 }
 `;
@@ -15134,6 +15570,12 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
       }
       if (typeof parsed.enableNativeNav === "boolean") {
         merged.enableNativeNav = parsed.enableNativeNav;
+      }
+      if (typeof parsed.hideFabWhenNativeNav === "boolean") {
+        merged.hideFabWhenNativeNav = parsed.hideFabWhenNativeNav;
+      }
+      if (typeof parsed.enableHeaderSbcActions === "boolean") {
+        merged.enableHeaderSbcActions = parsed.enableHeaderSbcActions;
       }
       if (typeof parsed.enableSbcHubToolbar === "boolean") {
         merged.enableSbcHubToolbar = parsed.enableSbcHubToolbar;
@@ -15345,6 +15787,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
         liveHealthTimer = setInterval(() => {
           ui.setConnectionStatus(isEAWebAppReady(pw) ? "live" : "disconnected");
           ui.syncNativeNav();
+          void ui.syncNativeHeaderSbcActions();
         }, 4e3);
       }
       let attempts = 0;
@@ -15352,6 +15795,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
         attempts += 1;
         installEAPrototypeHooks(handlersRef);
         ui.syncNativeNav();
+        void ui.syncNativeHeaderSbcActions();
         if (!options.customBridge) {
           ui.setConnectionStatus(isEAWebAppReady(pw) ? "live" : "disconnected");
         }
@@ -15371,6 +15815,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
             try {
               installEAPrototypeHooks(handlersRef);
               ui.syncNativeNav();
+              void ui.syncNativeHeaderSbcActions();
               scanVisiblePackOverlay(handlersRef.current);
             } catch {
             }
@@ -15386,9 +15831,9 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
               if (cls.includes("fc27e-") || el.id === "fc27e-drawer" || el.id === "fc27e-fab") {
                 continue;
               }
-              if (/store|unassigned|reveal|pack|listFUTItem|ut-navigation-container|ut-tab-bar/i.test(cls) || Boolean(
+              if (/store|unassigned|reveal|pack|listFUTItem|ut-navigation-container|ut-navigation-bar|ut-tab-bar|sbc/i.test(cls) || Boolean(
                 el.querySelector?.(
-                  ".ut-tab-bar, .ut-store-reveal-modal-list-view, .ut-unassigned-view, .ut-unassigned-items-view"
+                  ".ut-tab-bar, .ut-navigation-bar-view, .ut-store-reveal-modal-list-view, .ut-unassigned-view, .ut-unassigned-items-view"
                 )
               )) {
                 scheduleScan();

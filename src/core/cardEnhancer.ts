@@ -1603,31 +1603,37 @@ export function renderPlayerDetailBar(
   bar.dataset.playerDefId = String(item.definitionId);
   bar.dataset.playerItemId = String(item.id);
 
+  const lockSvg = (isLocked: boolean) =>
+    isLocked
+      ? `<svg class="fc27e-ico fc27e-ico-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.2" y="7.2" width="9.6" height="6.8" rx="1.6"/><path d="M5.4 7.2V5.2a2.6 2.6 0 0 1 5.2 0v2"/></svg>`
+      : `<svg class="fc27e-ico fc27e-ico-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.2" y="7.2" width="9.6" height="6.8" rx="1.6"/><path d="M5.4 7.2V5.1a2.6 2.6 0 0 1 4.8-1.3"/></svg>`;
+  const extSvg = `<svg class="fc27e-ico fc27e-ico-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.5 3H13v3.5"/><path d="M13 3 7.5 8.5"/><path d="M11 9.2V12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h2.8"/></svg>`;
+
   const chips: string[] = [
-    `<span class="fc27e-detail-chip" data-detail="sm-wf" title="花式技巧 / 逆足">⭐ SM ${item.stats.skillMoves}★ / WF ${item.stats.weakFoot}★</span>`,
+    `<span class="fc27e-detail-chip" data-detail="sm-wf" title="花式技巧 / 逆足">SM ${item.stats.skillMoves}★ / WF ${item.stats.weakFoot}★</span>`,
     `<span class="fc27e-detail-chip" data-detail="ps-plus" title="PlayStyle+ 數量${
       item.playStylePlusNames?.length ? `：${esc(item.playStylePlusNames.join('、'))}` : ''
-    }">⚡ PS+ ${item.stats.playStylesPlusCount}${
+    }">PS+ ${item.stats.playStylesPlusCount}${
       item.stats.playStylesCount ? ` · PS ${item.stats.playStylesCount}` : ''
     }</span>`,
     `<span class="fc27e-detail-chip" data-detail="price" title="FUT.GG 參考價${
       afterTaxText ? `（扣除 EA 5% 交易稅實袋約 ${afterTaxText}）` : ''
-    }">💰 ${priceInfo.isEstimated ? '~' : ''}${esc(priceText)}${
+    }">${priceInfo.isEstimated ? '~' : ''}${esc(priceText)}${
       afterTaxText ? ` <small>(稅後 ${esc(afterTaxText)})</small>` : ''
     }</span>`,
   ];
   if (typeof item.relistCount === 'number' && item.relistCount > 0) {
     chips.push(
-      `<span class="fc27e-detail-chip is-warn" data-detail="relist">🔁 重掛 ${item.relistCount} 次</span>`
+      `<span class="fc27e-detail-chip is-warn" data-detail="relist">重掛 ${item.relistCount} 次</span>`
     );
   }
   if (typeof item.boughtFor === 'number' && item.boughtFor > 0) {
     chips.push(
-      `<span class="fc27e-detail-chip" data-detail="bought">🏷️ 買入 ${esc(formatCompactPrice(item.boughtFor))}</span>`
+      `<span class="fc27e-detail-chip" data-detail="bought">買入 ${esc(formatCompactPrice(item.boughtFor))}</span>`
     );
   }
   if (item.isFirstOwner) {
-    chips.push(`<span class="fc27e-detail-chip is-accent" data-detail="first-owner">👑 首任</span>`);
+    chips.push(`<span class="fc27e-detail-chip is-accent" data-detail="first-owner">首任</span>`);
   }
 
   const roleChemText = [meta.bestRole, meta.bestChemStyle].filter(Boolean).join(' · ');
@@ -1646,14 +1652,14 @@ export function renderPlayerDetailBar(
         }
       </div>
       <button type="button" class="fc27e-detail-lock ${locked ? 'is-locked' : ''}" data-detail-act="lock" title="鎖定/解鎖此球員（防 SBC 誤交）">
-        ${locked ? '🔒 已鎖' : '🔓 鎖定'}
+        ${lockSvg(locked)}<span>${locked ? '已鎖定' : '鎖定'}</span>
       </button>
     </div>
     <div class="fc27e-detail-chips">${chips.join('')}</div>
     <div class="fc27e-detail-links">
-      <a class="fc27e-detail-link" href="${esc(links.easySbcUrl)}" target="_blank" rel="noopener noreferrer" data-player-link="easysbc">⚡ EasySBC</a>
-      <a class="fc27e-detail-link" href="${esc(links.futGgUrl)}" target="_blank" rel="noopener noreferrer" data-player-link="futgg">🌐 FUT.GG</a>
-      <a class="fc27e-detail-link" href="${esc(links.futbinUrl)}" target="_blank" rel="noopener noreferrer" data-player-link="futbin">📊 FUTBIN</a>
+      <a class="fc27e-detail-link" href="${esc(links.easySbcUrl)}" target="_blank" rel="noopener noreferrer" data-player-link="easysbc">EasySBC ${extSvg}</a>
+      <a class="fc27e-detail-link" href="${esc(links.futGgUrl)}" target="_blank" rel="noopener noreferrer" data-player-link="futgg">FUT.GG ${extSvg}</a>
+      <a class="fc27e-detail-link" href="${esc(links.futbinUrl)}" target="_blank" rel="noopener noreferrer" data-player-link="futbin">FUTBIN ${extSvg}</a>
     </div>
   `;
 
@@ -1672,7 +1678,7 @@ export function renderPlayerDetailBar(
 /**
  * Idempotently injects/updates fut.to-style Meta tier badge (EasySBC authoritative + 7d cache),
  * non-Common rarity badge, playable positions chip stack, Source+Price pill (FUT.GG R2 real
- * PS5/PC prices), and Lock button.
+ * PS5/PC prices), and monochrome Lock button.
  */
 export function decorateCardElement(
   rootEl: HTMLElement,
@@ -1781,7 +1787,9 @@ export function decorateCardElement(
   }
 
   const lockBtn = overlay.querySelector('.fc27e-lock-btn') as HTMLButtonElement;
-  lockBtn.textContent = locked ? '🔒' : '🔓';
+  lockBtn.innerHTML = locked
+    ? `<svg class="fc27e-ico fc27e-ico-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.2" y="7.2" width="9.6" height="6.8" rx="1.6"/><path d="M5.4 7.2V5.2a2.6 2.6 0 0 1 5.2 0v2"/></svg><span class="fc27e-sr-only">🔒</span>`
+    : `<svg class="fc27e-ico fc27e-ico-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.2" y="7.2" width="9.6" height="6.8" rx="1.6"/><path d="M5.4 7.2V5.1a2.6 2.6 0 0 1 4.8-1.3"/></svg><span class="fc27e-sr-only">🔓</span>`;
   lockBtn.classList.toggle('is-locked', locked);
   lockBtn.onclick = (ev) => {
     ev.stopPropagation();

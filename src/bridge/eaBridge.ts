@@ -3275,6 +3275,9 @@ export function installEAPrototypeHooks(handlersRef: { current: CardHookHandlers
             slotEl?.querySelector?.('.ut-item-view, .item.player') ||
             slotEl;
           if (cardEl && item && Number(item.id ?? 0) > 0 && Number(item.definitionId ?? 0) > 0) {
+            if (cardEl instanceof HTMLElement) {
+              cardEl.dataset.fc27ePitchCard = '1';
+            }
             pw.__FC27E_HOOK_HANDLERS__?.current?.onRenderCard(cardEl, normalizeEAItem(item));
           }
         });

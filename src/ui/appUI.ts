@@ -95,6 +95,30 @@ const STAGE_LABELS: Record<LiveStage, string> = {
   error: '錯誤',
 };
 
+/** Crisp monochrome geometric SVGs matching EA FC 27 Web App native iconography */
+const UI_ICONS = {
+  navLogo: `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2.5 21 7.6 21 16.4 12 21.5 3 16.4 3 7.6 12 2.5"/><path d="M13 6.8 8.8 12.6h3.4l-1.2 4.6 4.2-5.8h-3.4L13 6.8Z" fill="currentColor" stroke="none"/></svg>`,
+  brandMark: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2.5 21 7.6 21 16.4 12 21.5 3 16.4 3 7.6 12 2.5"/><path d="M13 6.8 8.8 12.6h3.4l-1.2 4.6 4.2-5.8h-3.4L13 6.8Z" fill="currentColor" stroke="none"/></svg>`,
+  backChevron: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>`,
+  bolt: `<svg class="fc27e-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.2 1.8 3.6 9h4.1l-.9 5.2L12.4 7H8.3l.9-5.2Z"/></svg>`,
+  layers: `<svg class="fc27e-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m8 2 6 3.2L8 8.4 2 5.2 8 2Z"/><path d="m2 8.4 6 3.2 6-3.2"/><path d="m2 11.4 6 3.2 6-3.2"/></svg>`,
+  doc: `<svg class="fc27e-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="2.2" width="10" height="11.6" rx="1.6"/><path d="M5.6 6h4.8M5.6 8.8h4.8M5.6 11.4h3"/></svg>`,
+  pin: `<svg class="fc27e-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5.5 2.5h5l-.8 4 2 2H4.3l2-2-.8-4Z"/><path d="M8 8.5v5"/></svg>`,
+  inbox: `<svg class="fc27e-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 9.5h3.2l1 1.6h2.6l1-1.6h3.2"/><path d="M3.5 3.5h9l1 6v3.2a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1V9.5l1-6Z"/></svg>`,
+  trash: `<svg class="fc27e-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4.5h10M6.2 4.5V3.1a.9.9 0 0 1 .9-.9h1.8a.9.9 0 0 1 .9.9v1.4"/><path d="M4.5 4.5l.6 8.5a1 1 0 0 0 1 .9h3.8a1 1 0 0 0 1-.9l.6-8.5"/></svg>`,
+  sliders: `<svg class="fc27e-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11"/><circle cx="5.5" cy="4.5" r="1.4" fill="currentColor"/><circle cx="10.5" cy="8" r="1.4" fill="currentColor"/><circle cx="6.5" cy="11.5" r="1.4" fill="currentColor"/></svg>`,
+  pack: `<svg class="fc27e-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="2.2" width="10" height="11.6" rx="1.6"/><path d="M3 6.2h10"/><path d="M6.4 9.5h3.2"/></svg>`,
+  check: `<svg class="fc27e-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m3.5 8.3 3 3 6-6.2"/></svg>`,
+  stop: `<svg class="fc27e-ico" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><rect x="4" y="4" width="8" height="8" rx="1.2"/></svg>`,
+  refresh: `<svg class="fc27e-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.3-3.4"/><path d="M13 2.8v2.7h-2.7"/></svg>`,
+  close: `<svg class="fc27e-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8"/></svg>`,
+  shield: `<svg class="fc27e-ico fc27e-ico-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.2 13 4.2v3.6c0 3.1-2.1 5.2-5 6.2-2.9-1-5-3.1-5-6.2V4.2L8 2.2Z"/></svg>`,
+  star: `<svg class="fc27e-ico fc27e-ico-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true"><path d="m8 2.2 1.8 3.6 4 .6-2.9 2.8.7 4L8 11.3l-3.6 1.9.7-4-2.9-2.8 4-.6L8 2.2Z"/></svg>`,
+  repeat: `<svg class="fc27e-ico fc27e-ico-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.5 2.8 13.5 4.8l-2 2"/><path d="M3 7.5V6.2a1.4 1.4 0 0 1 1.4-1.4h9.1"/><path d="M4.5 13.2 2.5 11.2l2-2"/><path d="M13 8.5v1.3a1.4 1.4 0 0 1-1.4 1.4H2.5"/></svg>`,
+  eyeOff: `<svg class="fc27e-ico fc27e-ico-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 2.5 13.5 13.5"/><path d="M6.4 6.5a2.2 2.2 0 0 0 3.1 3.1"/><path d="M3.2 5.4A7.6 7.6 0 0 0 1.8 8c1.1 2.2 3.4 3.8 6.2 3.8 1.2 0 2.3-.3 3.2-.8"/><path d="M6.5 4.4A6.7 6.7 0 0 1 8 4.2c2.8 0 5.1 1.6 6.2 3.8a7.4 7.4 0 0 1-1.3 1.9"/></svg>`,
+  eye: `<svg class="fc27e-ico fc27e-ico-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1.8 8C2.9 5.8 5.2 4.2 8 4.2s5.1 1.6 6.2 3.8c-1.1 2.2-3.4 3.8-6.2 3.8S2.9 10.2 1.8 8Z"/><circle cx="8" cy="8" r="2"/></svg>`,
+};
+
 const SETTINGS_LS_KEY = 'fc27_enhancer_settings_v1';
 
 export interface AutoRefreshTimings {
@@ -255,8 +279,9 @@ export class AppUI {
   }
 
   /**
-   * Idempotently mounts or removes the FUT.to-style native left navigation item inside EA's `.ut-tab-bar`.
-   * When mounted, the floating FAB automatically shrinks into a subtle backup pill.
+   * Idempotently mounts or removes the EA-native left navigation item inside `.ut-tab-bar`.
+   * When mounted, the floating FAB shrinks to backup mode and automatically hides when
+   * `hideFabWhenNativeNav` is enabled so no floating corner widget clutters the screen.
    */
   public syncNativeNav(): void {
     if (typeof document === 'undefined' || !this.mounted) return;
@@ -265,7 +290,7 @@ export class AppUI {
     if (!this.deps.settings.enableNativeNav || !tabBar) {
       document.querySelectorAll('.fc27e-nav-btn').forEach((el) => el.remove());
       this.nativeNavBtn = null;
-      this.fab?.classList.remove('is-backup');
+      this.fab?.classList.remove('is-backup', 'is-hidden-native');
       if (this.isNativeWorkspaceMode) {
         this.isNativeWorkspaceMode = false;
         this.drawer?.classList.remove('is-native-workspace');
@@ -279,8 +304,8 @@ export class AppUI {
       navBtn.type = 'button';
       navBtn.className = 'ut-tab-bar-item fc27e-nav-btn';
       navBtn.dataset.el = 'fc27e-native-nav';
-      navBtn.title = 'FC 27 Companion Enhancer（FUT.to 原生工作台）';
-      navBtn.innerHTML = `<span class="fc27e-nav-icon">⚡<span class="fc27e-nav-dot"></span></span><span>FC27</span>`;
+      navBtn.title = 'FC 27 Companion Enhancer（原生全頁工作台）';
+      navBtn.innerHTML = `<span class="fc27e-nav-icon">${UI_ICONS.navLogo}<span class="fc27e-nav-dot"></span></span><span>FC27</span>`;
       navBtn.addEventListener('click', (e) => {
         e.preventDefault();
         e.stopPropagation();
@@ -296,6 +321,7 @@ export class AppUI {
     this.nativeNavBtn = navBtn;
     navBtn.classList.toggle('is-active', this.isOpen && this.isNativeWorkspaceMode);
     this.fab?.classList.add('is-backup');
+    this.fab?.classList.toggle('is-hidden-native', Boolean(this.deps.settings.hideFabWhenNativeNav));
 
     if (this.drawer) {
       const rect = tabBar.getBoundingClientRect?.();
@@ -304,6 +330,165 @@ export class AppUI {
     }
 
     this.applyConnectionStatusDom();
+  }
+
+  /**
+   * Idempotently mounts compact EA-styled SBC action controls directly inside EA's native top
+   * navigation header bar (`.ut-navigation-bar-view`) while on an SBC squad/challenge screen,
+   * and removes them cleanly on non-SBC views so other EA screens stay untouched.
+   */
+  public async syncNativeHeaderSbcActions(): Promise<void> {
+    if (typeof document === 'undefined' || !this.mounted) return;
+    if (!this.deps.settings.enableHeaderSbcActions) {
+      document.querySelectorAll('.fc27e-header-sbc-actions').forEach((el) => el.remove());
+      return;
+    }
+
+    const navBars = Array.from(
+      document.querySelectorAll<HTMLElement>('.ut-navigation-bar-view')
+    );
+    if (navBars.length === 0) return;
+
+    const isOnSbcScreen = Boolean(
+      document.querySelector(
+        '.ut-sbc-squad-split-view, .ut-sbc-challenge-requirements-view, .ut-one-click-sbc-work-area-view, .fc27e-inline-sbc-bar, [data-fc27e-sbc-screen="1"]'
+      )
+    );
+    if (!isOnSbcScreen) {
+      document.querySelectorAll('.fc27e-header-sbc-actions').forEach((el) => el.remove());
+      return;
+    }
+
+    const targetNavBar =
+      navBars.find((el) => {
+        if (el.closest?.('#fc27e-drawer')) return false;
+        const st = typeof getComputedStyle === 'function' ? getComputedStyle(el) : null;
+        return !st || (st.display !== 'none' && st.visibility !== 'hidden');
+      }) ?? navBars.find((el) => !el.closest?.('#fc27e-drawer'));
+    if (!targetNavBar) return;
+
+    // Remove stale strips on other nav bars
+    document.querySelectorAll<HTMLElement>('.fc27e-header-sbc-actions').forEach((el) => {
+      if (el.parentElement !== targetNavBar) el.remove();
+    });
+
+    let strip = targetNavBar.querySelector(':scope > .fc27e-header-sbc-actions') as HTMLElement | null;
+    if (!strip) {
+      strip = document.createElement('div');
+      strip.className = 'fc27e-header-sbc-actions';
+      strip.innerHTML = `
+        <button type="button" class="fc27e-hdr-btn is-primary" data-hdr-act="solve" title="智能一鍵求解並填入陣容 (Alt+S)">${UI_ICONS.bolt}<span>一鍵填陣</span></button>
+        <button type="button" class="fc27e-hdr-btn" data-hdr-act="dups" title="只使用重複卡／SBC 倉庫填入">${UI_ICONS.layers}<span>重複卡</span></button>
+        <button type="button" class="fc27e-hdr-btn" data-hdr-act="tpl" title="套用已綁定或常用模板 (Alt+T)">${UI_ICONS.doc}<span data-hdr-el="tpl-label">模板</span></button>
+        <button type="button" class="fc27e-hdr-btn is-success" data-hdr-act="return-tl" style="display:none;" title="將剛提交 SBC 釋放嘅轉會名單同卡送返球會">${UI_ICONS.inbox}<span data-hdr-el="return-tl-label">送返TL</span></button>
+        <span class="fc27e-hdr-divider" aria-hidden="true"></span>
+        <button type="button" class="fc27e-hdr-btn is-icon-only" data-hdr-act="clear" title="清空目前 SBC 陣容" aria-label="清空陣容">${UI_ICONS.trash}</button>
+        <button type="button" class="fc27e-hdr-btn is-icon-only" data-hdr-act="open" title="打開 FC 27 工具面板 (Alt+P)" aria-label="打開工具面板">${UI_ICONS.sliders}</button>
+      `;
+      for (const evName of ['mousedown', 'pointerdown', 'click']) {
+        strip.addEventListener(evName, (e) => e.stopPropagation());
+      }
+      strip.querySelector('[data-hdr-act="solve"]')?.addEventListener('click', () => {
+        void this.handleSolveCurrent('complete');
+      });
+      strip.querySelector('[data-hdr-act="dups"]')?.addEventListener('click', () => {
+        void this.handleSolveCurrent('duplicates_only');
+      });
+      strip.querySelector('[data-hdr-act="tpl"]')?.addEventListener('click', async () => {
+        const challenge = await this.deps.bridge.getCurrentChallenge();
+        const bound = challenge ? this.deps.templateStore.getBoundTemplate(challenge) : null;
+        if (bound) {
+          await this.handleApplyTemplate(bound);
+        } else {
+          this.openDrawer('templates');
+        }
+      });
+      strip.querySelector('[data-hdr-act="return-tl"]')?.addEventListener('click', () => {
+        void this.handleReturnUnblockedTransferToClub();
+      });
+      strip.querySelector('[data-hdr-act="clear"]')?.addEventListener('click', () => {
+        void this.handleClearCurrent();
+      });
+      strip.querySelector('[data-hdr-act="open"]')?.addEventListener('click', () => {
+        this.openDrawer('sbc');
+      });
+      targetNavBar.appendChild(strip);
+    }
+
+    const challenge = await this.deps.bridge.getCurrentChallenge();
+    const boundTpl = challenge ? this.deps.templateStore.getBoundTemplate(challenge) : null;
+    const tplBtn = strip.querySelector('[data-hdr-act="tpl"]') as HTMLButtonElement | null;
+    const tplLabel = strip.querySelector('[data-hdr-el="tpl-label"]') as HTMLElement | null;
+    if (tplBtn && tplLabel) {
+      if (boundTpl) {
+        const shortName = boundTpl.name.length > 9 ? `${boundTpl.name.slice(0, 9)}…` : boundTpl.name;
+        tplLabel.textContent = shortName;
+        tplBtn.title = `已綁定模板「${boundTpl.name}」— 點擊或 Alt+T 立即套用`;
+        tplBtn.dataset.boundTplId = boundTpl.id;
+      } else {
+        tplLabel.textContent = '模板';
+        tplBtn.title = '打開條件模板（或 Alt+T 套用）';
+        delete tplBtn.dataset.boundTplId;
+      }
+    }
+
+    const returnTlBtn = strip.querySelector('[data-hdr-act="return-tl"]') as HTMLButtonElement | null;
+    const returnTlLabel = strip.querySelector('[data-hdr-el="return-tl-label"]') as HTMLElement | null;
+    if (returnTlBtn && returnTlLabel) {
+      const pendingCount = this.pendingReturnTlDefIds.size;
+      if (pendingCount > 0) {
+        returnTlBtn.style.display = '';
+        returnTlLabel.textContent = `送返TL (${pendingCount})`;
+        returnTlBtn.disabled = this.busy;
+      } else {
+        returnTlBtn.style.display = 'none';
+      }
+    }
+
+    const solveBtn = strip.querySelector('[data-hdr-act="solve"]') as HTMLButtonElement | null;
+    const dupsBtn = strip.querySelector('[data-hdr-act="dups"]') as HTMLButtonElement | null;
+    if (solveBtn) solveBtn.disabled = this.busy;
+    if (dupsBtn) dupsBtn.disabled = this.busy;
+  }
+
+  /**
+   * Appends a subtle native inline decimal rating suffix directly beside EA's SBC pitch Rating value.
+   */
+  private syncNativePitchDecimal(dec: SquadDecimalRating | null): void {
+    if (typeof document === 'undefined') return;
+    const ratingHosts = Array.from(
+      document.querySelectorAll<HTMLElement>(
+        '.ut-sbc-challenge-requirements-view .rating, .ut-sbc-challenge-requirements-view .squad-rating, .ut-squad-pitch-view .rating-value, [data-fc27e-pitch-rating]'
+      )
+    );
+    if (ratingHosts.length === 0) return;
+
+    for (const host of ratingHosts) {
+      if (host.closest?.('#fc27e-drawer') || host.closest?.('.fc27e-inline-sbc-bar')) continue;
+      let pill = host.querySelector(':scope > .fc27e-pitch-decimal') as HTMLElement | null;
+      if (!dec || dec.filledCount === 0) {
+        pill?.remove();
+        continue;
+      }
+      if (!pill) {
+        pill = document.createElement('span');
+        pill.className = 'fc27e-pitch-decimal';
+        pill.dataset.el = 'pitch-decimal';
+        host.appendChild(pill);
+      }
+      const decStr = dec.decimalRating.toFixed(2);
+      const gapHtml =
+        dec.pointsToNext > 0 && dec.nextRating <= 99
+          ? `<small>+${dec.pointsToNext}→${dec.nextRating}</small>`
+          : '';
+      pill.innerHTML = `${decStr}${gapHtml ? ` ${gapHtml}` : ''}`;
+      pill.title = `EA 官方精確陣容評分：${dec.integerRating}（小數 ${decStr} · 已放 ${dec.filledCount}/11 人${
+        dec.pointsToNext > 0 && dec.nextRating <= 99
+          ? ` · 再加 ${dec.pointsToNext} 評分點升至 ${dec.nextRating}`
+          : ''
+      }）`;
+      pill.dataset.decimalRating = decStr;
+    }
   }
 
   public setAutoRefreshTimings(timings: Partial<AutoRefreshTimings>): void {
@@ -343,7 +528,7 @@ export class AppUI {
     const fab = document.createElement('button');
     fab.id = 'fc27e-fab';
     fab.type = 'button';
-    fab.innerHTML = `<span class="fc27e-fab-dot"></span><span class="fc27e-fab-label">⚡ FC27</span>`;
+    fab.innerHTML = `<span class="fc27e-fab-dot"></span>${UI_ICONS.brandMark}<span class="fc27e-fab-label">FC27</span>`;
     this.attachDragAndClick(fab);
     document.body.appendChild(fab);
     this.fab = fab;
@@ -357,6 +542,7 @@ export class AppUI {
     this.drawer = drawer;
 
     this.syncNativeNav();
+    void this.syncNativeHeaderSbcActions();
 
     // Clicking any native EA left-nav item automatically exits FUT.to full-workspace mode
     this.nativeNavClickHandler = (e: Event) => {
@@ -424,6 +610,7 @@ export class AppUI {
 
     this.unsubscribeTemplates = this.deps.templateStore.onChange(() => {
       void this.syncInlineSBCBarDom();
+      void this.syncNativeHeaderSbcActions();
     });
 
     this.keyHandler = (e: KeyboardEvent) => {
@@ -484,6 +671,8 @@ export class AppUI {
     document.getElementById('fc27e-fab')?.remove();
     document.getElementById('fc27e-drawer')?.remove();
     document.querySelectorAll('.fc27e-nav-btn').forEach((el) => el.remove());
+    document.querySelectorAll('.fc27e-header-sbc-actions').forEach((el) => el.remove());
+    document.querySelectorAll('.fc27e-pitch-decimal').forEach((el) => el.remove());
     document.querySelectorAll('.fc27e-toast').forEach((el) => el.remove());
     document.querySelectorAll('.fc27e-inline-sbc-bar').forEach((el) => el.remove());
     document.querySelectorAll('.fc27e-inline-pack-bar').forEach((el) => el.remove());
@@ -1726,12 +1915,12 @@ export class AppUI {
     bar.className = 'fc27e-sbc-hub-toolbar';
     bar.style.order = '-9999';
     bar.innerHTML = `
-      <input type="search" class="fc27e-hub-search" data-hub="search" placeholder="🔍 搜尋 SBC 名稱 / 獎勵..." />
-      <button type="button" class="fc27e-hub-chip" data-hub-toggle="onlyFavorites">⭐ 收藏</button>
-      <button type="button" class="fc27e-hub-chip" data-hub-toggle="onlyRepeatable">♻️ 可重複</button>
-      <button type="button" class="fc27e-hub-chip" data-hub-toggle="onlyHighCommunity">👍 好評 ≥75%</button>
-      <button type="button" class="fc27e-hub-chip" data-hub-toggle="onlyWorthDoing">🔥 必做/值得</button>
-      <button type="button" class="fc27e-hub-chip" data-hub-toggle="showHidden">🙈 已隱藏</button>
+      <input type="search" class="fc27e-hub-search" data-hub="search" placeholder="搜尋 SBC 名稱 / 獎勵..." />
+      <button type="button" class="fc27e-hub-chip" data-hub-toggle="onlyFavorites">${UI_ICONS.star}<span>收藏</span></button>
+      <button type="button" class="fc27e-hub-chip" data-hub-toggle="onlyRepeatable">${UI_ICONS.repeat}<span>可重複</span></button>
+      <button type="button" class="fc27e-hub-chip" data-hub-toggle="onlyHighCommunity"><span>好評 ≥75%</span></button>
+      <button type="button" class="fc27e-hub-chip" data-hub-toggle="onlyWorthDoing"><span>必做 / 值得</span></button>
+      <button type="button" class="fc27e-hub-chip" data-hub-toggle="showHidden">${UI_ICONS.eyeOff}<span>已隱藏</span></button>
       <select class="fc27e-hub-sort" data-hub="sort" aria-label="SBC 排序">
         <option value="default">排序：預設（收藏置頂）</option>
         <option value="community_desc">排序：社群好評高→低</option>
@@ -1739,9 +1928,9 @@ export class AppUI {
         <option value="cost_asc">排序：預估成本低→高</option>
         <option value="name_asc">排序：名稱 A→Z</option>
       </select>
-      <button type="button" class="fc27e-btn fc27e-btn-sm" data-hub="unhide-all" style="display:none;">👁 全部還原</button>
+      <button type="button" class="fc27e-btn fc27e-btn-sm" data-hub="unhide-all" style="display:none;">${UI_ICONS.eye}<span>全部還原</span></button>
       ${this.renderSoftbanPillHtml()}
-      <span style="margin-left:auto;color:#94a3b8;font-size:10px;" data-hub="count"></span>
+      <span style="margin-left:auto;color:var(--fc-text-2);font-size:10px;" data-hub="count"></span>
     `;
 
     for (const evName of ['mousedown', 'pointerdown', 'click', 'keydown']) {
@@ -1775,7 +1964,7 @@ export class AppUI {
       const restored = this.sbcHubPrefs.unhideAll();
       if (restored > 0) {
         this.redecorateVisibleCards();
-        this.showToast(`👁 已還原 ${restored} 個已隱藏 SBC`, 'info');
+        this.showToast(`已還原 ${restored} 個已隱藏 SBC`, 'info');
       }
     });
 
@@ -1794,17 +1983,17 @@ export class AppUI {
       if (searchEl && document.activeElement !== searchEl && searchEl.value !== f.searchQuery) {
         searchEl.value = f.searchQuery;
       }
-      const toggleLabels: Record<string, { active: boolean; text: string }> = {
+      const toggleLabels: Record<string, { active: boolean; html: string }> = {
         onlyFavorites: {
           active: f.onlyFavorites,
-          text: counts.favoriteCount > 0 ? `⭐ 收藏 (${counts.favoriteCount})` : '⭐ 收藏',
+          html: `${UI_ICONS.star}<span>${counts.favoriteCount > 0 ? `收藏 (${counts.favoriteCount})` : '收藏'}</span>`,
         },
-        onlyRepeatable: { active: f.onlyRepeatable, text: '♻️ 可重複' },
-        onlyHighCommunity: { active: f.onlyHighCommunity, text: '👍 好評 ≥75%' },
-        onlyWorthDoing: { active: f.onlyWorthDoing, text: '🔥 必做/值得' },
+        onlyRepeatable: { active: f.onlyRepeatable, html: `${UI_ICONS.repeat}<span>可重複</span>` },
+        onlyHighCommunity: { active: f.onlyHighCommunity, html: '<span>好評 ≥75%</span>' },
+        onlyWorthDoing: { active: f.onlyWorthDoing, html: '<span>必做 / 值得</span>' },
         showHidden: {
           active: f.showHidden,
-          text: counts.hiddenCount > 0 ? `🙈 已隱藏 (${counts.hiddenCount})` : '🙈 已隱藏',
+          html: `${UI_ICONS.eyeOff}<span>${counts.hiddenCount > 0 ? `已隱藏 (${counts.hiddenCount})` : '已隱藏'}</span>`,
         },
       };
       bar.querySelectorAll<HTMLButtonElement>('[data-hub-toggle]').forEach((btn) => {
@@ -1812,7 +2001,7 @@ export class AppUI {
         const info = toggleLabels[key];
         if (!info) return;
         btn.classList.toggle('is-active', info.active);
-        btn.textContent = info.text;
+        btn.innerHTML = info.html;
       });
       const sortEl = bar.querySelector('[data-hub="sort"]') as HTMLSelectElement | null;
       if (sortEl && sortEl.value !== f.sortBy) {
@@ -1936,7 +2125,7 @@ export class AppUI {
   } {
     if (!dec || dec.filledCount === 0) {
       return {
-        html: '📊 OVR —',
+        html: 'OVR —',
         title: '精確小數陣容評分（填入球員後即時計算）',
       };
     }
@@ -1946,7 +2135,7 @@ export class AppUI {
         ? ` <small>· 差 ${dec.pointsToNext} 分升 ${dec.nextRating}</small>`
         : '';
     return {
-      html: `📊 ${decStr}${gapHtml}`,
+      html: `OVR ${decStr}${gapHtml}`,
       title: `EA 官方精確陣容評分：${dec.integerRating}（小數 ${decStr} · 已放 ${dec.filledCount}/11 人${
         dec.pointsToNext > 0 && dec.nextRating <= 99
           ? ` · 再加 ${dec.pointsToNext} 評分點升至 ${dec.nextRating}`
@@ -1970,6 +2159,7 @@ export class AppUI {
         ? String(this.liveDecimalRating.pointsToNext)
         : '';
     });
+    this.syncNativePitchDecimal(this.liveDecimalRating);
   }
 
   public async handleApplyBoundOrDefaultTemplate(): Promise<void> {
@@ -1996,6 +2186,7 @@ export class AppUI {
   private async syncInlineSBCBarDom(): Promise<void> {
     if (typeof document === 'undefined') return;
     const bars = Array.from(document.querySelectorAll<HTMLElement>('.fc27e-inline-sbc-bar'));
+    void this.syncNativeHeaderSbcActions();
     if (bars.length === 0) return;
 
     const challenge = await this.deps.bridge.getCurrentChallenge();
@@ -2010,6 +2201,7 @@ export class AppUI {
             ? calcSquadRatingDecimal(this.lastTradResult.squad.map((p) => p?.rating ?? 0))
             : null);
     const decFmt = this.formatDecimalPillContent(effectiveDec);
+    this.syncNativePitchDecimal(effectiveDec);
 
     let verdictBadgeHtml = '';
     let verdictClass = 'fc27e-verdict-pill';
@@ -2098,14 +2290,14 @@ export class AppUI {
         if (boundTpl) {
           const shortName =
             boundTpl.name.length > 12 ? `${boundTpl.name.slice(0, 12)}…` : boundTpl.name;
-          tplBtn.textContent = `📋 ${shortName}`;
+          tplBtn.innerHTML = `${UI_ICONS.doc}<span>${this.escapeHtml(shortName)}</span>`;
           tplBtn.title = `已綁定模板「${boundTpl.name}」${
             boundTpl.recipeText ? ` (${boundTpl.recipeText})` : ''
           } — 點擊或 Alt+T 立即套用`;
           tplBtn.dataset.boundTplId = boundTpl.id;
         } else {
-          tplBtn.textContent = '📋 套用模板';
-          tplBtn.title = '打開模板頁（按 📌 可為呢個 SBC 綁定專屬模板，Alt+T 一鍵套用）';
+          tplBtn.innerHTML = `${UI_ICONS.doc}<span>套用模板</span>`;
+          tplBtn.title = '打開模板頁（按綁定圖示可為呢個 SBC 綁定專屬模板，Alt+T 一鍵套用）';
           delete tplBtn.dataset.boundTplId;
         }
       }
@@ -2115,7 +2307,7 @@ export class AppUI {
         if (this.inlineBindOpen && challenge) {
           bindRow.style.display = '';
           bindRow.innerHTML = `
-            <span>📌 綁定模板到此 SBC：</span>
+            <span>綁定模板到此 SBC：</span>
             <select class="fc27e-hub-sort" data-act="bind-select" style="flex:1;min-width:140px;">
               <option value="">（未綁定）</option>
               ${allTemplates
@@ -2140,7 +2332,7 @@ export class AppUI {
         const pendingCount = this.pendingReturnTlDefIds.size;
         if (pendingCount > 0) {
           returnTlBtn.style.display = '';
-          returnTlBtn.textContent = `📥 轉會同卡送返球會 (${pendingCount})`;
+          returnTlBtn.innerHTML = `${UI_ICONS.inbox}<span>轉會同卡送返球會 (${pendingCount})</span>`;
           returnTlBtn.disabled = this.busy;
         } else {
           returnTlBtn.style.display = 'none';
@@ -2182,7 +2374,7 @@ export class AppUI {
     bar.innerHTML = `
       <div class="fc27e-inline-sbc-top">
         <div class="fc27e-inline-sbc-meta">
-          <span class="fc27e-decimal-pill" data-el="decimal-pill">📊 OVR —</span>
+          <span class="fc27e-decimal-pill" data-el="decimal-pill">OVR —</span>
           <span class="fc27e-verdict-pill" data-el="inline-verdict" style="display:none;"></span>
         </div>
         <div class="fc27e-inline-sbc-meta">
@@ -2191,13 +2383,13 @@ export class AppUI {
         </div>
       </div>
       <div class="fc27e-inline-sbc-actions">
-        <button type="button" class="fc27e-btn fc27e-btn-primary fc27e-btn-sm" data-act="solve">⚡ 智能一鍵填陣</button>
-        <button type="button" class="fc27e-btn fc27e-btn-sm" data-act="dups">💧 只交重複卡</button>
-        <button type="button" class="fc27e-btn fc27e-btn-sm" data-act="tpl">📋 套用模板</button>
-        <button type="button" class="fc27e-btn fc27e-btn-sm" data-act="bind-toggle" title="綁定常用模板到呢個 SBC（之後一按或 Alt+T 即用）">📌</button>
-        <button type="button" class="fc27e-btn fc27e-btn-success fc27e-btn-sm" data-act="return-tl" style="display:none;" title="將剛才提交 SBC 所釋放嘅轉會名單同卡送返球會">📥 轉會同卡送返球會</button>
-        <button type="button" class="fc27e-btn fc27e-btn-sm" data-act="clear" title="清空目前陣容">🧹</button>
-        <button type="button" class="fc27e-btn fc27e-btn-sm" data-act="open">⚙️ 工具箱</button>
+        <button type="button" class="fc27e-btn fc27e-btn-primary fc27e-btn-sm" data-act="solve">${UI_ICONS.bolt}<span>智能一鍵填陣</span></button>
+        <button type="button" class="fc27e-btn fc27e-btn-sm" data-act="dups">${UI_ICONS.layers}<span>只交重複卡</span></button>
+        <button type="button" class="fc27e-btn fc27e-btn-sm" data-act="tpl">${UI_ICONS.doc}<span>套用模板</span></button>
+        <button type="button" class="fc27e-btn fc27e-btn-sm" data-act="bind-toggle" title="綁定常用模板到呢個 SBC（之後一按或 Alt+T 即用）" aria-label="綁定模板">${UI_ICONS.pin}</button>
+        <button type="button" class="fc27e-btn fc27e-btn-success fc27e-btn-sm" data-act="return-tl" style="display:none;" title="將剛才提交 SBC 所釋放嘅轉會名單同卡送返球會">${UI_ICONS.inbox}<span>轉會同卡送返球會</span></button>
+        <button type="button" class="fc27e-btn fc27e-btn-sm" data-act="clear" title="清空目前陣容" aria-label="清空陣容">${UI_ICONS.trash}</button>
+        <button type="button" class="fc27e-btn fc27e-btn-sm" data-act="open">${UI_ICONS.sliders}<span>面板</span></button>
       </div>
       <div class="fc27e-inline-bind-row" data-el="inline-bind-row" style="display:none;"></div>
       <div class="fc27e-inline-plans" data-el="inline-plans" style="display:none;"></div>
@@ -2249,7 +2441,7 @@ export class AppUI {
         this.showToast(`已取消「${challenge.name}」嘅模板綁定`, 'info');
       } else if (this.deps.templateStore.bindToChallenge(challenge, tplId)) {
         const tpl = this.deps.templateStore.getById(tplId);
-        this.showToast(`📌 已將模板「${tpl?.name ?? tplId}」綁定至「${challenge.name}」`, 'success');
+        this.showToast(`已將模板「${tpl?.name ?? tplId}」綁定至「${challenge.name}」`, 'success');
       }
       this.inlineBindOpen = false;
       void this.syncInlineSBCBarDom();
@@ -2277,11 +2469,11 @@ export class AppUI {
       bar = document.createElement('div');
       bar.className = 'fc27e-inline-pack-bar';
       bar.innerHTML = `
-        <span class="fc27e-inline-pack-meta" data-el="pack-bar-meta">🎁 開包／未分配</span>
-        <button type="button" class="fc27e-btn fc27e-btn-success fc27e-btn-sm" data-act="smart-org" title="新卡入球會、不可交易重複入 SBC 倉庫、可交易重複入轉會名單（絕不 Quick Sell）">🧹 一鍵全整理</button>
-        <button type="button" class="fc27e-btn fc27e-btn-primary fc27e-btn-sm" data-act="dup-storage" title="只將不可交易重複卡批量送入 SBC 倉庫">📦 重複卡入倉庫</button>
-        <button type="button" class="fc27e-btn fc27e-btn-danger fc27e-btn-sm" data-act="abort">⏹ 停止</button>
-        <button type="button" class="fc27e-btn fc27e-btn-sm" data-act="open-pack" title="打開開包與設定分頁">⚙️ 工具箱</button>
+        <span class="fc27e-inline-pack-meta" data-el="pack-bar-meta">${UI_ICONS.pack}<span>開包／未分配</span></span>
+        <button type="button" class="fc27e-btn fc27e-btn-success fc27e-btn-sm" data-act="smart-org" title="新卡入球會、不可交易重複入 SBC 倉庫、可交易重複入轉會名單（絕不 Quick Sell）">${UI_ICONS.check}<span>一鍵全整理</span></button>
+        <button type="button" class="fc27e-btn fc27e-btn-primary fc27e-btn-sm" data-act="dup-storage" title="只將不可交易重複卡批量送入 SBC 倉庫">${UI_ICONS.inbox}<span>重複卡入倉庫</span></button>
+        <button type="button" class="fc27e-btn fc27e-btn-danger fc27e-btn-sm" data-act="abort">${UI_ICONS.stop}<span>停止</span></button>
+        <button type="button" class="fc27e-btn fc27e-btn-sm" data-act="open-pack" title="打開開包與設定分頁">${UI_ICONS.sliders}<span>面板</span></button>
         <span class="fc27e-inline-status"></span>
       `;
       const blockParentGestures = (e: Event) => {
@@ -2304,21 +2496,21 @@ export class AppUI {
     const metaEl = bar.querySelector('[data-el="pack-bar-meta"]');
     if (metaEl) {
       if (typeof stats?.totalCount === 'number' && stats.totalCount > 0) {
-        metaEl.textContent =
+        metaEl.innerHTML =
           typeof stats.duplicateCount === 'number'
-            ? `🎁 開包結果：${stats.totalCount} 張（重複 ${stats.duplicateCount}）`
-            : `🎁 開包結果：${stats.totalCount} 張`;
+            ? `${UI_ICONS.pack}<span>開包結果：${stats.totalCount} 張（重複 ${stats.duplicateCount}）</span>`
+            : `${UI_ICONS.pack}<span>開包結果：${stats.totalCount} 張</span>`;
       } else {
-        metaEl.textContent = '🎁 開包／未分配一鍵處理';
+        metaEl.innerHTML = `${UI_ICONS.pack}<span>開包／未分配一鍵處理</span>`;
       }
     }
 
     const dupBtn = bar.querySelector('[data-act="dup-storage"]');
     if (dupBtn) {
-      dupBtn.textContent =
+      dupBtn.innerHTML =
         typeof stats?.duplicateCount === 'number' && stats.duplicateCount > 0
-          ? `📦 重複卡入倉庫 (${stats.duplicateCount})`
-          : '📦 重複卡入倉庫';
+          ? `${UI_ICONS.inbox}<span>重複卡入倉庫 (${stats.duplicateCount})</span>`
+          : `${UI_ICONS.inbox}<span>重複卡入倉庫</span>`;
     }
 
     this.syncLiveStatusDom();
@@ -3459,13 +3651,15 @@ export class AppUI {
     this.drawer.innerHTML = `
       <div class="fc27e-drawer-header">
         <div class="fc27e-brand">
-          <span>⚡ FC27 Enhancer</span>
+          <button type="button" class="fc27e-ws-back" data-action="close" title="返回 EA 主畫面" aria-label="返回">${UI_ICONS.backChevron}</button>
+          ${UI_ICONS.brandMark}
+          <span>FC27 Enhancer</span>
           <span class="fc27e-version-tag" data-el="plugin-version">v${PLUGIN_VERSION}</span>
           <span class="fc27e-mode-badge ${status !== 'live' ? 'is-mock' : ''}">${modeLabel}</span>
         </div>
         <div class="fc27e-row">
-          <button type="button" class="fc27e-btn fc27e-btn-sm" data-action="reload" title="熱重載插件">↻ 重載</button>
-          <button type="button" class="fc27e-btn fc27e-btn-sm" data-action="close" aria-label="關閉">✕</button>
+          <button type="button" class="fc27e-btn fc27e-btn-sm" data-action="reload" title="熱重載插件">${UI_ICONS.refresh}<span>重載</span></button>
+          <button type="button" class="fc27e-btn fc27e-btn-sm" data-action="close" aria-label="關閉">${UI_ICONS.close}</button>
         </div>
       </div>
       <div class="fc27e-tabs">
@@ -3483,8 +3677,10 @@ export class AppUI {
     `;
     this.syncLiveStatusDom();
 
-    this.drawer.querySelector('[data-action="close"]')?.addEventListener('click', () => {
-      this.closeDrawer();
+    this.drawer.querySelectorAll('[data-action="close"]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.closeDrawer();
+      });
     });
     this.drawer.querySelector('[data-action="reload"]')?.addEventListener('click', () => {
       this.deps.onHotReload?.();
@@ -3542,7 +3738,7 @@ export class AppUI {
       body.innerHTML = `${selectorHtml}
         <div class="fc27e-card">
           <div class="fc27e-card-title">尚未偵測到 SBC 挑戰</div>
-          <p style="margin:0;color:#94a3b8;">請先喺 FC 27 Web App 打開任何傳統或 Streamlined SBC 畫面，再按「智能一鍵填陣」。</p>
+          <p style="margin:0;color:var(--fc-text-2);">請先喺 FC 27 Web App 打開任何傳統或 Streamlined SBC 畫面，再按「智能一鍵填陣」。</p>
         </div>`;
       return;
     }
@@ -3609,7 +3805,7 @@ export class AppUI {
         )}</div>`;
         cashLblHtml = `<div class="fc27e-stat-lbl">你實付 (${assessment.untradeableCoveragePct ?? 0}% UT)</div>`;
       } else {
-        cashValHtml = `<div class="fc27e-stat-val" data-el="verdict-cash" style="font-size:12px;color:#94a3b8;">待求解</div>`;
+        cashValHtml = `<div class="fc27e-stat-val" data-el="verdict-cash" style="font-size:12px;color:var(--fc-text-2);">待求解</div>`;
         cashLblHtml = `<div class="fc27e-stat-lbl">按求解計實付</div>`;
       }
 
@@ -3809,7 +4005,7 @@ export class AppUI {
                             </span>
                             <span class="fc27e-row" style="gap:3px;flex-shrink:0;">
                               ${renderBadges(c.player)}
-                              <span style="color:#94a3b8;font-size:10px;">OVR ${c.squadRating} · 💰${formatCompactPrice(
+                              <span style="color:var(--fc-text-2);font-size:10px;">OVR ${c.squadRating} · 💰${formatCompactPrice(
                                 c.coinValue
                               )}</span>
                             </span>
@@ -3891,7 +4087,7 @@ export class AppUI {
             <span>${activePlan ? `${activePlan.badge} ${activePlan.name}` : '求解結果'} ${
                 this.lastTradResult.success ? '✅ 達標' : '⚠️ 部分符合'
               }</span>
-            <span style="font-size:11px;color:#94a3b8;">${this.lastTradResult.elapsedMs}ms</span>
+            <span style="font-size:11px;color:var(--fc-text-2);">${this.lastTradResult.elapsedMs}ms</span>
           </div>
           <div style="display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:5px;margin-bottom:8px;">
             <div class="fc27e-stat" title="EA 官方 11 人精確公式（小數 ${
@@ -3915,7 +4111,7 @@ export class AppUI {
             <div class="fc27e-stat"><div class="fc27e-stat-val">${formatCompactPrice(this.lastTradResult.totalCoinValue)}</div><div class="fc27e-stat-lbl">預估金幣</div></div>
             <div class="fc27e-stat"><div class="fc27e-stat-val">${sbsCost}</div><div class="fc27e-stat-lbl">Streamline分</div></div>
           </div>
-          <div style="font-size:11px;color:#94a3b8;margin-bottom:4px;">
+          <div style="font-size:11px;color:var(--fc-text-2);margin-bottom:4px;">
             來源：倉庫 ${this.lastTradResult.usedScopesSummary.storage} · 重複卡 ${this.lastTradResult.usedScopesSummary.duplicate} · 球會 ${this.lastTradResult.usedScopesSummary.club} · 未分配 ${this.lastTradResult.usedScopesSummary.unassigned}${(() => {
               const dupUnblock = countTransferListSlotsFreed(this.lastTradResult!.squad).dupUnblock;
               return dupUnblock > 0 ? ` · <strong style="color:#34d399;">📤 提交後可送回轉會同卡 ${dupUnblock} 位</strong>` : '';
@@ -4025,8 +4221,8 @@ export class AppUI {
                             </span>
                             <span class="fc27e-row" style="gap:3px;flex-shrink:0;">
                               ${renderBadges(c.player)}
-                              <strong style="color:#38bdf8;font-size:10px;">+${calcStreamlinedItemScore(c.player)}</strong>
-                              <span style="color:#94a3b8;font-size:10px;">💰${formatCompactPrice(c.coinValue)}</span>
+                              <strong style="color:var(--fc-accent);font-size:10px;">+${calcStreamlinedItemScore(c.player)}</strong>
+                              <span style="color:var(--fc-text-2);font-size:10px;">💰${formatCompactPrice(c.coinValue)}</span>
                             </span>
                           </button>`
                             )
@@ -4040,7 +4236,7 @@ export class AppUI {
                 </span>
                 <span class="fc27e-row" style="gap:3px;flex-shrink:0;">
                   ${renderBadges(p)}
-                  <strong style="color:#38bdf8;font-size:11px;">+${calcStreamlinedItemScore(p)}</strong>
+                  <strong style="color:var(--fc-accent);font-size:11px;">+${calcStreamlinedItemScore(p)}</strong>
                   <button type="button" class="fc27e-swap-btn" data-swap-stream="${idx}" title="單點即時更換此張卡">🔄 換</button>
                   <button type="button" class="fc27e-swap-btn ${pickerOpen ? 'is-active' : ''}" data-pick-stream="${idx}" title="展開候選替代球員清單">▾</button>
                 </span>
@@ -4056,7 +4252,7 @@ export class AppUI {
             <span>${esc(st.name)}</span>
             <span class="fc27e-row" style="gap:4px;">${softbanPillHtml}${poolBadgeHtml}<span class="fc27e-chip is-pass">FC 27 分數制</span></span>
           </div>
-          <div style="display:flex;justify-content:space-between;font-size:11px;margin-bottom:4px;color:#cbd5e1;">
+          <div style="display:flex;justify-content:space-between;font-size:11px;margin-bottom:4px;color:var(--fc-text-2);">
             <span>目前進度：<strong>${st.currentScore}</strong> / ${st.targetScore}</span>
             <span>${pct}%</span>
           </div>
@@ -4279,7 +4475,7 @@ export class AppUI {
                 <span class="fc27e-chip">${t.targetMode === 'streamlined' ? '分數制' : '11 人'}</span>
               </span>
             </div>
-            <div style="font-size:11px;color:#94a3b8;">${esc(t.description)}</div>
+            <div style="font-size:11px;color:var(--fc-text-2);">${esc(t.description)}</div>
             <div class="fc27e-row">
               <button type="button" class="fc27e-btn fc27e-btn-primary fc27e-btn-sm" data-tpl-apply="${esc(t.id)}">套用模板</button>
               ${
@@ -4304,7 +4500,7 @@ export class AppUI {
         <div style="display:flex;flex-direction:column;gap:6px;">
           <input class="fc27e-input" data-el="tpl-name" placeholder="模板名稱，例如：84 隊精準配比 / 82-84 倉儲清倉" />
           <input class="fc27e-input" data-el="tpl-recipe" placeholder="多段配方（選填），例：2x85 + 7x84 + 2x82 或 1x84 TOTW + 10x82 Rare" />
-          <div style="font-size:10px;color:#94a3b8;">留空則按下方 OVR 區間填陣；填寫配方時會嚴格按分段數量抽取。</div>
+          <div style="font-size:10px;color:var(--fc-text-2);">留空則按下方 OVR 區間填陣；填寫配方時會嚴格按分段數量抽取。</div>
           <div class="fc27e-grid-2">
             <input class="fc27e-input" data-el="tpl-min" type="number" min="45" max="99" placeholder="最低 OVR" value="81" />
             <input class="fc27e-input" data-el="tpl-max" type="number" min="45" max="99" placeholder="最高 OVR" value="84" />
@@ -4617,7 +4813,7 @@ export class AppUI {
             <div class="fc27e-stat"><div class="fc27e-stat-val">${report.totalStorage}</div><div class="fc27e-stat-lbl">SBC 倉庫</div></div>
             <div class="fc27e-stat"><div class="fc27e-stat-val">${report.totalDuplicates}</div><div class="fc27e-stat-lbl">重複卡</div></div>
           </div>
-          <div style="font-size:11px;color:#94a3b8;margin-top:8px;">
+          <div style="font-size:11px;color:var(--fc-text-2);margin-top:8px;">
             符合總卡數：${report.totalCards}（保護鎖定 ${report.totalProtected}、未分配 ${report.totalUnassigned}${
               report.totalTransfer > 0 ? `、轉會名單閒置 ${report.totalTransfer}` : ''
             }${
@@ -4657,7 +4853,7 @@ export class AppUI {
                         </tr>`
                       )
                       .join('')
-                  : '<tr><td colspan="6" style="text-align:center;color:#94a3b8;padding:10px;">目前篩選範圍下無符合嘅肥料卡</td></tr>'
+                  : '<tr><td colspan="6" style="text-align:center;color:var(--fc-text-2);padding:10px;">目前篩選範圍下無符合嘅肥料卡</td></tr>'
               }
             </tbody>
           </table>
@@ -4715,10 +4911,10 @@ export class AppUI {
           <span>開包重複卡 & 轉會名單整理</span>
           <span class="fc27e-chip">${storageChip}</span>
         </div>
-        <div style="font-size:12px;color:#cbd5e1;margin-bottom:4px;">
+        <div style="font-size:12px;color:var(--fc-text-2);margin-bottom:4px;">
           ${unassignedText} · ${transferText}
         </div>
-        <div style="font-size:11px;color:#94a3b8;margin-bottom:8px;display:flex;justify-content:space-between;align-items:center;gap:6px;">
+        <div style="font-size:11px;color:var(--fc-text-2);margin-bottom:8px;display:flex;justify-content:space-between;align-items:center;gap:6px;">
           <span>${clubCacheText}</span>
           <button type="button" class="fc27e-btn fc27e-btn-sm" data-el="btn-refresh-pool-pack" title="手動完整重新讀取球會、SBC 倉庫、轉會名單與未分配">↻ 刷新卡池</button>
         </div>
@@ -4731,11 +4927,11 @@ export class AppUI {
         <div style="border-top:1px solid rgba(148,163,184,0.16);margin-top:8px;padding-top:6px;">
           <label class="fc27e-toggle-row"><span>⚡ 跳過開包動畫（即時直入開包結果，避免卡頓）</span><input type="checkbox" data-s="skipPackAnimation" ${s.skipPackAnimation ? 'checked' : ''} /></label>
           <div class="fc27e-toggle-row">
-            <span style="font-size:11px;color:#94a3b8;">保留高分 Walkout 動畫門檻（OVR，0 = 全部跳過）</span>
+            <span style="font-size:11px;color:var(--fc-text-2);">保留高分 Walkout 動畫門檻（OVR，0 = 全部跳過）</span>
             <input type="number" class="fc27e-input" style="width:74px;" data-s="skipPackAnimationKeepMinOvr" value="${s.skipPackAnimationKeepMinOvr}" min="0" max="99" />
           </div>
         </div>
-        <div class="fc27e-queue-status" style="font-size:11px;color:#38bdf8;">${this.statusText}</div>
+        <div class="fc27e-queue-status" style="font-size:11px;color:var(--fc-accent);">${this.statusText}</div>
       </div>
       <div class="fc27e-card">
         <div class="fc27e-card-title">
@@ -4745,12 +4941,12 @@ export class AppUI {
         <label class="fc27e-toggle-row"><span>自動抓取 EasySBC 權威 Meta 評分（7 日本地快取）</span><input type="checkbox" data-s="autoFetchMetaRatings" ${s.autoFetchMetaRatings ? 'checked' : ''} /></label>
         <label class="fc27e-toggle-row"><span>自動同步 EasySBC SBC 社群評分（15 分鐘快取）</span><input type="checkbox" data-s="autoFetchSbcCommunity" ${s.autoFetchSbcCommunity ? 'checked' : ''} /></label>
         <label class="fc27e-toggle-row"><span>自動同步 FUT.GG 全庫實時市價（R2 公開源）</span><input type="checkbox" data-s="autoFetchPrices" ${s.autoFetchPrices ? 'checked' : ''} /></label>
-        <div style="font-size:10px;color:#94a3b8;margin:6px 0 4px;">市價平台（套用於卡面、SBC 求解、肥料估值與高價鎖）</div>
+        <div style="font-size:10px;color:var(--fc-text-2);margin:6px 0 4px;">市價平台（套用於卡面、SBC 求解、肥料估值與高價鎖）</div>
         <div class="fc27e-seg-toggle" role="tablist" aria-label="市價平台選擇" style="margin-bottom:8px;">
           <button type="button" class="fc27e-seg-btn ${s.pricePlatform === 'console' ? 'is-active' : ''}" data-price-platform="console">🎮 Console (PS5/Xbox)</button>
           <button type="button" class="fc27e-seg-btn ${s.pricePlatform === 'pc' ? 'is-active' : ''}" data-price-platform="pc">💻 PC</button>
         </div>
-        <div style="font-size:11px;color:#cbd5e1;line-height:1.5;margin-bottom:8px;" data-el="ext-data-stats">
+        <div style="font-size:11px;color:var(--fc-text-2);line-height:1.5;margin-bottom:8px;" data-el="ext-data-stats">
           ${this.formatExternalDataStatsHtml()}
         </div>
         <div class="fc27e-row">
@@ -4764,11 +4960,13 @@ export class AppUI {
           <span>顯示與安全設定（FUT.to 原生融合 & 防 Softban）</span>
           ${this.renderSoftbanPillHtml()}
         </div>
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:11px;color:#cbd5e1;margin-bottom:8px;padding-bottom:6px;border-bottom:1px solid rgba(148,163,184,0.16);">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:11px;color:var(--fc-text-2);margin-bottom:8px;padding-bottom:6px;border-bottom:1px solid rgba(148,163,184,0.16);">
           <span>🛡️ SBC 提交監測（防 Softban）：過去 1h / 24h 自動計數</span>
           <button type="button" class="fc27e-btn fc27e-btn-sm" data-el="btn-reset-softban">↻ 重置計數</button>
         </div>
-        <label class="fc27e-toggle-row"><span>左側 EA 原生導覽欄整合（FUT.to 全頁工作台模式）</span><input type="checkbox" data-s="enableNativeNav" ${s.enableNativeNav ? 'checked' : ''} /></label>
+        <label class="fc27e-toggle-row"><span>左側 EA 原生導覽欄整合（全頁工作台模式）</span><input type="checkbox" data-s="enableNativeNav" ${s.enableNativeNav ? 'checked' : ''} /></label>
+        <label class="fc27e-toggle-row"><span>已整合左側導覽欄時，自動隱藏右下浮動按鈕</span><input type="checkbox" data-s="hideFabWhenNativeNav" ${s.hideFabWhenNativeNav ? 'checked' : ''} /></label>
+        <label class="fc27e-toggle-row"><span>於 SBC 頂部原生標題欄整合快捷按鈕（一鍵填陣／模板／清空）</span><input type="checkbox" data-s="enableHeaderSbcActions" ${s.enableHeaderSbcActions ? 'checked' : ''} /></label>
         <label class="fc27e-toggle-row"><span>SBC 列表原生篩選／排序／收藏／隱藏工具列</span><input type="checkbox" data-s="enableSbcHubToolbar" ${s.enableSbcHubToolbar ? 'checked' : ''} /></label>
         <label class="fc27e-toggle-row"><span>球員詳情面板數據列（SM/WF、PS+、稅後價、重掛次數、外鏈）</span><input type="checkbox" data-s="enablePlayerDetailBar" ${s.enablePlayerDetailBar ? 'checked' : ''} /></label>
         <label class="fc27e-toggle-row"><span>SBC 優先消耗「轉會名單有同卡」嘅球會球員（不直接動轉會名單）</span><input type="checkbox" data-s="preferTransferList" ${s.preferTransferList ? 'checked' : ''} /></label>
@@ -4784,31 +4982,31 @@ export class AppUI {
         </div>
         <div class="fc27e-grid-2" style="margin-top:6px;">
           <div>
-            <div style="font-size:10px;color:#94a3b8;margin-bottom:2px;">最小延遲 (ms)</div>
+            <div style="font-size:10px;color:var(--fc-text-2);margin-bottom:2px;">最小延遲 (ms)</div>
             <input type="number" class="fc27e-input" data-s="rateLimitMinDelayMs" value="${s.rateLimitMinDelayMs}" min="100" max="3000" />
           </div>
           <div>
-            <div style="font-size:10px;color:#94a3b8;margin-bottom:2px;">最大延遲 (ms)</div>
+            <div style="font-size:10px;color:var(--fc-text-2);margin-bottom:2px;">最大延遲 (ms)</div>
             <input type="number" class="fc27e-input" data-s="rateLimitMaxDelayMs" value="${s.rateLimitMaxDelayMs}" min="100" max="5000" />
           </div>
         </div>
       </div>
       <div class="fc27e-card">
         <div class="fc27e-card-title">
-          <span>🔄 版本與自動更新</span>
+          <span>版本與自動更新</span>
           <span class="fc27e-version-tag">v${PLUGIN_VERSION}</span>
         </div>
-        <div style="font-size:11px;color:#cbd5e1;line-height:1.45;margin-bottom:8px;">
+        <div style="font-size:11px;color:var(--fc-text-2);line-height:1.45;margin-bottom:8px;">
           Tampermonkey / Violentmonkey 會自動經 GitHub 檢查新版本；如果想即時手動拉取最新更新，直接按下方按鈕（會彈出擴充套件更新視窗）：
         </div>
         <div class="fc27e-row">
-          <a class="fc27e-btn fc27e-btn-primary fc27e-btn-sm" style="text-decoration:none;" href="${USERSCRIPT_DOWNLOAD_URL}" target="_blank" rel="noopener noreferrer" data-el="btn-check-update">🔄 一鍵檢查／更新至最新版</a>
-          <a class="fc27e-btn fc27e-btn-sm" style="text-decoration:none;" href="${REPO_HOMEPAGE_URL}" target="_blank" rel="noopener noreferrer" data-el="btn-github-repo">📦 GitHub</a>
+          <a class="fc27e-btn fc27e-btn-primary fc27e-btn-sm" style="text-decoration:none;" href="${USERSCRIPT_DOWNLOAD_URL}" target="_blank" rel="noopener noreferrer" data-el="btn-check-update">${UI_ICONS.refresh}<span>一鍵檢查／更新至最新版</span></a>
+          <a class="fc27e-btn fc27e-btn-sm" style="text-decoration:none;" href="${REPO_HOMEPAGE_URL}" target="_blank" rel="noopener noreferrer" data-el="btn-github-repo">GitHub</a>
         </div>
       </div>
       <div class="fc27e-card">
-        <div style="font-size:11px;color:#94a3b8;line-height:1.5;">
-          ⚠️ <strong>安全聲明</strong>：本插件只輔助你已登入嘅 Companion / Web App 操作，不含任何自動搶卡（Sniping）或驗證碼繞過功能。所有批量移動會經由速率限制佇列執行。
+        <div style="font-size:11px;color:var(--fc-text-2);line-height:1.5;">
+          <strong>安全聲明</strong>：本插件只輔助你已登入嘅 Companion / Web App 操作，不含任何自動搶卡（Sniping）或驗證碼繞過功能。所有批量移動會經由速率限制佇列執行。
         </div>
       </div>
     `;
@@ -4923,8 +5121,11 @@ export class AppUI {
         } else {
           const checked = (input as HTMLInputElement).checked;
           (this.deps.settings as unknown as Record<string, unknown>)[key] = checked;
-          if (key === 'enableNativeNav') {
+          if (key === 'enableNativeNav' || key === 'hideFabWhenNativeNav') {
             this.syncNativeNav();
+          }
+          if (key === 'enableHeaderSbcActions') {
+            void this.syncNativeHeaderSbcActions();
           }
           if (key === 'enableSbcHubToolbar') {
             if (!checked) {

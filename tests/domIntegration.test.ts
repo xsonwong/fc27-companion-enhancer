@@ -813,7 +813,7 @@ test('v2.0.0 FUT.to Native UI × PaleTools SBC Suite: native left-nav workspace,
     win.eval(bundleCode);
     const api = win.__FC27_ENHANCER__;
     assert.ok(api);
-    assert.equal(api.version, '2.0.1');
+    assert.equal(api.version, '2.1.0');
 
     // 1. Native Left-Nav (.ut-tab-bar) + FUT.to full-workspace mode + backup FAB pill
     api.ui.syncNativeNav();
@@ -1161,4 +1161,129 @@ test('v2.0.1 Club-only Transfer List SBC rule: never uses Transfer List players 
     dom.window.close();
   }
 });
+
+test('v2.1.0 Native EA FC 27 UI blending: charcoal tokens, low-z non-bleeding card overlay, auto-hidden FAB with native SVG nav, top header SBC strip & inline pitch decimal rating', async () => {
+  const bundleCode = await readFile(minBundlePath, 'utf8');
+  const dom = new JSDOM(
+    `<!DOCTYPE html><html><head></head><body>
+      <nav class="ut-tab-bar">
+        <button class="ut-tab-bar-item ut-tab-home">Home</button>
+        <button class="ut-tab-bar-item ut-tab-sbc">SBC</button>
+      </nav>
+      <div class="ut-navigation-bar-view">
+        <h1 class="title">Winter Wildcards Crafting Upgrade</h1>
+      </div>
+      <div class="ut-sbc-squad-split-view">
+        <div class="ut-sbc-challenge-requirements-view">
+          <div class="rating"><span>Rating</span> <span class="value">71</span></div>
+        </div>
+        <div id="sbc-detail-host"></div>
+      </div>
+    </body></html>`,
+    {
+      runScripts: 'dangerously',
+      url: 'https://www.ea.com/ea-sports-fc/ultimate-team/web-app/',
+    }
+  );
+
+  const win = dom.window as unknown as Window & typeof globalThis & Record<string, any>;
+  win.__FC27_FORCE_MOCK__ = true;
+  try {
+    if (win.document.readyState === 'loading') {
+      await new Promise<void>((r) =>
+        win.document.addEventListener('DOMContentLoaded', () => r(), { once: true })
+      );
+    }
+    win.eval(bundleCode);
+    const api = win.__FC27_ENHANCER__;
+    assert.ok(api);
+
+    // 1. EA FC 27 Charcoal CSS design tokens & card overlay z-index bleed fix (no isolation: isolate on .fc27e-card-host)
+    const styleText = win.document.getElementById('fc27e-styles')?.textContent ?? '';
+    assert.ok(styleText.includes('--fc-bg-1: #1c2028'), 'Expected EA charcoal left-nav surface token');
+    assert.ok(styleText.includes('--fc-bg-2: #222731'), 'Expected EA charcoal panel surface token');
+    assert.ok(styleText.includes('--fc-accent: #6392ff'), 'Expected EA periwinkle accent token');
+    assert.equal(
+      /\.fc27e-card-host\s*\{[^}]*isolation\s*:\s*isolate/i.test(styleText),
+      false,
+      '.fc27e-card-host must NOT set isolation: isolate so card overlays never bleed above EA popups'
+    );
+    assert.ok(
+      styleText.includes('[data-fc27e-pitch-card="1"] > .fc27e-card-overlay .fc27e-price-pill'),
+      'Pitch cards must lift price pills above EA slot labels'
+    );
+
+    // 2. Native left-nav uses crisp monochrome SVG icon & auto-hides bottom-right FAB by default
+    const navBtn = win.document.querySelector('.ut-tab-bar .fc27e-nav-btn') as HTMLButtonElement;
+    assert.ok(navBtn, 'Native left-nav button must be mounted');
+    assert.ok(navBtn.querySelector('svg'), 'Native left-nav must use monochrome SVG icon instead of emoji');
+    const fab = win.document.getElementById('fc27e-fab') as HTMLButtonElement;
+    assert.equal(fab.classList.contains('is-backup'), true);
+    assert.equal(
+      fab.classList.contains('is-hidden-native'),
+      true,
+      'FAB must auto-hide (.is-hidden-native) when native left-nav is active and hideFabWhenNativeNav=true'
+    );
+
+    // Toggling hideFabWhenNativeNav in Settings immediately reveals/hides the backup FAB
+    api.ui.openDrawer('pack', true);
+    await new Promise((r) => setTimeout(r, 25));
+    const backBtn = win.document.querySelector('#fc27e-drawer .fc27e-ws-back') as HTMLButtonElement;
+    assert.ok(backBtn && backBtn.querySelector('svg'), 'Native workspace header must render EA-style < back button');
+    const hideFabToggle = win.document.querySelector('[data-s="hideFabWhenNativeNav"]') as HTMLInputElement;
+    assert.ok(hideFabToggle && hideFabToggle.checked === true);
+    hideFabToggle.checked = false;
+    hideFabToggle.dispatchEvent(new win.Event('change'));
+    assert.equal(fab.classList.contains('is-hidden-native'), false);
+    hideFabToggle.checked = true;
+    hideFabToggle.dispatchEvent(new win.Event('change'));
+    assert.equal(fab.classList.contains('is-hidden-native'), true);
+    backBtn.click();
+    assert.equal(api.ui.isDrawerOpen(), false, 'Workspace < back button must exit workspace back to EA view');
+
+    // 3. Native EA Top Header Bar SBC Action Strip mounts idempotently inside .ut-navigation-bar-view
+    await api.bridge.selectChallenge?.('trad-84-hybrid');
+    await api.ui.syncNativeHeaderSbcActions();
+    await api.ui.syncNativeHeaderSbcActions();
+    const headerStrips = win.document.querySelectorAll('.ut-navigation-bar-view > .fc27e-header-sbc-actions');
+    assert.equal(headerStrips.length, 1, 'Native header SBC strip must mount idempotently inside .ut-navigation-bar-view');
+    const hdrSolveBtn = headerStrips[0].querySelector('[data-hdr-act="solve"]') as HTMLButtonElement;
+    assert.ok(hdrSolveBtn && hdrSolveBtn.querySelector('svg'));
+    hdrSolveBtn.click();
+    let solvedChallenge = await api.bridge.getCurrentChallenge();
+    for (let i = 0; i < 40 && solvedChallenge.existingPlayers.filter(Boolean).length < 11; i++) {
+      await new Promise((r) => setTimeout(r, 35));
+      solvedChallenge = await api.bridge.getCurrentChallenge();
+    }
+    assert.equal(
+      solvedChallenge.existingPlayers.filter(Boolean).length,
+      11,
+      'Clicking native header [一鍵填陣] button must solve and fill SBC squad directly'
+    );
+
+    // 4. Native inline pitch decimal rating mounts beside EA's pitch Rating meter
+    api.ui.updateLiveSquadRatings([84, 84, 84, 84, 84, 84, 84, 84, 84, 82, 82]);
+    const pitchDec = win.document.querySelector('.ut-sbc-challenge-requirements-view .rating .fc27e-pitch-decimal') as HTMLElement;
+    assert.ok(pitchDec, 'Inline pitch decimal pill must mount beside EA pitch rating meter');
+    assert.ok(pitchDec.textContent?.includes('83.93') && pitchDec.textContent?.includes('+1→84'));
+
+    // 5. Navigating away from SBC screen cleanly removes header SBC strip
+    win.document.querySelector('.ut-sbc-squad-split-view')?.remove();
+    await api.ui.syncNativeHeaderSbcActions();
+    assert.equal(
+      win.document.querySelector('.fc27e-header-sbc-actions'),
+      null,
+      'Header SBC strip must auto-remove on non-SBC views so other EA screens remain untouched'
+    );
+
+    // 6. Clean unmount removes all v2.1.0 native injections
+    api.unmount();
+    assert.equal(win.document.querySelector('.fc27e-header-sbc-actions'), null);
+    assert.equal(win.document.querySelector('.fc27e-pitch-decimal'), null);
+  } finally {
+    win.__FC27_ENHANCER__?.unmount();
+    dom.window.close();
+  }
+});
+
 

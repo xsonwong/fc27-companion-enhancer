@@ -48,6 +48,12 @@ function loadSettings(): PluginSettings {
     if (typeof parsed.enableNativeNav === 'boolean') {
       merged.enableNativeNav = parsed.enableNativeNav;
     }
+    if (typeof parsed.hideFabWhenNativeNav === 'boolean') {
+      merged.hideFabWhenNativeNav = parsed.hideFabWhenNativeNav;
+    }
+    if (typeof parsed.enableHeaderSbcActions === 'boolean') {
+      merged.enableHeaderSbcActions = parsed.enableHeaderSbcActions;
+    }
     if (typeof parsed.enableSbcHubToolbar === 'boolean') {
       merged.enableSbcHubToolbar = parsed.enableSbcHubToolbar;
     }
@@ -306,6 +312,7 @@ export function bootstrapEnhancer(options: { forceMock?: boolean; customBridge?:
       liveHealthTimer = setInterval(() => {
         ui.setConnectionStatus(isEAWebAppReady(pw) ? 'live' : 'disconnected');
         ui.syncNativeNav();
+        void ui.syncNativeHeaderSbcActions();
       }, 4000);
     }
 
@@ -315,6 +322,7 @@ export function bootstrapEnhancer(options: { forceMock?: boolean; customBridge?:
       attempts += 1;
       installEAPrototypeHooks(handlersRef);
       ui.syncNativeNav();
+      void ui.syncNativeHeaderSbcActions();
       if (!options.customBridge) {
         ui.setConnectionStatus(isEAWebAppReady(pw) ? 'live' : 'disconnected');
       }
@@ -334,7 +342,7 @@ export function bootstrapEnhancer(options: { forceMock?: boolean; customBridge?:
       }
     }, 2500);
 
-    // Throttled passive DOM observer: catches lazy-loaded EA Nav / Pack Reveal / Unassigned / Store views even hours later
+    // Throttled passive DOM observer: catches lazy-loaded EA Nav / Header / Pack Reveal / Unassigned / Store views even hours later
     if (typeof MutationObserver !== 'undefined' && document.body) {
       const scheduleScan = () => {
         if (domScanTimer) return;
@@ -343,6 +351,7 @@ export function bootstrapEnhancer(options: { forceMock?: boolean; customBridge?:
           try {
             installEAPrototypeHooks(handlersRef);
             ui.syncNativeNav();
+            void ui.syncNativeHeaderSbcActions();
             scanVisiblePackOverlay(handlersRef.current);
           } catch {
             // ignore
@@ -364,10 +373,10 @@ export function bootstrapEnhancer(options: { forceMock?: boolean; customBridge?:
               continue;
             }
             if (
-              /store|unassigned|reveal|pack|listFUTItem|ut-navigation-container|ut-tab-bar/i.test(cls) ||
+              /store|unassigned|reveal|pack|listFUTItem|ut-navigation-container|ut-navigation-bar|ut-tab-bar|sbc/i.test(cls) ||
               Boolean(
                 el.querySelector?.(
-                  '.ut-tab-bar, .ut-store-reveal-modal-list-view, .ut-unassigned-view, .ut-unassigned-items-view'
+                  '.ut-tab-bar, .ut-navigation-bar-view, .ut-store-reveal-modal-list-view, .ut-unassigned-view, .ut-unassigned-items-view'
                 )
               )
             ) {
