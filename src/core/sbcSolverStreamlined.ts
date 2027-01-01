@@ -107,17 +107,11 @@ export function solveStreamlinedSBC(
 
     const score = calcStreamlinedItemScore(item);
     const coinPrice = getRawCoinPrice(item);
-    const isTlRel = Boolean(item.hasTransferListDuplicate);
     const effCost =
       objective === 'transfer_first'
         ? computeEffectiveSolverCost(item, settings, 'transfer_first')
         : objective === 'min_overshoot'
-        ? Math.max(
-            1,
-            Math.round(
-              (coinPrice * (settings.preferTransferList && isTlRel ? 0.82 : 0.9)) + score * 2
-            )
-          )
+        ? computeEffectiveSolverCost(item, settings, 'min_streamlined_score')
         : computeEffectiveSolverCost(item, settings);
     scoredPool.push({
       item,
@@ -201,7 +195,7 @@ export function solveStreamlinedSBC(
       // Pick best bucket >= targetBuckets
       let bestBucket = -1;
       let bestObj = INF;
-      const overshootWeight = objective === 'min_overshoot' ? 12.0 : 0.8;
+      const overshootWeight = objective === 'min_overshoot' ? 400.0 : 0.8;
       for (let b = targetBuckets; b <= maxScoreLimit; b++) {
         if (dp[b] < INF) {
           const overshootPenalty = (b - targetBuckets) * bucketSize * overshootWeight;
@@ -319,7 +313,8 @@ export async function solveStreamlinedSBCPlansAsync(
   onProgress?: (progress: SolverProgress) => void
 ): Promise<StreamlinedSBCPlan[]> {
   const start = Date.now();
-  const specs: {
+  const defaultPlanId: SBCPlanId = settings.defaultSbcPlan ?? 'min_streamlined_cost';
+  const rawSpecs: {
     id: SBCPlanId;
     name: string;
     badge: string;
@@ -329,9 +324,18 @@ export async function solveStreamlinedSBCPlansAsync(
     objective: StreamlinedObjective;
   }[] = [
     {
+      id: 'min_streamlined_cost',
+      name: '最平 Streamlined 成本',
+      badge: 'MIN',
+      description: '嚴格壓低分數溢出與實際 Streamlined 分值消耗，盡量唔浪費每一分',
+      filter: () => true,
+      overrideSettings: (b) => ({ ...b, protection: { ...b.protection } }),
+      objective: 'min_overshoot',
+    },
+    {
       id: 'balanced',
       name: '綜合最優',
-      badge: '🏆',
+      badge: 'BAL',
       description: '優先消耗「轉會名單有同卡」嘅球會卡、重複卡與 SBC 倉庫（不動轉會名單），最低綜合成本達標',
       filter: () => true,
       overrideSettings: (b) => ({ ...b, protection: { ...b.protection } }),
@@ -340,7 +344,7 @@ export async function solveStreamlinedSBCPlansAsync(
     {
       id: 'transfer_first',
       name: '優先清轉會',
-      badge: '📤',
+      badge: 'TL',
       description: '最高優先級消耗球會內「轉會名單有同卡」嘅球員，提交後再將轉會同卡送返球會騰出名單位',
       filter: () => true,
       overrideSettings: (b) => ({
@@ -353,7 +357,7 @@ export async function solveStreamlinedSBCPlansAsync(
     {
       id: 'storage_only',
       name: '全 SBC 倉庫',
-      badge: '📦',
+      badge: 'STO',
       description: '只用 SBC Storage 倉庫卡（達標或先行部分進度）',
       filter: (p) => p.isStorage,
       overrideSettings: (b) => ({ ...b, protection: { ...b.protection } }),
@@ -362,7 +366,7 @@ export async function solveStreamlinedSBCPlansAsync(
     {
       id: 'no_storage',
       name: '無 SBC 倉庫',
-      badge: '🏠',
+      badge: 'CLUB',
       description: '完全唔動 SBC 倉庫，只用球會／未分配卡',
       filter: (p) => !p.isStorage,
       overrideSettings: (b) => ({ ...b, protection: { ...b.protection } }),
@@ -371,7 +375,7 @@ export async function solveStreamlinedSBCPlansAsync(
     {
       id: 'untradeable_only',
       name: '全不可交易',
-      badge: '⊘',
+      badge: 'UT',
       description: '只用 Untradeable 不可交易卡，零可交易金幣消耗',
       filter: (p) => !p.isTradeable,
       overrideSettings: (b) => ({
@@ -383,7 +387,7 @@ export async function solveStreamlinedSBCPlansAsync(
     {
       id: 'tradeable_only',
       name: '全可交易',
-      badge: '🪙',
+      badge: 'TRD',
       description: '只用球會內 Tradeable 可交易卡（優先釋放轉會名單同卡），保留所有不可交易卡',
       filter: (p) => p.isTradeable,
       overrideSettings: (b) => ({
@@ -392,16 +396,12 @@ export async function solveStreamlinedSBCPlansAsync(
       }),
       objective: 'min_cost',
     },
-    {
-      id: 'min_streamlined_cost',
-      name: '最平 Streamlined 成本',
-      badge: '💎',
-      description: '嚴格壓低分數溢出與實際金幣成本，盡量唔浪費每一分',
-      filter: () => true,
-      overrideSettings: (b) => ({ ...b, protection: { ...b.protection } }),
-      objective: 'min_overshoot',
-    },
   ];
+
+  const defaultSpec = rawSpecs.find((s) => s.id === defaultPlanId);
+  const specs = defaultSpec
+    ? [defaultSpec, ...rawSpecs.filter((s) => s.id !== defaultPlanId)]
+    : rawSpecs;
 
   const plans: StreamlinedSBCPlan[] = [];
   for (let i = 0; i < specs.length; i++) {
@@ -412,7 +412,7 @@ export async function solveStreamlinedSBCPlansAsync(
       totalRestarts: specs.length,
       percent: Math.round(15 + (i / specs.length) * 80),
       elapsedMs: Date.now() - start,
-      message: `正在計算 Streamlined 方案 (${i + 1}/${specs.length})：${spec.badge} ${spec.name}...`,
+      message: `正在計算 Streamlined 方案 (${i + 1}/${specs.length})：${spec.name}...`,
     });
     await yieldTick();
 
@@ -433,6 +433,27 @@ export async function solveStreamlinedSBCPlansAsync(
       description: spec.description,
       result,
     });
+  }
+
+  const minPlan = plans.find((p) => p.id === 'min_streamlined_cost');
+  if (minPlan) {
+    for (const other of plans) {
+      if (other === minPlan || !other.result.success) continue;
+      const otherBetter =
+        !minPlan.result.success ||
+        other.result.overshoot < minPlan.result.overshoot ||
+        (other.result.overshoot === minPlan.result.overshoot &&
+          other.result.totalCoinValue < minPlan.result.totalCoinValue);
+      if (otherBetter) {
+        minPlan.result = buildStreamlinedResultFromItems(
+          challenge,
+          other.result.selectedItems,
+          settings,
+          'min_streamlined_cost',
+          minPlan.result.elapsedMs
+        );
+      }
+    }
   }
 
   const validCount = plans.filter((p) => p.result.success).length;

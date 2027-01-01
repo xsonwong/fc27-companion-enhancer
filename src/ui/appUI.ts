@@ -117,7 +117,54 @@ const UI_ICONS = {
   repeat: `<svg class="fc27e-ico fc27e-ico-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.5 2.8 13.5 4.8l-2 2"/><path d="M3 7.5V6.2a1.4 1.4 0 0 1 1.4-1.4h9.1"/><path d="M4.5 13.2 2.5 11.2l2-2"/><path d="M13 8.5v1.3a1.4 1.4 0 0 1-1.4 1.4H2.5"/></svg>`,
   eyeOff: `<svg class="fc27e-ico fc27e-ico-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 2.5 13.5 13.5"/><path d="M6.4 6.5a2.2 2.2 0 0 0 3.1 3.1"/><path d="M3.2 5.4A7.6 7.6 0 0 0 1.8 8c1.1 2.2 3.4 3.8 6.2 3.8 1.2 0 2.3-.3 3.2-.8"/><path d="M6.5 4.4A6.7 6.7 0 0 1 8 4.2c2.8 0 5.1 1.6 6.2 3.8a7.4 7.4 0 0 1-1.3 1.9"/></svg>`,
   eye: `<svg class="fc27e-ico fc27e-ico-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1.8 8C2.9 5.8 5.2 4.2 8 4.2s5.1 1.6 6.2 3.8c-1.1 2.2-3.4 3.8-6.2 3.8S2.9 10.2 1.8 8Z"/><circle cx="8" cy="8" r="2"/></svg>`,
+  starFilled: `<svg class="fc27e-ico fc27e-ico-sm" viewBox="0 0 16 16" fill="currentColor" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" aria-hidden="true"><path d="m8 2.2 1.8 3.6 4 .6-2.9 2.8.7 4L8 11.3l-3.6 1.9.7-4-2.9-2.8 4-.6L8 2.2Z"/></svg>`,
+  diamond: `<svg class="fc27e-ico fc27e-ico-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.2 2.8h7.6L14 6.2 8 13.4 2 6.2l2.2-3.4Z"/><path d="M2 6.2h12"/></svg>`,
+  trophy: `<svg class="fc27e-ico fc27e-ico-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 2.6h6v4.1a3 3 0 0 1-6 0V2.6Z"/><path d="M5 3.8H2.8v1.5A2.2 2.2 0 0 0 5 7.5"/><path d="M11 3.8h2.2v1.5A2.2 2.2 0 0 1 11 7.5"/><path d="M8 9.7v3.1M5.5 13.2h5"/></svg>`,
+  archive: `<svg class="fc27e-ico fc27e-ico-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.2" y="2.8" width="11.6" height="3.2" rx="0.8"/><path d="M3.4 6v6.5a1 1 0 0 0 1 1h7.2a1 1 0 0 0 1-1V6"/><path d="M6.4 9h3.2"/></svg>`,
+  home: `<svg class="fc27e-ico fc27e-ico-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.4 7.5 8 2.8l5.6 4.7"/><path d="M4 6.5v6.5h8V6.5"/></svg>`,
+  ban: `<svg class="fc27e-ico fc27e-ico-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="8" r="5.5"/><path d="M4.2 4.2 11.8 11.8"/></svg>`,
+  coin: `<svg class="fc27e-ico fc27e-ico-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="8" r="5.5"/><path d="M8 5v6M6.4 6.5h2.6a1 1 0 0 1 0 2H7a1 1 0 0 0 0 2h2.6"/></svg>`,
+  upload: `<svg class="fc27e-ico fc27e-ico-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 10.5V3"/><path d="m5 5.8 3-3 3 3"/><path d="M2.8 11v1.5a1 1 0 0 0 1 1h8.4a1 1 0 0 0 1-1V11"/></svg>`,
+  swap: `<svg class="fc27e-ico fc27e-ico-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 3.2 13.4 5.6 11 8"/><path d="M2.6 5.6h10.8"/><path d="M5 12.8 2.6 10.4 5 8"/><path d="M13.4 10.4H2.6"/></svg>`,
+  lock: `<svg class="fc27e-ico fc27e-ico-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.2" y="7.2" width="9.6" height="6.8" rx="1.4"/><path d="M5.4 7.2V5.2a2.6 2.6 0 0 1 5.2 0v2"/></svg>`,
+  unlock: `<svg class="fc27e-ico fc27e-ico-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.2" y="7.2" width="9.6" height="6.8" rx="1.4"/><path d="M5.4 7.2V5.1a2.6 2.6 0 0 1 4.8-1.3"/></svg>`,
+  thumbUp: `<svg class="fc27e-ico fc27e-ico-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5.2 7.2V13H3a.8.8 0 0 1-.8-.8V8a.8.8 0 0 1 .8-.8h2.2Zm0 0L7.8 2.6a1.4 1.4 0 0 1 2.2 1.2l-.5 2.4h2.9a1.2 1.2 0 0 1 1.2 1.4l-.8 4.2a1.4 1.4 0 0 1-1.4 1.2H5.2"/></svg>`,
+  thumbDown: `<svg class="fc27e-ico fc27e-ico-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5.2 8.8V3H3a.8.8 0 0 0-.8.8V8a.8.8 0 0 0 .8.8h2.2Zm0 0 2.6 4.6a1.4 1.4 0 0 0 2.2-1.2l-.5-2.4h2.9a1.2 1.2 0 0 0 1.2-1.4l-.8-4.2A1.4 1.4 0 0 0 11.4 3H5.2"/></svg>`,
+  ext: `<svg class="fc27e-ico fc27e-ico-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.5 3H13v3.5"/><path d="M13 3 7.5 8.5"/><path d="M11 9.2V12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h2.8"/></svg>`,
+  gamepad: `<svg class="fc27e-ico fc27e-ico-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4.5" width="12" height="7" rx="3"/><path d="M5.2 6.8v2.4M4 8h2.4"/><circle cx="10.8" cy="7.4" r="0.6" fill="currentColor"/><circle cx="11.8" cy="8.6" r="0.6" fill="currentColor"/></svg>`,
+  monitor: `<svg class="fc27e-ico fc27e-ico-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2.8" width="12" height="8.2" rx="1.2"/><path d="M5.5 13.4h5M8 11v2.4"/></svg>`,
 };
+
+const SBC_PLAN_CHOICES: Array<{ id: SBCPlanId; label: string }> = [
+  { id: 'min_streamlined_cost', label: '最平 Streamlined 成本（推薦）' },
+  { id: 'balanced', label: '綜合最優' },
+  { id: 'transfer_first', label: '優先清轉會' },
+  { id: 'storage_only', label: '全 SBC 倉庫' },
+  { id: 'no_storage', label: '無 SBC 倉庫' },
+  { id: 'untradeable_only', label: '全不可交易' },
+  { id: 'tradeable_only', label: '全可交易' },
+];
+
+function renderPlanIcon(planId: SBCPlanId): string {
+  switch (planId) {
+    case 'min_streamlined_cost':
+      return UI_ICONS.diamond;
+    case 'balanced':
+      return UI_ICONS.trophy;
+    case 'transfer_first':
+      return UI_ICONS.upload;
+    case 'storage_only':
+      return UI_ICONS.archive;
+    case 'no_storage':
+      return UI_ICONS.home;
+    case 'untradeable_only':
+      return UI_ICONS.ban;
+    case 'tradeable_only':
+      return UI_ICONS.coin;
+    default:
+      return UI_ICONS.bolt;
+  }
+}
 
 const SETTINGS_LS_KEY = 'fc27_enhancer_settings_v1';
 
@@ -183,7 +230,7 @@ export class AppUI {
   private lastStreamResult: StreamlinedSolveResult | null = null;
   private tradPlans: TraditionalSBCPlan[] = [];
   private streamPlans: StreamlinedSBCPlan[] = [];
-  private selectedPlanId: SBCPlanId = 'balanced';
+  private selectedPlanId: SBCPlanId = 'min_streamlined_cost';
   private lastSolvePool: NormalizedPlayerItem[] = [];
   private lastSolveActiveIds = new Set<number>();
   private slotSwapHistory = new Map<number, Set<number>>();
@@ -416,6 +463,7 @@ export class AppUI {
     }
 
     const challenge = await this.deps.bridge.getCurrentChallenge();
+    if (!this.mounted || typeof document === 'undefined') return;
     const boundTpl = challenge ? this.deps.templateStore.getBoundTemplate(challenge) : null;
     const tplBtn = strip.querySelector('[data-hdr-act="tpl"]') as HTMLButtonElement | null;
     const tplLabel = strip.querySelector('[data-hdr-el="tpl-label"]') as HTMLElement | null;
@@ -1655,7 +1703,7 @@ export class AppUI {
       : commStats.lastError
       ? '同步失敗（可手動重試）'
       : '尚未同步';
-    return `<div>💰 FUT.GG 市價：<strong>${r2StatusText}</strong></div><div>🏅 EasySBC 球員 Meta：<strong>${metaStatusText}</strong></div><div>🗳️ EasySBC SBC 社群評分：<strong>${commStatusText}</strong></div>`;
+    return `<div>FUT.GG 市價：<strong>${r2StatusText}</strong></div><div>EasySBC 球員 Meta：<strong>${metaStatusText}</strong></div><div>EasySBC SBC 社群評分：<strong>${commStatusText}</strong></div>`;
   }
 
   private updateExternalDataStatsDom(): void {
@@ -1802,9 +1850,10 @@ export class AppUI {
       const commSpan = document.createElement('span');
       commSpan.className = `fc27e-sbc-comm-pill ${tierCls}`;
       commSpan.dataset.commPct = String(communityRating.upvotePct);
-      commSpan.textContent = `${communityRating.upvotePct >= 50 ? '👍' : '👎'}${
-        communityRating.upvotePct
-      }%`;
+      const isUp = communityRating.upvotePct >= 50;
+      commSpan.innerHTML = `${isUp ? UI_ICONS.thumbUp : UI_ICONS.thumbDown}<span class="fc27e-sr-only">${
+        isUp ? '👍' : '👎'
+      }</span>${communityRating.upvotePct}%`;
       badge.appendChild(commSpan);
     }
 
@@ -1820,14 +1869,16 @@ export class AppUI {
     favBtn.className = `fc27e-tile-act${isFav ? ' is-fav' : ''}`;
     favBtn.dataset.tileAct = 'fav';
     favBtn.title = isFav ? '取消收藏此 SBC' : '收藏此 SBC（置頂／快速篩選）';
-    favBtn.textContent = isFav ? '★' : '☆';
+    favBtn.innerHTML = `${isFav ? UI_ICONS.starFilled : UI_ICONS.star}<span class="fc27e-sr-only">${
+      isFav ? '★' : '☆'
+    }</span>`;
     favBtn.addEventListener('click', (e) => {
       e.preventDefault();
       e.stopPropagation();
       const nowFav = this.sbcHubPrefs.toggleFavorite(setSummary.id);
       this.decorateSBCTile(rootEl, setSummary);
       this.showToast(
-        nowFav ? `⭐ 已收藏 SBC「${setSummary.name}」` : `已取消收藏「${setSummary.name}」`,
+        nowFav ? `已收藏 SBC「${setSummary.name}」` : `已取消收藏「${setSummary.name}」`,
         'info'
       );
     });
@@ -1838,14 +1889,14 @@ export class AppUI {
     hideBtn.className = 'fc27e-tile-act';
     hideBtn.dataset.tileAct = 'hide';
     hideBtn.title = isHidden ? '還原顯示此 SBC' : '隱藏此 SBC（可在頂部工具列還原）';
-    hideBtn.textContent = isHidden ? '👁' : '🙈';
+    hideBtn.innerHTML = isHidden ? UI_ICONS.eye : UI_ICONS.eyeOff;
     hideBtn.addEventListener('click', (e) => {
       e.preventDefault();
       e.stopPropagation();
       const nowHidden = this.sbcHubPrefs.toggleHidden(setSummary.id);
       this.decorateSBCTile(rootEl, setSummary);
       this.showToast(
-        nowHidden ? `🙈 已隱藏 SBC「${setSummary.name}」` : `👁 已還原「${setSummary.name}」`,
+        nowHidden ? `已隱藏 SBC「${setSummary.name}」` : `已還原「${setSummary.name}」`,
         'info'
       );
     });
@@ -1861,11 +1912,7 @@ export class AppUI {
     ];
     if (communityRating && communityRating.totalVotes > 0) {
       tipLines.push(
-        `EasySBC 社群評分：${communityRating.upvotePct >= 50 ? '👍' : '👎'} ${
-          communityRating.upvotePct
-        }% 好評（${communityRating.upVotes} 讚 / ${communityRating.downVotes} 踩 · 共 ${
-          communityRating.totalVotes
-        } 票）`
+        `EasySBC 社群評分：${communityRating.upvotePct}% 好評（${communityRating.upVotes} 讚 / ${communityRating.downVotes} 踩 · 共 ${communityRating.totalVotes} 票）`
       );
     }
     if (assessment.estimatedMarketCost) {
@@ -1914,13 +1961,14 @@ export class AppUI {
 
   private getSoftbanPillInfo(): {
     text: string;
+    html: string;
     className: string;
     title: string;
     level: 'safe' | 'caution' | 'danger';
   } {
     const st = this.softbanTracker.getStatus();
-    const icon = st.level === 'danger' ? '🚨' : st.level === 'caution' ? '⚠️' : '🛡️';
-    const text = `${icon} SBC ${st.lastHourCount}/${st.hourlyLimit}h · ${st.last24hCount}/24h`;
+    const text = `SBC ${st.lastHourCount}/${st.hourlyLimit}h · ${st.last24hCount}/24h`;
+    const html = `${UI_ICONS.shield}<span>${text}</span>`;
     const resetHint =
       st.nextResetInMin > 0 ? `\n最快 ${st.nextResetInMin} 分鐘後釋放最早 1 次 1h 額度` : '';
     const levelLabel =
@@ -1932,6 +1980,7 @@ export class AppUI {
     const title = `PaleTools 防 Softban 計數器（本地記錄）\n過去 1 小時：${st.lastHourCount} / ${st.hourlyLimit} 次\n過去 24 小時：${st.last24hCount} / ${st.dailyLimit} 次\n狀態：${levelLabel}${resetHint}`;
     return {
       text,
+      html,
       className: `fc27e-softban-pill is-${st.level}`,
       title,
       level: st.level,
@@ -1940,7 +1989,7 @@ export class AppUI {
 
   private renderSoftbanPillHtml(): string {
     const info = this.getSoftbanPillInfo();
-    return `<span class="${info.className}" data-el="softban-pill" data-softban-level="${info.level}" title="${this.escapeHtml(info.title)}">${this.escapeHtml(info.text)}</span>`;
+    return `<span class="${info.className}" data-el="softban-pill" data-softban-level="${info.level}" title="${this.escapeHtml(info.title)}">${info.html}</span>`;
   }
 
   private syncSoftbanDom(): void {
@@ -1950,7 +1999,7 @@ export class AppUI {
       el.className = info.className;
       el.dataset.softbanLevel = info.level;
       el.title = info.title;
-      el.textContent = info.text;
+      el.innerHTML = info.html;
     });
   }
 
@@ -2247,6 +2296,7 @@ export class AppUI {
     if (bars.length === 0) return;
 
     const challenge = await this.deps.bridge.getCurrentChallenge();
+    if (!this.mounted || typeof document === 'undefined') return;
     const boundTpl = challenge ? this.deps.templateStore.getBoundTemplate(challenge) : null;
     const allTemplates = this.deps.templateStore.getAll();
 
@@ -2289,7 +2339,7 @@ export class AppUI {
       verdictClass = `fc27e-verdict-pill is-${assessment.verdict}`;
       const commSuffix =
         comm && comm.totalVotes > 0
-          ? ` · ${comm.upvotePct >= 50 ? '👍' : '👎'}${comm.upvotePct}%`
+          ? ` · ${comm.upvotePct >= 50 ? UI_ICONS.thumbUp : UI_ICONS.thumbDown}${comm.upvotePct}%`
           : '';
       verdictBadgeHtml = `${this.escapeHtml(assessment.badgeText)}${commSuffix}`;
       verdictTitle = `${assessment.verdictLabel} (${assessment.score}/100)${
@@ -2304,13 +2354,13 @@ export class AppUI {
         ? challenge.kind === 'traditional'
           ? this.tradPlans.map((p) => ({
               id: p.id,
-              label: `${p.badge} ${p.name}`,
+              label: p.name,
               ok: p.result.success,
-              meta: `OVR ${p.result.evaluation.squadRating}`,
+              meta: `OVR ${p.result.evaluation.squadRating} · ${p.totalStreamlinedScore}分`,
             }))
           : this.streamPlans.map((p) => ({
               id: p.id,
-              label: `${p.badge} ${p.name}`,
+              label: p.name,
               ok: p.result.success,
               meta: `+${p.result.addedScore}`,
             }))
@@ -2405,9 +2455,9 @@ export class AppUI {
               (p) =>
                 `<button type="button" class="fc27e-inline-plan-chip ${
                   p.id === this.selectedPlanId ? 'is-selected' : ''
-                }" data-inline-plan="${p.id}" style="${p.ok ? '' : 'opacity:0.55;'}">${this.escapeHtml(
-                  p.label
-                )} · ${this.escapeHtml(p.meta)}</button>`
+                }" data-inline-plan="${p.id}" style="${p.ok ? '' : 'opacity:0.5;'}">${renderPlanIcon(
+                  p.id
+                )}<span>${this.escapeHtml(p.label)} · ${this.escapeHtml(p.meta)}</span></button>`
             )
             .join('');
         } else {
@@ -2700,11 +2750,20 @@ export class AppUI {
           );
         };
 
+        const pickPreferredTrad = (list: TraditionalSBCPlan[]): TraditionalSBCPlan => {
+          const prefId = this.deps.settings.defaultSbcPlan ?? 'min_streamlined_cost';
+          return (
+            list.find((p) => p.id === prefId && p.result.success) ??
+            list.find((p) => p.id === 'min_streamlined_cost' && p.result.success) ??
+            list.find((p) => p.id === 'balanced' && p.result.success) ??
+            list.find((p) => p.result.success) ??
+            list.find((p) => p.id === prefId) ??
+            list[0]
+          );
+        };
+
         let plans = await runTradPlans(inventory, usedWarmCache);
-        let preferred =
-          plans.find((p) => p.id === 'balanced' && p.result.success) ??
-          plans.find((p) => p.result.success) ??
-          plans[0];
+        let preferred = pickPreferredTrad(plans);
 
         // If the first live scan was incomplete (bridge refused to cache it) and solve failed,
         // automatically refresh once and re-solve so the user never needs to click "刷新卡池" manually.
@@ -2729,10 +2788,7 @@ export class AppUI {
             this.poolStale = false;
             this.lastSolvePool = inventory.slice();
             plans = await runTradPlans(inventory, false);
-            preferred =
-              plans.find((p) => p.id === 'balanced' && p.result.success) ??
-              plans.find((p) => p.result.success) ??
-              plans[0];
+            preferred = pickPreferredTrad(plans);
           }
         }
 
@@ -2747,7 +2803,7 @@ export class AppUI {
         this.setLiveStatus({
           active: true,
           stage: 'save',
-          message: `正在將「${preferred.badge} ${preferred.name}」寫入 EA 伺服器...`,
+          message: `正在將「${preferred.name}」寫入 EA 伺服器...`,
           percent: 95,
         });
         const saveRes = await this.deps.bridge.saveTraditionalSquad(challenge, res.squad);
@@ -2755,8 +2811,8 @@ export class AppUI {
         const tlFreed = countTransferListSlotsFreed(res.squad);
 
         if (res.success && saveRes.success) {
-          const tlHint = tlFreed.dupUnblock > 0 ? ` · 📤 提交後可送回轉會同卡 ${tlFreed.dupUnblock} 位` : '';
-          const msg = `✅ 已出 ${validCount}/${plans.length} 個達標方案！已套用「${preferred.name}」OVR ${res.evaluation.squadRating} / 化學 ${res.evaluation.totalChem}${tlHint}`;
+          const tlHint = tlFreed.dupUnblock > 0 ? ` · 提交後可送回轉會同卡 ${tlFreed.dupUnblock} 位` : '';
+          const msg = `已出 ${validCount}/${plans.length} 個達標方案，已套用「${preferred.name}」OVR ${res.evaluation.squadRating} / 化學 ${res.evaluation.totalChem} / ${preferred.totalStreamlinedScore} 分${tlHint}`;
           this.setLiveStatus({ active: false, stage: 'done', message: msg, percent: 100 });
           this.showToast(msg, 'success');
         } else {
@@ -2801,8 +2857,8 @@ export class AppUI {
           });
           const selRes = await this.applyStreamlinedSelection(challenge, res.selectedItems);
           const msg = selRes.success
-            ? `💧 重複卡方案：已自動勾選 ${selRes.selectedCount} 張 (+${res.addedScore} 分)`
-            : `⚠️ 已篩選重複卡 ${res.selectedItems.length} 張 (+${res.addedScore} 分)，但未能自動勾選：${selRes.message}`;
+            ? `重複卡方案：已自動勾選 ${selRes.selectedCount} 張 (+${res.addedScore} 分)`
+            : `已篩選重複卡 ${res.selectedItems.length} 張 (+${res.addedScore} 分)，但未能自動勾選：${selRes.message}`;
           this.setLiveStatus({
             active: false,
             stage: selRes.success ? 'done' : 'warning',
@@ -2850,12 +2906,21 @@ export class AppUI {
           }
         );
 
+      const pickPreferredStream = (list: StreamlinedSBCPlan[]): StreamlinedSBCPlan => {
+        const prefId = this.deps.settings.defaultSbcPlan ?? 'min_streamlined_cost';
+        return (
+          list.find((p) => p.id === prefId && p.result.success) ??
+          list.find((p) => p.id === 'min_streamlined_cost' && p.result.success) ??
+          list.find((p) => p.id === 'balanced' && p.result.success) ??
+          list.find((p) => p.result.success) ??
+          list.find((p) => p.id === prefId && p.result.selectedItems.length > 0) ??
+          list.find((p) => p.result.selectedItems.length > 0) ??
+          list[0]
+        );
+      };
+
       let plans = await runStreamPlans(inventory);
-      let preferred =
-        plans.find((p) => p.id === 'balanced' && p.result.success) ??
-        plans.find((p) => p.result.success) ??
-        plans.find((p) => p.result.selectedItems.length > 0) ??
-        plans[0];
+      let preferred = pickPreferredStream(plans);
 
       // Mirror cold-incomplete auto-retry for live Streamlined SBC
       if (
@@ -2879,11 +2944,7 @@ export class AppUI {
           this.poolStale = false;
           this.lastSolvePool = inventory.slice();
           plans = await runStreamPlans(inventory);
-          preferred =
-            plans.find((p) => p.id === 'balanced' && p.result.success) ??
-            plans.find((p) => p.result.success) ??
-            plans.find((p) => p.result.selectedItems.length > 0) ??
-            plans[0];
+          preferred = pickPreferredStream(plans);
         }
       }
 
@@ -2901,19 +2962,19 @@ export class AppUI {
         this.setLiveStatus({
           active: true,
           stage: 'save',
-          message: `正在於 EA Streamlined 畫面自動勾選「${preferred.badge} ${preferred.name}」(${res.selectedItems.length} 張)...`,
+          message: `正在於 EA Streamlined 畫面自動勾選「${preferred.name}」(${res.selectedItems.length} 張)...`,
           percent: 92,
         });
         const selRes = await this.applyStreamlinedSelection(challenge, res.selectedItems);
-        const tlHint = tlFreed.dupUnblock > 0 ? ` · 📤 提交後可送回轉會同卡 ${tlFreed.dupUnblock} 位` : '';
+        const tlHint = tlFreed.dupUnblock > 0 ? ` · 提交後可送回轉會同卡 ${tlFreed.dupUnblock} 位` : '';
         if (selRes.success) {
           const partialSelNote =
             selRes.selectedCount < res.selectedItems.length
               ? `（畫面勾選 ${selRes.selectedCount}/${res.selectedItems.length} 張）`
               : '';
           const msg = res.success
-            ? `✅ Streamlined 已出 ${validCount}/${plans.length} 個達標方案！已自動勾選「${preferred.name}」${selRes.selectedCount} 張 (+${res.addedScore} 分${tlHint})${partialSelNote}`
-            : `💧 部分進度「${preferred.name}」：已自動勾選 ${selRes.selectedCount} 張 (+${res.addedScore} 分${tlHint})${partialSelNote}`;
+            ? `Streamlined 已出 ${validCount}/${plans.length} 個達標方案，已自動勾選「${preferred.name}」${selRes.selectedCount} 張 (+${res.addedScore} 分${tlHint})${partialSelNote}`
+            : `部分進度「${preferred.name}」：已自動勾選 ${selRes.selectedCount} 張 (+${res.addedScore} 分${tlHint})${partialSelNote}`;
           this.setLiveStatus({
             active: false,
             stage: selRes.selectedCount < res.selectedItems.length ? 'warning' : 'done',
@@ -2925,7 +2986,7 @@ export class AppUI {
             res.success && selRes.selectedCount === res.selectedItems.length ? 'success' : 'info'
           );
         } else {
-          const msg = `⚠️ 已出 ${validCount}/${plans.length} 個方案（${preferred.name} +${res.addedScore} 分），但未能自動勾選：${selRes.message}`;
+          const msg = `已出 ${validCount}/${plans.length} 個方案（${preferred.name} +${res.addedScore} 分），但未能自動勾選：${selRes.message}`;
           this.setLiveStatus({ active: false, stage: 'warning', message: msg, percent: 100 });
           this.showToast(msg, 'warning');
         }
@@ -2993,16 +3054,16 @@ export class AppUI {
         this.setLiveStatus({
           active: true,
           stage: 'save',
-          message: `正在切換並儲存「${plan.badge} ${plan.name}」至 EA...`,
+          message: `正在切換並儲存「${plan.name}」至 EA...`,
           percent: 80,
           resetTimer: true,
         });
         try {
           const saveRes = await this.deps.bridge.saveTraditionalSquad(challenge, plan.result.squad);
           const tlFreed = countTransferListSlotsFreed(plan.result.squad);
-          const tlHint = tlFreed.dupUnblock > 0 ? ` · 📤 提交後可送回轉會同卡 ${tlFreed.dupUnblock} 位` : '';
+          const tlHint = tlFreed.dupUnblock > 0 ? ` · 提交後可送回轉會同卡 ${tlFreed.dupUnblock} 位` : '';
           const msg = saveRes.success
-            ? `已切換至「${plan.badge} ${plan.name}」OVR ${plan.result.evaluation.squadRating} / 化學 ${plan.result.evaluation.totalChem}${tlHint}`
+            ? `已切換至「${plan.name}」OVR ${plan.result.evaluation.squadRating} / 化學 ${plan.result.evaluation.totalChem} / ${plan.totalStreamlinedScore} 分${tlHint}`
             : saveRes.message;
           this.setLiveStatus({
             active: false,
@@ -3035,7 +3096,7 @@ export class AppUI {
     this.setLiveStatus({
       active: true,
       stage: 'save',
-      message: `正在切換並勾選「${plan.badge} ${plan.name}」到 EA 畫面...`,
+      message: `正在切換並勾選「${plan.name}」到 EA 畫面...`,
       percent: 85,
       resetTimer: true,
     });
@@ -3043,9 +3104,9 @@ export class AppUI {
       const selRes = await this.applyStreamlinedSelection(challenge, plan.result.selectedItems);
       const msg = selRes.success
         ? plan.result.selectedItems.length > 0
-          ? `已切換並自動勾選「${plan.badge} ${plan.name}」（${selRes.selectedCount} 張 · +${plan.result.addedScore} 分）`
-          : `已切換至「${plan.badge} ${plan.name}」（無可用球員，已清空勾選）`
-        : `已切換至「${plan.badge} ${plan.name}」，但未能自動勾選：${selRes.message}`;
+          ? `已切換並自動勾選「${plan.name}」（${selRes.selectedCount} 張 · +${plan.result.addedScore} 分）`
+          : `已切換至「${plan.name}」（無可用球員，已清空勾選）`
+        : `已切換至「${plan.name}」，但未能自動勾選：${selRes.message}`;
       this.setLiveStatus({
         active: false,
         stage: selRes.success ? 'done' : 'warning',
@@ -3562,7 +3623,7 @@ export class AppUI {
       const { inventory } = await this.fetchSolveReadyInventory(this.handleInventoryProgress);
       this.solvedChallengeId = challenge.id;
       this.lastSolveActiveIds = new Set(activeIds);
-      this.selectedPlanId = 'balanced';
+      this.selectedPlanId = this.deps.settings.defaultSbcPlan ?? 'min_streamlined_cost';
       this.slotSwapHistory.clear();
       this.excludedSwapIds.clear();
       this.openSwapPickerSlot = null;
@@ -4017,7 +4078,7 @@ export class AppUI {
         ? '<span class="fc27e-ut-badge is-trd" title="可交易">TRD</span>'
         : '<span class="fc27e-ut-badge is-ut" title="不可交易">⊘UT</span>';
       const tlBadge = p.hasTransferListDuplicate
-        ? `<span class="fc27e-ut-badge is-tl-dup" title="轉會名單有 ${p.transferListDupCount ?? 1} 張同卡等入會；先用球會呢張提交 SBC，提交後再將轉會同卡送返球會！">📤釋放TL</span>`
+        ? `<span class="fc27e-ut-badge is-tl-dup" title="轉會名單有 ${p.transferListDupCount ?? 1} 張同卡等入會；先用球會呢張提交 SBC，提交後再將轉會同卡送返球會">釋放TL</span>`
         : '';
       const origin =
         p.sourceTag !== 'UT' && p.sourceTag !== 'TRD' && p.sourceTag !== 'TL'
@@ -4074,12 +4135,12 @@ export class AppUI {
       if (comm && comm.totalVotes > 0) {
         const tierCls =
           comm.upvotePct >= 75 ? 'is-high' : comm.upvotePct >= 50 ? 'is-mid' : 'is-low';
-        const emoji = comm.upvotePct >= 50 ? '👍' : '👎';
+        const isUp = comm.upvotePct >= 50;
         communityBoxHtml = `
           <div class="fc27e-comm-box" data-el="sbc-community-box" data-comm-pct="${comm.upvotePct}" data-comm-votes="${comm.totalVotes}">
             <div class="fc27e-comm-head">
-              <span>🗳️ 社群評分 <span class="fc27e-comm-pct ${tierCls}">${emoji} ${comm.upvotePct}% 好評</span></span>
-              <span class="fc27e-comm-votes">${comm.upVotes}👍 / ${comm.downVotes}👎 · 共 ${comm.totalVotes} 票</span>
+              <span>社群評分 <span class="fc27e-comm-pct ${tierCls}">${isUp ? UI_ICONS.thumbUp : UI_ICONS.thumbDown}${comm.upvotePct}% 好評</span></span>
+              <span class="fc27e-comm-votes">${comm.upVotes}${UI_ICONS.thumbUp}<span class="fc27e-sr-only">👍</span> / ${comm.downVotes}${UI_ICONS.thumbDown}<span class="fc27e-sr-only">👎</span> · 共 ${comm.totalVotes} 票</span>
             </div>
             <div class="fc27e-comm-bar-track" title="EasySBC 實時社群投票：${comm.upVotes} 讚 / ${comm.downVotes} 踩">
               <div class="fc27e-comm-bar-up" style="width:${Math.max(0, Math.min(100, comm.upvotePct))}%"></div>
@@ -4118,13 +4179,13 @@ export class AppUI {
             <div class="fc27e-stat">${cashValHtml}${cashLblHtml}</div>
             <div class="fc27e-stat"><div class="fc27e-stat-val">${esc(rewardValText)}</div><div class="fc27e-stat-lbl">${esc(rewardLblText)}</div></div>
           </div>
-          <div class="fc27e-verdict-reward">🎁 <strong>獎勵：</strong>${esc(assessment.rewardSummary)}</div>
+          <div class="fc27e-verdict-reward"><strong>獎勵：</strong>${esc(assessment.rewardSummary)}</div>
           ${flagsHtml}
           ${reasonsHtml}
           <div class="fc27e-ext-links has-3">
-            <a class="fc27e-ext-link" href="${esc(easySbcUrl)}" target="_blank" rel="noopener noreferrer" data-ext-link="easysbc">⚡ EasySBC</a>
-            <a class="fc27e-ext-link" href="${esc(assessment.futGgUrl)}" target="_blank" rel="noopener noreferrer" data-ext-link="futgg">🌐 FUT.GG</a>
-            <a class="fc27e-ext-link" href="${esc(assessment.futbinUrl)}" target="_blank" rel="noopener noreferrer" data-ext-link="futbin">📊 FUTBIN</a>
+            <a class="fc27e-ext-link" href="${esc(easySbcUrl)}" target="_blank" rel="noopener noreferrer" data-ext-link="easysbc">EasySBC ${UI_ICONS.ext}</a>
+            <a class="fc27e-ext-link" href="${esc(assessment.futGgUrl)}" target="_blank" rel="noopener noreferrer" data-ext-link="futgg">FUT.GG ${UI_ICONS.ext}</a>
+            <a class="fc27e-ext-link" href="${esc(assessment.futbinUrl)}" target="_blank" rel="noopener noreferrer" data-ext-link="futbin">FUTBIN ${UI_ICONS.ext}</a>
           </div>
         </div>`;
     };
@@ -4132,9 +4193,23 @@ export class AppUI {
     const boundTpl = this.deps.templateStore.getBoundTemplate(current);
     const allTemplates = this.deps.templateStore.getAll();
     const softbanPillHtml = this.renderSoftbanPillHtml();
-    const boundTplBarHtml = `
+    const defaultPlanId: SBCPlanId = this.deps.settings.defaultSbcPlan ?? 'min_streamlined_cost';
+    const defaultPlanBarHtml = `
       <div class="fc27e-inline-bind-row" style="margin-top:8px;">
-        <span>📌 綁定模板</span>
+        <span style="display:inline-flex;align-items:center;gap:4px;white-space:nowrap;">${UI_ICONS.diamond}<span>預設方案</span></span>
+        <select class="fc27e-hub-sort" data-el="sbc-default-plan" style="flex:1;min-width:120px;">
+          ${SBC_PLAN_CHOICES.map(
+            (opt) =>
+              `<option value="${opt.id}" ${defaultPlanId === opt.id ? 'selected' : ''}>${esc(
+                opt.label
+              )}</option>`
+          ).join('')}
+        </select>
+      </div>`;
+    const boundTplBarHtml = `
+      ${defaultPlanBarHtml}
+      <div class="fc27e-inline-bind-row" style="margin-top:6px;">
+        <span style="display:inline-flex;align-items:center;gap:4px;white-space:nowrap;">${UI_ICONS.pin}<span>綁定模板</span></span>
         <select class="fc27e-hub-sort" data-el="sbc-bind-select" style="flex:1;min-width:120px;">
           <option value="">（未綁定 · Alt+T 用預設）</option>
           ${allTemplates
@@ -4148,7 +4223,7 @@ export class AppUI {
         </select>
         <button type="button" class="fc27e-btn fc27e-btn-sm" data-el="btn-apply-bound" ${
           boundTpl ? '' : 'disabled'
-        }>📋 套用</button>
+        }>${UI_ICONS.doc}<span>套用</span></button>
       </div>`;
 
     if (current.kind === 'traditional') {
@@ -4184,20 +4259,23 @@ export class AppUI {
               .map((plan) => {
                 const ok = plan.result.success;
                 const sel = plan.id === this.selectedPlanId;
-                const featured = plan.id === 'balanced' ? 'is-featured' : '';
+                const isDef = plan.id === defaultPlanId;
+                const featured = isDef ? 'is-featured' : '';
                 const tlFreed = countTransferListSlotsFreed(plan.result.squad);
                 return `<button type="button" class="fc27e-plan-card ${featured} ${sel ? 'is-selected' : ''} ${
                   ok ? '' : 'is-failed'
                 }" data-plan-id="${plan.id}" title="${esc(plan.description)}">
                   <div class="fc27e-plan-head">
-                    <span>${plan.badge} ${plan.name}</span>
+                    <span class="fc27e-plan-title">${renderPlanIcon(plan.id)}<span>${plan.name}</span>${
+                  isDef ? '<span class="fc27e-chip is-default-tag">預設</span>' : ''
+                }</span>
                     <span class="fc27e-chip ${ok ? 'is-pass' : 'is-fail'}">${ok ? '達標' : '不足'}</span>
                   </div>
                   <div class="fc27e-plan-metrics">
                     <span>OVR <strong>${plan.result.evaluation.squadRating}</strong></span>
-                    <span>💰 <strong>${formatCompactPrice(plan.result.totalCoinValue)}</strong></span>
-                    <span>💎 <strong>${plan.totalStreamlinedScore}</strong>分</span>
-                    ${tlFreed.total > 0 ? `<span style="color:#fbbf24;">📤 <strong>${tlFreed.total}</strong>位</span>` : ''}
+                    <span>市價 <strong>${formatCompactPrice(plan.result.totalCoinValue)}</strong></span>
+                    <span>分值 <strong>${plan.totalStreamlinedScore}</strong></span>
+                    ${tlFreed.total > 0 ? `<span style="color:var(--fc-amber);">釋放TL <strong>${tlFreed.total}</strong></span>` : ''}
                   </div>
                 </button>`;
               })
@@ -4235,11 +4313,11 @@ export class AppUI {
                   <div class="fc27e-swap-picker" data-picker-slot="${i}">
                     <div class="fc27e-swap-picker-head">
                       <span>替換 <strong>${trad.formation[i]} ${esc(p.name)}</strong>（合規候選 ${cands.length} 位）</span>
-                      <button type="button" class="fc27e-swap-btn" data-close-picker="1">✕</button>
+                      <button type="button" class="fc27e-swap-btn" data-close-picker="1">${UI_ICONS.close}</button>
                     </div>
                     ${
                       cands.length === 0
-                        ? '<div style="font-size:11px;color:#f59e0b;padding:4px 2px;">此位屬評分／化學關鍵位，無法單換而不影響其他位置；可按下方排除此卡並微調重算：</div>'
+                        ? '<div style="font-size:11px;color:var(--fc-amber);padding:4px 2px;">此位屬評分／化學關鍵位，無法單換而不影響其他位置；可按下方排除此卡並微調重算：</div>'
                         : cands
                             .map(
                               (c) => `
@@ -4252,7 +4330,7 @@ export class AppUI {
                             </span>
                             <span class="fc27e-row" style="gap:3px;flex-shrink:0;">
                               ${renderBadges(c.player)}
-                              <span style="color:var(--fc-text-2);font-size:10px;">OVR ${c.squadRating} · 💰${formatCompactPrice(
+                              <span style="color:var(--fc-text-2);font-size:10px;">OVR ${c.squadRating} · ${formatCompactPrice(
                                 c.coinValue
                               )}</span>
                             </span>
@@ -4261,7 +4339,7 @@ export class AppUI {
                             .join('')
                     }
                     <button type="button" class="fc27e-btn fc27e-btn-sm" style="margin-top:2px;width:100%;" data-exclude-slot="${i}">
-                      🚫 排除 ${esc(p.name)} 並微調重算（可連動調整其他位置）
+                      ${UI_ICONS.ban}<span>排除 ${esc(p.name)} 並微調重算（可連動調整其他位置）</span>
                     </button>
                   </div>`;
               }
@@ -4271,7 +4349,7 @@ export class AppUI {
                 </span>
                 <span class="fc27e-row" style="gap:3px;flex-shrink:0;">
                   ${renderBadges(p)}
-                  <button type="button" class="fc27e-swap-btn" data-swap-slot="${i}" title="單點即時換走呢位球員（保持目前方案規則及達標）">🔄 換</button>
+                  <button type="button" class="fc27e-swap-btn" data-swap-slot="${i}" title="單點即時換走呢位球員（保持目前方案規則及達標）">${UI_ICONS.swap}<span>換</span></button>
                   <button type="button" class="fc27e-swap-btn ${pickerOpen ? 'is-active' : ''}" data-pick-slot="${i}" title="展開候選替代球員清單">▾</button>
                 </span>
               </div>${pickerHtml}`;
@@ -4291,12 +4369,12 @@ export class AppUI {
             <span class="fc27e-row" style="gap:4px;">${softbanPillHtml}${poolBadgeHtml}<span class="fc27e-chip">${trad.formationName}</span></span>
           </div>
           <div class="fc27e-row" style="margin-bottom:8px;">
-            <button type="button" class="fc27e-btn fc27e-btn-primary" data-el="btn-solve">⚡ 多方案一鍵求解</button>
-            <button type="button" class="fc27e-btn" data-el="btn-clear">🧹 清空</button>
-            <button type="button" class="fc27e-btn fc27e-btn-sm" data-el="btn-refresh-pool" title="立即重新讀取球會、倉庫與未分配卡池">↻ 刷新卡池</button>
+            <button type="button" class="fc27e-btn fc27e-btn-primary" data-el="btn-solve">${UI_ICONS.bolt}<span>多方案一鍵求解</span></button>
+            <button type="button" class="fc27e-btn" data-el="btn-clear">${UI_ICONS.trash}<span>清空</span></button>
+            <button type="button" class="fc27e-btn fc27e-btn-sm" data-el="btn-refresh-pool" title="立即重新讀取球會、倉庫與未分配卡池">${UI_ICONS.refresh}<span>刷新卡池</span></button>
             ${
               this.pendingReturnTlDefIds.size > 0
-                ? `<button type="button" class="fc27e-btn fc27e-btn-success fc27e-btn-sm" data-el="btn-return-tl" title="將剛才提交 SBC 所釋放嘅轉會名單同卡送返球會">📥 轉會同卡送返球會 (${this.pendingReturnTlDefIds.size})</button>`
+                ? `<button type="button" class="fc27e-btn fc27e-btn-success fc27e-btn-sm" data-el="btn-return-tl" title="將剛才提交 SBC 所釋放嘅轉會名單同卡送返球會">${UI_ICONS.inbox}<span>轉會同卡送返球會 (${this.pendingReturnTlDefIds.size})</span></button>`
                 : ''
             }
           </div>
@@ -4331,9 +4409,9 @@ export class AppUI {
             ? `
         <div class="fc27e-card">
           <div class="fc27e-card-title">
-            <span>${activePlan ? `${activePlan.badge} ${activePlan.name}` : '求解結果'} ${
-                this.lastTradResult.success ? '✅ 達標' : '⚠️ 部分符合'
-              }</span>
+            <span class="fc27e-card-title-main">${activePlan ? `${renderPlanIcon(activePlan.id)}<span>${activePlan.name}</span>` : '<span>求解結果</span>'}<span class="fc27e-chip ${
+                this.lastTradResult.success ? 'is-pass' : 'is-fail'
+              }">${this.lastTradResult.success ? '達標' : '部分符合'}</span></span>
             <span style="font-size:11px;color:var(--fc-text-2);">${this.lastTradResult.elapsedMs}ms</span>
           </div>
           <div style="display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:5px;margin-bottom:8px;">
@@ -4361,11 +4439,11 @@ export class AppUI {
           <div style="font-size:11px;color:var(--fc-text-2);margin-bottom:4px;">
             來源：倉庫 ${this.lastTradResult.usedScopesSummary.storage} · 重複卡 ${this.lastTradResult.usedScopesSummary.duplicate} · 球會 ${this.lastTradResult.usedScopesSummary.club} · 未分配 ${this.lastTradResult.usedScopesSummary.unassigned}${(() => {
               const dupUnblock = countTransferListSlotsFreed(this.lastTradResult!.squad).dupUnblock;
-              return dupUnblock > 0 ? ` · <strong style="color:#34d399;">📤 提交後可送回轉會同卡 ${dupUnblock} 位</strong>` : '';
+              return dupUnblock > 0 ? ` · <strong style="color:var(--fc-green);">提交後可送回轉會同卡 ${dupUnblock} 位</strong>` : '';
             })()}
           </div>
-          <div style="font-size:10px;color:#64748b;margin-bottom:6px;">
-            💡 按「🔄 換」單點即時換走該球員（保持其餘位置不變），按「▾」自選替代卡
+          <div style="font-size:10px;color:var(--fc-text-3);margin-bottom:6px;">
+            按「換」單點即時換走該球員（保持其餘位置不變），按「▾」自選替代卡
           </div>
           ${tradRowsHtml}
         </div>`
@@ -4408,13 +4486,16 @@ export class AppUI {
                 const ok = plan.result.success;
                 const partial = plan.result.partial;
                 const sel = plan.id === this.selectedPlanId;
-                const featured = plan.id === 'balanced' ? 'is-featured' : '';
+                const isDef = plan.id === defaultPlanId;
+                const featured = isDef ? 'is-featured' : '';
                 const tlFreed = countTransferListSlotsFreed(plan.result.selectedItems);
                 return `<button type="button" class="fc27e-plan-card ${featured} ${sel ? 'is-selected' : ''} ${
                   ok || partial ? '' : 'is-failed'
                 }" data-plan-id="${plan.id}" title="${esc(plan.description)}">
                   <div class="fc27e-plan-head">
-                    <span>${plan.badge} ${plan.name}</span>
+                    <span class="fc27e-plan-title">${renderPlanIcon(plan.id)}<span>${plan.name}</span>${
+                  isDef ? '<span class="fc27e-chip is-default-tag">預設</span>' : ''
+                }</span>
                     <span class="fc27e-chip ${ok ? 'is-pass' : 'is-fail'}">${
                   ok ? '達標' : partial ? '部分' : '無卡'
                 }</span>
@@ -4422,8 +4503,8 @@ export class AppUI {
                   <div class="fc27e-plan-metrics">
                     <span>+<strong>${plan.result.addedScore}</strong>分</span>
                     <span>溢出 <strong>${plan.result.overshoot}</strong></span>
-                    <span>💰 <strong>${formatCompactPrice(plan.result.totalCoinValue)}</strong></span>
-                    ${tlFreed.total > 0 ? `<span style="color:#fbbf24;">📤 <strong>${tlFreed.total}</strong>位</span>` : ''}
+                    <span>市價 <strong>${formatCompactPrice(plan.result.totalCoinValue)}</strong></span>
+                    ${tlFreed.total > 0 ? `<span style="color:var(--fc-amber);">釋放TL <strong>${tlFreed.total}</strong></span>` : ''}
                   </div>
                 </button>`;
               })
@@ -4453,11 +4534,11 @@ export class AppUI {
                   <div class="fc27e-swap-picker" data-picker-stream="${idx}">
                     <div class="fc27e-swap-picker-head">
                       <span>替換 <strong>${esc(p.name)} (${p.rating})</strong>（合規候選 ${cands.length} 位）</span>
-                      <button type="button" class="fc27e-swap-btn" data-close-picker="1">✕</button>
+                      <button type="button" class="fc27e-swap-btn" data-close-picker="1">${UI_ICONS.close}</button>
                     </div>
                     ${
                       cands.length === 0
-                        ? '<div style="font-size:11px;color:#f59e0b;padding:4px 2px;">此方案池內無其他達標替代球員</div>'
+                        ? '<div style="font-size:11px;color:var(--fc-amber);padding:4px 2px;">此方案池內無其他達標替代球員</div>'
                         : cands
                             .map(
                               (c) => `
@@ -4468,8 +4549,8 @@ export class AppUI {
                             </span>
                             <span class="fc27e-row" style="gap:3px;flex-shrink:0;">
                               ${renderBadges(c.player)}
-                              <strong style="color:var(--fc-accent);font-size:10px;">+${calcStreamlinedItemScore(c.player)}</strong>
-                              <span style="color:var(--fc-text-2);font-size:10px;">💰${formatCompactPrice(c.coinValue)}</span>
+                              <strong style="color:var(--fc-text-1);font-size:10px;">+${calcStreamlinedItemScore(c.player)}</strong>
+                              <span style="color:var(--fc-text-2);font-size:10px;">${formatCompactPrice(c.coinValue)}</span>
                             </span>
                           </button>`
                             )
@@ -4483,8 +4564,8 @@ export class AppUI {
                 </span>
                 <span class="fc27e-row" style="gap:3px;flex-shrink:0;">
                   ${renderBadges(p)}
-                  <strong style="color:var(--fc-accent);font-size:11px;">+${calcStreamlinedItemScore(p)}</strong>
-                  <button type="button" class="fc27e-swap-btn" data-swap-stream="${idx}" title="單點即時更換此張卡">🔄 換</button>
+                  <strong style="color:var(--fc-text-1);font-size:11px;">+${calcStreamlinedItemScore(p)}</strong>
+                  <button type="button" class="fc27e-swap-btn" data-swap-stream="${idx}" title="單點即時更換此張卡">${UI_ICONS.swap}<span>換</span></button>
                   <button type="button" class="fc27e-swap-btn ${pickerOpen ? 'is-active' : ''}" data-pick-stream="${idx}" title="展開候選替代球員清單">▾</button>
                 </span>
               </div>${pickerHtml}`;
@@ -4507,13 +4588,13 @@ export class AppUI {
             <div class="fc27e-bar-fill" style="width:${pct}%"></div>
           </div>
           <div class="fc27e-row">
-            <button type="button" class="fc27e-btn fc27e-btn-primary" data-el="btn-solve">⚡ 多方案一鍵計算</button>
-            <button type="button" class="fc27e-btn" data-el="btn-solve-dups">💧 只交重複卡</button>
-            <button type="button" class="fc27e-btn" data-el="btn-clear">🧹 重置</button>
-            <button type="button" class="fc27e-btn fc27e-btn-sm" data-el="btn-refresh-pool" title="立即重新讀取球會、倉庫與未分配卡池">↻ 刷新卡池</button>
+            <button type="button" class="fc27e-btn fc27e-btn-primary" data-el="btn-solve">${UI_ICONS.bolt}<span>多方案一鍵計算</span></button>
+            <button type="button" class="fc27e-btn" data-el="btn-solve-dups">${UI_ICONS.layers}<span>只交重複卡</span></button>
+            <button type="button" class="fc27e-btn" data-el="btn-clear">${UI_ICONS.trash}<span>重置</span></button>
+            <button type="button" class="fc27e-btn fc27e-btn-sm" data-el="btn-refresh-pool" title="立即重新讀取球會、倉庫與未分配卡池">${UI_ICONS.refresh}<span>刷新卡池</span></button>
             ${
               this.pendingReturnTlDefIds.size > 0
-                ? `<button type="button" class="fc27e-btn fc27e-btn-success fc27e-btn-sm" data-el="btn-return-tl" title="將剛才提交 SBC 所釋放嘅轉會名單同卡送返球會">📥 轉會同卡送返球會 (${this.pendingReturnTlDefIds.size})</button>`
+                ? `<button type="button" class="fc27e-btn fc27e-btn-success fc27e-btn-sm" data-el="btn-return-tl" title="將剛才提交 SBC 所釋放嘅轉會名單同卡送返球會">${UI_ICONS.inbox}<span>轉會同卡送返球會 (${this.pendingReturnTlDefIds.size})</span></button>`
                 : ''
             }
           </div>
@@ -4526,23 +4607,23 @@ export class AppUI {
             ? `
         <div class="fc27e-card">
           <div class="fc27e-card-title">
-            <span>${activePlan ? `${activePlan.badge} ${activePlan.name}：` : ''}預選 ${preview.selectedItems.length} 張 (+${preview.addedScore} 分)</span>
+            <span class="fc27e-card-title-main">${activePlan ? `${renderPlanIcon(activePlan.id)}<span>${activePlan.name}：</span>` : ''}<span>預選 ${preview.selectedItems.length} 張 (+${preview.addedScore} 分)</span></span>
             <span class="fc27e-chip ${preview.success ? 'is-pass' : 'is-fail'}">${
               preview.success ? `達標 (超出 ${preview.overshoot})` : '部分進度'
             }</span>
           </div>
-          <div style="font-size:10px;color:#64748b;margin-bottom:6px;">
-            💡 按「🔄 換」單點更換單張卡，或按「▾」自選替代卡
+          <div style="font-size:10px;color:var(--fc-text-3);margin-bottom:6px;">
+            按「換」單點更換單張卡，或按「▾」自選替代卡
           </div>
           <div style="margin-bottom:8px;">
             ${streamRowsHtml}
           </div>
           <button type="button" class="fc27e-btn fc27e-btn-success" style="width:100%;" data-el="btn-submit-stream">
-            ${
+            ${UI_ICONS.check}<span>${
               this.deps.bridge.isMock
-                ? `✓ 提交呢 ${preview.selectedItems.length} 張球員進度`
-                : `✓ 重新同步勾選呢 ${preview.selectedItems.length} 張到 EA 畫面`
-            }
+                ? `提交呢 ${preview.selectedItems.length} 張球員進度`
+                : `重新同步勾選呢 ${preview.selectedItems.length} 張到 EA 畫面`
+            }</span>
           </button>
         </div>`
             : ''
@@ -4565,6 +4646,19 @@ export class AppUI {
       this.deps.onStateChange?.();
       void this.renderDrawer();
     });
+    body.querySelector('[data-el="sbc-default-plan"]')?.addEventListener('change', (e) => {
+      const nextPlan = (e.target as HTMLSelectElement).value as SBCPlanId;
+      if (!nextPlan) return;
+      this.deps.settings.defaultSbcPlan = nextPlan;
+      this.persistSettings();
+      const label = SBC_PLAN_CHOICES.find((c) => c.id === nextPlan)?.label ?? nextPlan;
+      this.showToast(`預設 SBC 求解方案已設為「${label}」`, 'info');
+      if (this.tradPlans.some((p) => p.id === nextPlan) || this.streamPlans.some((p) => p.id === nextPlan)) {
+        void this.handleSelectPlan(nextPlan);
+      } else {
+        void this.renderDrawer();
+      }
+    });
     body.querySelector('[data-el="sbc-bind-select"]')?.addEventListener('change', (e) => {
       const tplId = (e.target as HTMLSelectElement).value;
       if (!tplId) {
@@ -4572,7 +4666,7 @@ export class AppUI {
         this.showToast(`已取消「${current.name}」嘅模板綁定`, 'info');
       } else if (this.deps.templateStore.bindToChallenge(current, tplId)) {
         const tpl = this.deps.templateStore.getById(tplId);
-        this.showToast(`📌 已將模板「${tpl?.name ?? tplId}」綁定至「${current.name}」`, 'success');
+        this.showToast(`已將模板「${tpl?.name ?? tplId}」綁定至「${current.name}」`, 'success');
       }
       void this.renderDrawer();
     });
@@ -4707,7 +4801,7 @@ export class AppUI {
           ${
             currentChallenge
               ? `<span class="fc27e-chip">${
-                  boundTpl ? `📌 已綁定：${esc(boundTpl.name)}` : '未綁定模板'
+                  boundTpl ? `${UI_ICONS.pin}<span>已綁定：${esc(boundTpl.name)}</span>` : '未綁定模板'
                 }</span>`
               : ''
           }
@@ -4733,7 +4827,11 @@ export class AppUI {
                 currentChallenge
                   ? `<button type="button" class="fc27e-btn fc27e-btn-sm ${
                       isBound ? 'fc27e-btn-success' : ''
-                    }" data-tpl-bind="${esc(t.id)}">${isBound ? '✓ 已綁定（取消）' : '📌 綁定到此 SBC'}</button>`
+                    }" data-tpl-bind="${esc(t.id)}">${
+                      isBound
+                        ? `${UI_ICONS.check}<span>已綁定（取消）</span>`
+                        : `${UI_ICONS.pin}<span>綁定到此 SBC</span>`
+                    }</button>`
                   : ''
               }
               ${
@@ -4959,7 +5057,7 @@ export class AppUI {
               </div>
             </div>
             <button type="button" class="fc27e-btn fc27e-btn-sm ${locked ? 'fc27e-btn-danger' : ''}" data-lock-id="${item.id}">
-              ${locked ? '🔒 已鎖' : '🔓 鎖定'}
+              ${locked ? `${UI_ICONS.lock}<span>已鎖</span>` : `${UI_ICONS.unlock}<span>鎖定</span>`}
             </button>
           </div>`;
         })
@@ -5051,12 +5149,12 @@ export class AppUI {
             <button type="button" class="fc27e-seg-btn ${
               mode === 'standard_gsb' ? 'is-active' : ''
             }" data-fodder-mode="standard_gsb" title="標準金銀銅（Common + Rare 閃卡），剔除 TOTW / Icon / Hero / 活動卡 / EVO / 閃光卡">
-              🥇 標準金銀銅 (含Rare)
+              標準金銀銅 (含Rare)
             </button>
             <button type="button" class="fc27e-seg-btn ${
               mode === 'common_only' ? 'is-active' : ''
             }" data-fodder-mode="common_only" title="嚴格只計純 Common 普金／普銀／普銅（rarityId = 0），剔除 Rare 與所有特殊卡">
-              ⚪ 純 Common 普金銀銅
+              純 Common 普金銀銅
             </button>
           </div>
           <div class="fc27e-grid-3">
@@ -5096,7 +5194,7 @@ export class AppUI {
                       .map(
                         (b) => `<tr>
                           <td><strong>${b.bucket}</strong></td>
-                          <td style="color:#34d399;">${b.unlocked}</td>
+                          <td style="color:var(--fc-green);">${b.unlocked}</td>
                           <td style="color:#fca5a5;">${b.lockedOrProtected}</td>
                           <td>${b.storage}</td>
                           <td>${b.duplicates}</td>
@@ -5137,6 +5235,7 @@ export class AppUI {
       clubAgeMs: null,
     };
     const s = this.deps.settings;
+    const defaultPlanId: SBCPlanId = s.defaultSbcPlan ?? 'min_streamlined_cost';
     const storageChip =
       counts.storage !== null ? `倉庫 ${counts.storage}/${counts.storageMax}` : '倉庫 待讀取';
     const unassignedText =
@@ -5167,26 +5266,26 @@ export class AppUI {
         </div>
         <div style="font-size:11px;color:var(--fc-text-2);margin-bottom:8px;display:flex;justify-content:space-between;align-items:center;gap:6px;">
           <span>${clubCacheText}</span>
-          <button type="button" class="fc27e-btn fc27e-btn-sm" data-el="btn-refresh-pool-pack" title="手動完整重新讀取球會、SBC 倉庫、轉會名單與未分配">↻ 刷新卡池</button>
+          <button type="button" class="fc27e-btn fc27e-btn-sm" data-el="btn-refresh-pool-pack" title="手動完整重新讀取球會、SBC 倉庫、轉會名單與未分配">${UI_ICONS.refresh}<span>刷新卡池</span></button>
         </div>
         <div class="fc27e-row" style="margin-bottom:6px;">
-          <button type="button" class="fc27e-btn fc27e-btn-primary" data-el="btn-dup-storage">📦 重複卡送入 SBC 倉庫</button>
-          <button type="button" class="fc27e-btn" data-el="btn-smart-org">🧹 一鍵整理未分配</button>
-          <button type="button" class="fc27e-btn fc27e-btn-sm" data-el="btn-tl-to-club" title="將轉會名單中未掛牌且球會未有同卡嘅球員移入球會，立即釋放轉會名單位">📥 轉會無重複入球會</button>
-          ${this.deps.actionQueue.isRunning() ? `<button type="button" class="fc27e-btn fc27e-btn-danger fc27e-btn-sm" data-el="btn-abort">停止</button>` : ''}
+          <button type="button" class="fc27e-btn fc27e-btn-primary" data-el="btn-dup-storage">${UI_ICONS.archive}<span>重複卡送入 SBC 倉庫</span></button>
+          <button type="button" class="fc27e-btn" data-el="btn-smart-org">${UI_ICONS.check}<span>一鍵整理未分配</span></button>
+          <button type="button" class="fc27e-btn fc27e-btn-sm" data-el="btn-tl-to-club" title="將轉會名單中未掛牌且球會未有同卡嘅球員移入球會，立即釋放轉會名單位">${UI_ICONS.inbox}<span>轉會無重複入球會</span></button>
+          ${this.deps.actionQueue.isRunning() ? `<button type="button" class="fc27e-btn fc27e-btn-danger fc27e-btn-sm" data-el="btn-abort">${UI_ICONS.stop}<span>停止</span></button>` : ''}
         </div>
-        <div style="border-top:1px solid rgba(148,163,184,0.16);margin-top:8px;padding-top:6px;">
-          <label class="fc27e-toggle-row"><span>⚡ 跳過開包動畫（即時直入開包結果，避免卡頓）</span><input type="checkbox" data-s="skipPackAnimation" ${s.skipPackAnimation ? 'checked' : ''} /></label>
+        <div style="border-top:1px solid var(--fc-border);margin-top:8px;padding-top:6px;">
+          <label class="fc27e-toggle-row"><span>跳過開包動畫（即時直入開包結果，避免卡頓）</span><input type="checkbox" data-s="skipPackAnimation" ${s.skipPackAnimation ? 'checked' : ''} /></label>
           <div class="fc27e-toggle-row">
             <span style="font-size:11px;color:var(--fc-text-2);">保留高分 Walkout 動畫門檻（OVR，0 = 全部跳過）</span>
             <input type="number" class="fc27e-input" style="width:74px;" data-s="skipPackAnimationKeepMinOvr" value="${s.skipPackAnimationKeepMinOvr}" min="0" max="99" />
           </div>
         </div>
-        <div class="fc27e-queue-status" style="font-size:11px;color:var(--fc-accent);">${this.statusText}</div>
+        <div class="fc27e-queue-status" style="font-size:11px;color:var(--fc-text-2);">${this.statusText}</div>
       </div>
       <div class="fc27e-card">
         <div class="fc27e-card-title">
-          <span>📊 權威評分 & 實時市價</span>
+          <span>權威評分 & 實時市價</span>
           <span class="fc27e-chip">EasySBC + FUT.GG</span>
         </div>
         <label class="fc27e-toggle-row"><span>自動抓取 EasySBC 權威 Meta 評分（7 日本地快取）</span><input type="checkbox" data-s="autoFetchMetaRatings" ${s.autoFetchMetaRatings ? 'checked' : ''} /></label>
@@ -5194,26 +5293,37 @@ export class AppUI {
         <label class="fc27e-toggle-row"><span>自動同步 FUT.GG 全庫實時市價（R2 公開源）</span><input type="checkbox" data-s="autoFetchPrices" ${s.autoFetchPrices ? 'checked' : ''} /></label>
         <div style="font-size:10px;color:var(--fc-text-2);margin:6px 0 4px;">市價平台（套用於卡面、SBC 求解、肥料估值與高價鎖）</div>
         <div class="fc27e-seg-toggle" role="tablist" aria-label="市價平台選擇" style="margin-bottom:8px;">
-          <button type="button" class="fc27e-seg-btn ${s.pricePlatform === 'console' ? 'is-active' : ''}" data-price-platform="console">🎮 Console (PS5/Xbox)</button>
-          <button type="button" class="fc27e-seg-btn ${s.pricePlatform === 'pc' ? 'is-active' : ''}" data-price-platform="pc">💻 PC</button>
+          <button type="button" class="fc27e-seg-btn ${s.pricePlatform === 'console' ? 'is-active' : ''}" data-price-platform="console">${UI_ICONS.gamepad}<span>Console (PS5/Xbox)</span></button>
+          <button type="button" class="fc27e-seg-btn ${s.pricePlatform === 'pc' ? 'is-active' : ''}" data-price-platform="pc">${UI_ICONS.monitor}<span>PC</span></button>
         </div>
         <div style="font-size:11px;color:var(--fc-text-2);line-height:1.5;margin-bottom:8px;" data-el="ext-data-stats">
           ${this.formatExternalDataStatsHtml()}
         </div>
         <div class="fc27e-row">
-          <button type="button" class="fc27e-btn fc27e-btn-primary fc27e-btn-sm" data-el="btn-sync-r2">💰 刷新 FUT.GG 市價</button>
-          <button type="button" class="fc27e-btn fc27e-btn-sm" data-el="btn-sync-sbc-comm">🗳️ 刷新 SBC 社群評分</button>
-          <button type="button" class="fc27e-btn fc27e-btn-sm" data-el="btn-clear-meta">🗑️ 清除 Meta 快取</button>
+          <button type="button" class="fc27e-btn fc27e-btn-primary fc27e-btn-sm" data-el="btn-sync-r2">${UI_ICONS.refresh}<span>刷新 FUT.GG 市價</span></button>
+          <button type="button" class="fc27e-btn fc27e-btn-sm" data-el="btn-sync-sbc-comm">${UI_ICONS.refresh}<span>刷新 SBC 社群評分</span></button>
+          <button type="button" class="fc27e-btn fc27e-btn-sm" data-el="btn-clear-meta">${UI_ICONS.trash}<span>清除 Meta 快取</span></button>
         </div>
       </div>
       <div class="fc27e-card">
         <div class="fc27e-card-title">
-          <span>顯示與安全設定（FUT.to 原生融合 & 防 Softban）</span>
+          <span>顯示與安全設定（原生融合 & 防 Softban）</span>
           ${this.renderSoftbanPillHtml()}
         </div>
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:11px;color:var(--fc-text-2);margin-bottom:8px;padding-bottom:6px;border-bottom:1px solid rgba(148,163,184,0.16);">
-          <span>🛡️ SBC 提交監測（防 Softban）：過去 1h / 24h 自動計數</span>
-          <button type="button" class="fc27e-btn fc27e-btn-sm" data-el="btn-reset-softban">↻ 重置計數</button>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:11px;color:var(--fc-text-2);margin-bottom:8px;padding-bottom:6px;border-bottom:1px solid var(--fc-border);">
+          <span style="display:inline-flex;align-items:center;gap:4px;">${UI_ICONS.shield}<span>SBC 提交監測（防 Softban）：過去 1h / 24h 自動計數</span></span>
+          <button type="button" class="fc27e-btn fc27e-btn-sm" data-el="btn-reset-softban">${UI_ICONS.refresh}<span>重置計數</span></button>
+        </div>
+        <div class="fc27e-toggle-row">
+          <span>預設 SBC 一鍵求解方案</span>
+          <select class="fc27e-select" style="width:190px;" data-s="defaultSbcPlan">
+            ${SBC_PLAN_CHOICES.map(
+              (opt) =>
+                `<option value="${opt.id}" ${defaultPlanId === opt.id ? 'selected' : ''}>${this.escapeHtml(
+                  opt.label
+                )}</option>`
+            ).join('')}
+          </select>
         </div>
         <label class="fc27e-toggle-row"><span>左側 EA 原生導覽欄整合（全頁工作台模式）</span><input type="checkbox" data-s="enableNativeNav" ${s.enableNativeNav ? 'checked' : ''} /></label>
         <label class="fc27e-toggle-row"><span>已整合左側導覽欄時，自動隱藏右下浮動按鈕</span><input type="checkbox" data-s="hideFabWhenNativeNav" ${s.hideFabWhenNativeNav ? 'checked' : ''} /></label>
@@ -5252,7 +5362,7 @@ export class AppUI {
         </div>
         <div class="fc27e-row">
           <a class="fc27e-btn fc27e-btn-primary fc27e-btn-sm" style="text-decoration:none;" href="${USERSCRIPT_DOWNLOAD_URL}" target="_blank" rel="noopener noreferrer" data-el="btn-check-update">${UI_ICONS.refresh}<span>一鍵檢查／更新至最新版</span></a>
-          <a class="fc27e-btn fc27e-btn-sm" style="text-decoration:none;" href="${REPO_HOMEPAGE_URL}" target="_blank" rel="noopener noreferrer" data-el="btn-github-repo">GitHub</a>
+          <a class="fc27e-btn fc27e-btn-sm" style="text-decoration:none;" href="${REPO_HOMEPAGE_URL}" target="_blank" rel="noopener noreferrer" data-el="btn-github-repo">GitHub ${UI_ICONS.ext}</a>
         </div>
       </div>
       <div class="fc27e-card">
@@ -5279,7 +5389,7 @@ export class AppUI {
     });
     body.querySelector('[data-el="btn-reset-softban"]')?.addEventListener('click', () => {
       this.softbanTracker.reset();
-      this.showToast('🛡️ 已重置 SBC Softban 計數器', 'info');
+      this.showToast('已重置 SBC Softban 計數器', 'info');
       void this.renderDrawer();
     });
     body.querySelectorAll<HTMLButtonElement>('[data-price-platform]').forEach((btn) => {
@@ -5300,7 +5410,7 @@ export class AppUI {
           } else {
             this.deps.priceService.applyPricesToItems(this.lastSolvePool);
             this.showToast(
-              `✅ 已載入 FUT.GG ${next === 'pc' ? 'PC' : 'PS5'} 市價（${res.loaded.toLocaleString()} 張）`,
+              `已載入 FUT.GG ${next === 'pc' ? 'PC' : 'PS5'} 市價（${res.loaded.toLocaleString()} 張）`,
               'success'
             );
           }
@@ -5327,7 +5437,7 @@ export class AppUI {
         this.deps.priceService.applyPricesToItems(this.lastSolvePool);
         this.redecorateVisibleCards();
         this.showToast(
-          `✅ 已更新 FUT.GG ${res.platform === 'pc' ? 'PC' : 'PS5'} 實時市價（${res.loaded.toLocaleString()} 張）`,
+          `已更新 FUT.GG ${res.platform === 'pc' ? 'PC' : 'PS5'} 實時市價（${res.loaded.toLocaleString()} 張）`,
           'success'
         );
       }
@@ -5345,7 +5455,7 @@ export class AppUI {
         this.showToast(`EasySBC SBC 社群評分同步失敗：${res.error}`, 'warning');
       } else {
         this.redecorateVisibleCards();
-        this.showToast(`✅ 已同步 ${res.loaded} 個活躍 SBC 社群評分`, 'success');
+        this.showToast(`已同步 ${res.loaded} 個活躍 SBC 社群評分`, 'success');
       }
       void this.renderDrawer();
     });
@@ -5353,13 +5463,20 @@ export class AppUI {
       if (!this.deps.metaRatingService) return;
       await this.deps.metaRatingService.clearCache();
       this.redecorateVisibleCards();
-      this.showToast('🗑️ 已清除 EasySBC 本地評分快取', 'info');
+      this.showToast('已清除 EasySBC 本地評分快取', 'info');
       void this.renderDrawer();
     });
     body.querySelectorAll('[data-s]').forEach((input) => {
       input.addEventListener('change', () => {
         const key = (input as HTMLElement).dataset.s as keyof PluginSettings;
-        if (key === 'skipPackAnimationKeepMinOvr') {
+        if (key === 'defaultSbcPlan') {
+          const val = (input as HTMLSelectElement).value as SBCPlanId;
+          if (val) {
+            this.deps.settings.defaultSbcPlan = val;
+            const label = SBC_PLAN_CHOICES.find((c) => c.id === val)?.label ?? val;
+            this.showToast(`預設 SBC 求解方案已設為「${label}」`, 'info');
+          }
+        } else if (key === 'skipPackAnimationKeepMinOvr') {
           const val = Math.max(0, Math.min(99, Math.round(Number((input as HTMLInputElement).value) || 0)));
           this.deps.settings.skipPackAnimationKeepMinOvr = val;
           (input as HTMLInputElement).value = String(val);

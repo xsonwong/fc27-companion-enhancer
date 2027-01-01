@@ -31,11 +31,11 @@ const SBC_COMMUNITY_TTL_MS = 15 * 60 * 1000; // 15 minutes live cache
 const SBC_COMMUNITY_STALE_MAX_MS = 24 * 60 * 60 * 1000; // Keep stale ratings up to 24h while refreshing
 
 const VERDICT_META: Record<SBCValueVerdict, { badgeText: string; verdictLabel: string }> = {
-  must_do: { badgeText: '🔥 必做', verdictLabel: '高性價比必做' },
-  worth_it: { badgeText: '👍 值得', verdictLabel: '回報唔錯值得做' },
-  gamble: { badgeText: '🎲 賭包', verdictLabel: '高波動抽獎（宜用倉庫卡）' },
-  situational: { badgeText: '⚖️ 睇需要', verdictLabel: '性價比一般視乎陣容' },
-  skip: { badgeText: '💸 偏貴', verdictLabel: '溢價偏貴唔建議硬做' },
+  must_do: { badgeText: '必做', verdictLabel: '高性價比必做' },
+  worth_it: { badgeText: '值得', verdictLabel: '回報唔錯值得做' },
+  gamble: { badgeText: '賭包', verdictLabel: '高波動抽獎（宜用倉庫卡）' },
+  situational: { badgeText: '睇需要', verdictLabel: '性價比一般視乎陣容' },
+  skip: { badgeText: '偏貴', verdictLabel: '溢價偏貴唔建議硬做' },
 };
 
 export function getSBCExternalLinks(name: string): { futGgUrl: string; futbinUrl: string } {

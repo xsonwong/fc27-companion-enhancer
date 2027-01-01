@@ -645,15 +645,17 @@ export function computeEffectiveSolverCost(
 
   if (costStrategy === 'min_streamlined_score') {
     const sbsScore = calcStreamlinedItemScore(item);
+    // Strictly minimize total FC 27 Streamlined score first; use narrow ±1.2% scope/coin tie-breaks
+    // so we never sacrifice extra Streamlined points just for a tie-break.
     const scopeTieBreak =
       settings.preferTransferList && isTlDupUnblock
-        ? 0.9
+        ? 0.986
         : item.isStorage || item.isDuplicate
-        ? 0.94
+        ? 0.991
         : !item.isTradeable
-        ? 0.98
-        : 1.03;
-    return Math.max(1, Math.round(sbsScore * 100 * scopeTieBreak + Math.min(basePrice, 50_000) * 0.02));
+        ? 0.996
+        : 1.004;
+    return Math.max(1, Math.round(sbsScore * 1000 * scopeTieBreak + Math.min(basePrice, 50_000) * 0.005));
   }
 
   if (costStrategy === 'transfer_first') {
@@ -1087,15 +1089,17 @@ function createTraditionalSolverSession(
     }
 
     const sortedSlots = [...freeSlots].sort(
-      (a, b) => (bestSquad[b]?.rating ?? 0) - (bestSquad[a]?.rating ?? 0)
+      (a, b) => (costMap.get(bestSquad[b]?.id ?? -1) ?? 0) - (costMap.get(bestSquad[a]?.id ?? -1) ?? 0)
     );
     const poolByCost = [...pool].sort(
       (a, b) => (costMap.get(a.id) ?? 0) - (costMap.get(b.id) ?? 0)
     );
 
     let improved = true;
-    while (improved) {
+    let rounds = 0;
+    while (improved && rounds++ < 8) {
       improved = false;
+      // 1-for-1 single-slot downgrade pass
       for (const slotIdx of sortedSlots) {
         const currP = bestSquad[slotIdx];
         if (!currP) continue;
@@ -1125,6 +1129,94 @@ function createTraditionalSolverSession(
             break;
           } else {
             bestSquad[slotIdx] = currP;
+          }
+        }
+      }
+
+      // 2-for-2 pair flattening pass: downgrade an expensive high-OVR card + upgrade a cheaper low-OVR card
+      // (Crucial for convex Streamlined score minimization: e.g. 87+82 -> 85+84 saves ~196 pts at same squad OVR!)
+      if (!improved && freeSlots.length >= 2) {
+        const slotsByCostDesc = [...freeSlots].sort(
+          (a, b) => (costMap.get(bestSquad[b]?.id ?? -1) ?? 0) - (costMap.get(bestSquad[a]?.id ?? -1) ?? 0)
+        );
+        const slotsByRatingAsc = [...freeSlots].sort(
+          (a, b) => (bestSquad[a]?.rating ?? 99) - (bestSquad[b]?.rating ?? 99)
+        );
+        const topExpensive = slotsByCostDesc.slice(0, Math.min(4, slotsByCostDesc.length));
+        const bottomLow = slotsByRatingAsc.slice(0, Math.min(4, slotsByRatingAsc.length));
+
+        outerPair: for (const slotA of topExpensive) {
+          const currA = bestSquad[slotA];
+          if (!currA) continue;
+          const costA = costMap.get(currA.id) ?? Infinity;
+          const baseA = getDedupKey(currA);
+
+          // Candidate downgrades for slotA: strictly lower OVR & lower cost
+          const downCands = poolByCost
+            .filter(
+              (c) =>
+                c.rating < currA.rating &&
+                (costMap.get(c.id) ?? Infinity) < costA &&
+                (!polishUsed.has(getDedupKey(c)) || getDedupKey(c) === baseA)
+            )
+            .slice(0, 14);
+          if (downCands.length === 0) continue;
+
+          for (const slotB of bottomLow) {
+            if (slotB === slotA) continue;
+            const currB = bestSquad[slotB];
+            if (!currB || currB.rating >= currA.rating - 1) continue;
+            const costB = costMap.get(currB.id) ?? Infinity;
+            const baseB = getDedupKey(currB);
+            const pairCost = costA + costB;
+
+            // Candidate upgrades for slotB: higher OVR than currB, cheaper than currA
+            const upCands = poolByCost
+              .filter(
+                (c) =>
+                  c.rating > currB.rating &&
+                  c.rating < currA.rating &&
+                  (costMap.get(c.id) ?? Infinity) < costA &&
+                  (!polishUsed.has(getDedupKey(c)) || getDedupKey(c) === baseB)
+              )
+              .slice(0, 14);
+            if (upCands.length === 0) continue;
+
+            for (const candA of downCands) {
+              const candACost = costMap.get(candA.id) ?? Infinity;
+              const candABase = getDedupKey(candA);
+              for (const candB of upCands) {
+                const candBCost = costMap.get(candB.id) ?? Infinity;
+                if (candACost + candBCost >= pairCost) continue;
+                const candBBase = getDedupKey(candB);
+                if (candABase === candBBase) continue;
+                if (polishUsed.has(candABase) && candABase !== baseA && candABase !== baseB) continue;
+                if (polishUsed.has(candBBase) && candBBase !== baseA && candBBase !== baseB) continue;
+
+                bestSquad[slotA] = candA;
+                bestSquad[slotB] = candB;
+                const ev = evaluateConstraints(
+                  bestSquad,
+                  formation,
+                  [...brickSet],
+                  challenge.constraints,
+                  eligibilityOp
+                );
+                if (ev.valid) {
+                  polishUsed.delete(baseA);
+                  polishUsed.delete(baseB);
+                  polishUsed.add(candABase);
+                  polishUsed.add(candBBase);
+                  bestEval = ev;
+                  bestCost = computeSquadCost(bestSquad, fixedIndices, costMap);
+                  improved = true;
+                  break outerPair;
+                } else {
+                  bestSquad[slotA] = currA;
+                  bestSquad[slotB] = currB;
+                }
+              }
+            }
           }
         }
       }
@@ -1315,24 +1407,48 @@ export async function solveTraditionalSBCPlansAsync(
     },
   });
 
-  const specs: PlanSpec[] = [
+  const defaultPlanId: SBCPlanId = settings.defaultSbcPlan ?? 'min_streamlined_cost';
+  const fullSettings = (base: PluginSettings, overrides: Partial<PluginSettings['protection']> = {}): PluginSettings => ({
+    ...base,
+    protection: {
+      ...base.protection,
+      ...overrides,
+    },
+  });
+  const budgetFor = (
+    planId: SBCPlanId,
+    base: PluginSettings,
+    overrides: Partial<PluginSettings['protection']> = {}
+  ): PluginSettings =>
+    planId === defaultPlanId ? fullSettings(base, overrides) : compactSettings(base, overrides);
+
+  const rawSpecs: PlanSpec[] = [
+    {
+      id: 'min_streamlined_cost',
+      name: '最平 Streamlined 成本',
+      badge: 'MIN',
+      description: '最小化 FC 27 Streamlined SBC 總分值消耗，優先保留高分值肥料',
+      filter: () => true,
+      overrideSettings: (b) => budgetFor('min_streamlined_cost', b),
+      costStrategy: 'min_streamlined_score',
+    },
     {
       id: 'balanced',
       name: '綜合最優',
-      badge: '🏆',
+      badge: 'BAL',
       description: '全卡池混合（只用球會／倉庫卡），優先消耗轉會名單有同卡嘅球會卡、重複卡與 SBC 倉庫',
       filter: () => true,
-      overrideSettings: (b) => ({ ...b, protection: { ...b.protection } }),
+      overrideSettings: (b) => budgetFor('balanced', b),
       costStrategy: 'default',
     },
     {
       id: 'transfer_first',
       name: '優先清轉會',
-      badge: '📤',
+      badge: 'TL',
       description: '最高優先級消耗球會內「轉會名單有同卡」嘅球員（絕不直接用轉會名單），提交後將轉會同卡送返球會騰出名單位',
       filter: () => true,
       overrideSettings: (b) => ({
-        ...compactSettings(b, { untradeableOnly: false }),
+        ...budgetFor('transfer_first', b, { untradeableOnly: false }),
         preferTransferList: true,
       }),
       costStrategy: 'transfer_first',
@@ -1340,49 +1456,45 @@ export async function solveTraditionalSBCPlansAsync(
     {
       id: 'storage_only',
       name: '全 SBC 倉庫',
-      badge: '📦',
+      badge: 'STO',
       description: '只用 SBC Storage 倉庫卡，完全唔動球會卡池',
       filter: (p) => p.isStorage,
-      overrideSettings: (b) => compactSettings(b),
+      overrideSettings: (b) => budgetFor('storage_only', b),
       costStrategy: 'default',
     },
     {
       id: 'no_storage',
       name: '無 SBC 倉庫',
-      badge: '🏠',
+      badge: 'CLUB',
       description: '完全唔用 SBC 倉庫卡，保留倉庫高分重複卡留給大 SBC',
       filter: (p) => !p.isStorage,
-      overrideSettings: (b) => compactSettings(b),
+      overrideSettings: (b) => budgetFor('no_storage', b),
       costStrategy: 'default',
     },
     {
       id: 'untradeable_only',
       name: '全不可交易',
-      badge: '⊘',
+      badge: 'UT',
       description: '只用 Untradeable 不可交易卡（含可釋放轉會同卡嘅不可交易球會卡），零可交易金幣消耗',
       filter: (p) => !p.isTradeable,
-      overrideSettings: (b) => compactSettings(b, { untradeableOnly: true }),
+      overrideSettings: (b) => budgetFor('untradeable_only', b, { untradeableOnly: true }),
       costStrategy: 'default',
     },
     {
       id: 'tradeable_only',
       name: '全可交易',
-      badge: '🪙',
+      badge: 'TRD',
       description: '只用球會內 Tradeable 可交易卡（優先釋放轉會名單同卡），保留所有不可交易卡',
       filter: (p) => p.isTradeable,
-      overrideSettings: (b) => compactSettings(b, { untradeableOnly: false }),
+      overrideSettings: (b) => budgetFor('tradeable_only', b, { untradeableOnly: false }),
       costStrategy: 'default',
     },
-    {
-      id: 'min_streamlined_cost',
-      name: '最平 Streamlined 成本',
-      badge: '💎',
-      description: '最小化 FC 27 Streamlined SBC 總分值消耗，保留高分值肥料',
-      filter: () => true,
-      overrideSettings: (b) => compactSettings(b),
-      costStrategy: 'min_streamlined_score',
-    },
   ];
+
+  const defaultSpec = rawSpecs.find((s) => s.id === defaultPlanId);
+  const specs: PlanSpec[] = defaultSpec
+    ? [defaultSpec, ...rawSpecs.filter((s) => s.id !== defaultPlanId)]
+    : rawSpecs;
 
   const plans: TraditionalSBCPlan[] = [];
   for (let i = 0; i < specs.length; i++) {
@@ -1394,7 +1506,7 @@ export async function solveTraditionalSBCPlansAsync(
       totalRestarts: specs.length,
       percent: pct,
       elapsedMs: Date.now() - start,
-      message: `正在計算多方案 (${i + 1}/${specs.length})：${spec.badge} ${spec.name}...`,
+      message: `正在計算多方案 (${i + 1}/${specs.length})：${spec.name}...`,
     });
     await yieldToBrowser();
 
@@ -1417,6 +1529,31 @@ export async function solveTraditionalSBCPlansAsync(
       result,
       totalStreamlinedScore: result.totalStreamlinedScore ?? 0,
     });
+  }
+
+  // Every other plan's pool is a subset of min_streamlined_cost's full pool; guarantee dominance
+  // if another restart/subset discovered an even lower totalStreamlinedScore valid squad!
+  const minPlan = plans.find((p) => p.id === 'min_streamlined_cost');
+  if (minPlan) {
+    for (const other of plans) {
+      if (other === minPlan || !other.result.success) continue;
+      const otherBetter =
+        !minPlan.result.success ||
+        other.totalStreamlinedScore < minPlan.totalStreamlinedScore ||
+        (other.totalStreamlinedScore === minPlan.totalStreamlinedScore &&
+          other.result.totalCoinValue < minPlan.result.totalCoinValue);
+      if (otherBetter) {
+        const adopted = buildTraditionalResultFromSquad(
+          challenge,
+          other.result.squad,
+          settings,
+          'min_streamlined_cost',
+          minPlan.result.elapsedMs
+        );
+        minPlan.result = adopted;
+        minPlan.totalStreamlinedScore = adopted.totalStreamlinedScore ?? other.totalStreamlinedScore;
+      }
+    }
   }
 
   const validCount = plans.filter((p) => p.result.success).length;

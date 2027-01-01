@@ -1,4 +1,4 @@
-export const PLUGIN_VERSION = '2.1.2';
+export const PLUGIN_VERSION = '2.2.0';
 export type ConnectionStatus = 'live' | 'sandbox' | 'disconnected';
 export const REPO_HOMEPAGE_URL = 'https://github.com/xsonwong/fc27-companion-enhancer';
 export const USERSCRIPT_DOWNLOAD_URL =
@@ -359,6 +359,8 @@ export interface PluginSettings {
   autoFetchSbcCommunity: boolean;
   pricePlatform: 'console' | 'pc';
   autoRefreshPool: boolean;
+  /** Default SBC plan auto-applied on 1-click solve (defaults to lowest Streamlined SBC score cost) */
+  defaultSbcPlan: SBCPlanId;
   preferStorageAndDuplicates: boolean;
   preferTransferList: boolean;
   /** Automatically send newly-unblocked Transfer List duplicates back to Club right after an SBC is submitted */
@@ -396,6 +398,7 @@ export const DEFAULT_SETTINGS: PluginSettings = {
   autoFetchSbcCommunity: true,
   pricePlatform: 'console',
   autoRefreshPool: true,
+  defaultSbcPlan: 'min_streamlined_cost',
   preferStorageAndDuplicates: true,
   preferTransferList: true,
   autoReturnTransferDuplicatesAfterSubmit: true,

@@ -78,6 +78,17 @@ function loadSettings(): PluginSettings {
     if (typeof parsed.autoRefreshPool === 'boolean') {
       merged.autoRefreshPool = parsed.autoRefreshPool;
     }
+    if (
+      parsed.defaultSbcPlan === 'min_streamlined_cost' ||
+      parsed.defaultSbcPlan === 'balanced' ||
+      parsed.defaultSbcPlan === 'transfer_first' ||
+      parsed.defaultSbcPlan === 'storage_only' ||
+      parsed.defaultSbcPlan === 'no_storage' ||
+      parsed.defaultSbcPlan === 'untradeable_only' ||
+      parsed.defaultSbcPlan === 'tradeable_only'
+    ) {
+      merged.defaultSbcPlan = parsed.defaultSbcPlan;
+    }
     if (typeof parsed.preferStorageAndDuplicates === 'boolean') {
       merged.preferStorageAndDuplicates = parsed.preferStorageAndDuplicates;
     }

@@ -106,12 +106,20 @@ test('Built min bundle mounts idempotently in jsdom and runs SBC solve, Streamli
   assert.ok(tradRes && tradRes.success === true);
   assert.ok(!tradRes.squad.some((p: any) => p?.id === sampleCard.id));
 
-  // Verify Drawer shows 7 plan cards (incl. featured balanced + transfer_first) and clicking no_storage switches cleanly
+  // Verify Drawer shows 7 plan cards with min_streamlined_cost auto-selected & featured by default
   api.ui.openDrawer('sbc');
   await new Promise((r) => setTimeout(r, 20));
   const planCards = win.document.querySelectorAll('.fc27e-plan-card');
   assert.equal(planCards.length, 7);
-  assert.ok(win.document.querySelector('[data-plan-id="balanced"]')?.classList.contains('is-featured'));
+  assert.equal(api.settings.defaultSbcPlan, 'min_streamlined_cost');
+  assert.ok(
+    win.document.querySelector('[data-plan-id="min_streamlined_cost"]')?.classList.contains('is-featured'),
+    'min_streamlined_cost must be featured by default'
+  );
+  assert.ok(
+    win.document.querySelector('[data-plan-id="min_streamlined_cost"]')?.classList.contains('is-selected'),
+    'min_streamlined_cost must be auto-selected on 1-click solve by default'
+  );
   const tlPlanBtn = win.document.querySelector('[data-plan-id="transfer_first"]') as HTMLButtonElement;
   assert.ok(tlPlanBtn, 'Expected transfer_first plan card');
   assert.equal(
@@ -847,7 +855,7 @@ test('v2.0.0 FUT.to Native UI × PaleTools SBC Suite: native left-nav workspace,
     win.eval(bundleCode);
     const api = win.__FC27_ENHANCER__;
     assert.ok(api);
-    assert.equal(api.version, '2.1.2');
+    assert.equal(api.version, '2.2.0');
 
     // 1. Native Left-Nav (.ut-tab-bar) + FUT.to full-workspace mode + backup FAB pill
     api.ui.syncNativeNav();
@@ -1232,11 +1240,13 @@ test('v2.1.0 Native EA FC 27 UI blending: charcoal tokens, low-z non-bleeding ca
     const api = win.__FC27_ENHANCER__;
     assert.ok(api);
 
-    // 1. EA FC 27 Charcoal CSS design tokens & card overlay z-index bleed fix (no isolation: isolate on .fc27e-card-host)
+    // 1. EA FC 27 Charcoal & Smoked-Glass CSS design tokens & card overlay z-index bleed fix
     const styleText = win.document.getElementById('fc27e-styles')?.textContent ?? '';
     assert.ok(styleText.includes('--fc-bg-1: #1c2028'), 'Expected EA charcoal left-nav surface token');
     assert.ok(styleText.includes('--fc-bg-2: #222731'), 'Expected EA charcoal panel surface token');
     assert.ok(styleText.includes('--fc-accent: #6392ff'), 'Expected EA periwinkle accent token');
+    assert.ok(styleText.includes('--fc-cta-bg: #eef2f7'), 'Expected v2.2.0 EA high-contrast white CTA token');
+    assert.ok(styleText.includes('--fc-glass: rgba(15, 18, 24, 0.86)'), 'Expected v2.2.0 smoked-glass overlay token');
     assert.equal(
       /\.fc27e-card-host\s*\{[^}]*isolation\s*:\s*isolate/i.test(styleText),
       false,
@@ -1246,6 +1256,33 @@ test('v2.1.0 Native EA FC 27 UI blending: charcoal tokens, low-z non-bleeding ca
       styleText.includes('[data-fc27e-pitch-card="1"] > .fc27e-card-overlay .fc27e-price-pill'),
       'Pitch cards must lift price pills above EA slot labels'
     );
+
+    // 1b. v2.2.0 Default SBC plan defaults to min_streamlined_cost and can be switched via SBC tab / Settings
+    assert.equal(api.settings.defaultSbcPlan, 'min_streamlined_cost');
+    api.ui.openDrawer('sbc');
+    await new Promise((r) => setTimeout(r, 25));
+    const defaultPlanSel = win.document.querySelector('[data-el="sbc-default-plan"]') as HTMLSelectElement;
+    assert.ok(defaultPlanSel && defaultPlanSel.value === 'min_streamlined_cost');
+    const sbcSolveBtn = win.document.querySelector('[data-el="btn-solve"]') as HTMLButtonElement;
+    assert.ok(sbcSolveBtn && sbcSolveBtn.querySelector('svg'), 'Drawer primary solve button must use monochrome SVG');
+    defaultPlanSel.value = 'balanced';
+    defaultPlanSel.dispatchEvent(new win.Event('change'));
+    assert.equal(api.settings.defaultSbcPlan, 'balanced');
+    await api.ui.handleSolveCurrent('complete');
+    await new Promise((r) => setTimeout(r, 25));
+    assert.ok(
+      win.document.querySelector('[data-plan-id="balanced"]')?.classList.contains('is-selected'),
+      'Changing defaultSbcPlan to balanced must auto-select balanced on next solve'
+    );
+    // Reset back to min_streamlined_cost via Settings select
+    api.ui.openDrawer('pack');
+    await new Promise((r) => setTimeout(r, 25));
+    const settingsDefaultSel = win.document.querySelector('[data-s="defaultSbcPlan"]') as HTMLSelectElement;
+    assert.ok(settingsDefaultSel && settingsDefaultSel.value === 'balanced');
+    settingsDefaultSel.value = 'min_streamlined_cost';
+    settingsDefaultSel.dispatchEvent(new win.Event('change'));
+    assert.equal(api.settings.defaultSbcPlan, 'min_streamlined_cost');
+    api.ui.closeDrawer();
 
     // 2. Native left-nav uses crisp monochrome SVG icon & auto-hides bottom-right FAB by default
     const navBtn = win.document.querySelector('.ut-tab-bar .fc27e-nav-btn') as HTMLButtonElement;
@@ -1310,7 +1347,8 @@ test('v2.1.0 Native EA FC 27 UI blending: charcoal tokens, low-z non-bleeding ca
       'Header SBC strip must auto-remove on non-SBC views so other EA screens remain untouched'
     );
 
-    // 6. Clean unmount removes all v2.1.0 native injections
+    // 6. Clean unmount removes all v2.1.0/v2.2.0 native injections
+    await new Promise((r) => setTimeout(r, 30));
     api.unmount();
     assert.equal(win.document.querySelector('.fc27e-header-sbc-actions'), null);
     assert.equal(win.document.querySelector('.fc27e-pitch-decimal'), null);

@@ -3963,6 +3963,83 @@ test('v2.1.2 Streamlined SBC native selection: full controller-tree workAreaCtrl
   }
 });
 
+test('v2.2.0 Default SBC plan = min_streamlined_cost: strict Streamlined score minimization, plan ordering, full solver budget, and clean emoji-free verdicts', async () => {
+  assert.equal(DEFAULT_SETTINGS.defaultSbcPlan, 'min_streamlined_cost');
+
+  const bridge = new MockEABridge();
+  const lockManager = new LockManager(false);
+  const inv = await bridge.getAllInventory();
+  const activeIds = await bridge.getActiveSquadPlayerIds();
+
+  // 1. Tight tie-break check: 84+84 (230 pts, tradeable) MUST beat 85+83 (263 pts, storage/TL-dup) under min_streamlined_score!
+  const base = inv.find((p) => p.rating === 84 && !p.isSpecial && p.loans < 0)!;
+  const p85Sto = { ...base, id: 7001, rating: 85, isStorage: true, isDuplicate: true, isTradeable: false, hasTransferListDuplicate: true, marketPrice: 4200 };
+  const p83Sto = { ...base, id: 7002, rating: 83, isStorage: true, isDuplicate: true, isTradeable: false, hasTransferListDuplicate: true, marketPrice: 900 };
+  const p84TrdA = { ...base, id: 7003, rating: 84, isStorage: false, isDuplicate: false, isTradeable: true, hasTransferListDuplicate: false, marketPrice: 1700 };
+  const p84TrdB = { ...base, id: 7004, rating: 84, isStorage: false, isDuplicate: false, isTradeable: true, hasTransferListDuplicate: false, marketPrice: 1700 };
+  const cost85plus83 =
+    computeEffectiveSolverCost(p85Sto, DEFAULT_SETTINGS, 'min_streamlined_score') +
+    computeEffectiveSolverCost(p83Sto, DEFAULT_SETTINGS, 'min_streamlined_score');
+  const cost84plus84 =
+    computeEffectiveSolverCost(p84TrdA, DEFAULT_SETTINGS, 'min_streamlined_score') +
+    computeEffectiveSolverCost(p84TrdB, DEFAULT_SETTINGS, 'min_streamlined_score');
+  assert.ok(
+    cost84plus84 < cost85plus83,
+    `Strict min_streamlined_score must prefer 84+84 (230 pts, cost=${cost84plus84}) over 85+83 (263 pts, cost=${cost85plus83})`
+  );
+
+  // 2. Traditional multi-plan solver puts defaultSbcPlan (min_streamlined_cost) first and minimizes totalStreamlinedScore
+  const tradChallenge = (await bridge.selectChallenge('trad-84-hybrid')) as TraditionalSBCChallenge;
+  const tradPlans = await solveTraditionalSBCPlansAsync(
+    tradChallenge,
+    inv,
+    lockManager,
+    DEFAULT_SETTINGS,
+    activeIds
+  );
+  assert.equal(tradPlans[0].id, 'min_streamlined_cost', 'Default plan must be ordered first');
+  const tradMin = tradPlans.find((p) => p.id === 'min_streamlined_cost')!;
+  const tradBal = tradPlans.find((p) => p.id === 'balanced')!;
+  assert.equal(tradMin.result.success, true);
+  assert.ok(
+    tradMin.totalStreamlinedScore <= tradBal.totalStreamlinedScore,
+    `min_streamlined_cost (${tradMin.totalStreamlinedScore}) should not exceed balanced (${tradBal.totalStreamlinedScore}) Streamlined score`
+  );
+
+  // 3. Streamlined multi-plan solver puts defaultSbcPlan first and minimizes overshoot
+  const streamChallenge = (await bridge.selectChallenge('streamlined-potm')) as StreamlinedSBCChallenge;
+  const streamPlans = await solveStreamlinedSBCPlansAsync(
+    streamChallenge,
+    inv,
+    lockManager,
+    DEFAULT_SETTINGS,
+    activeIds
+  );
+  assert.equal(streamPlans[0].id, 'min_streamlined_cost');
+  const sMin = streamPlans.find((p) => p.id === 'min_streamlined_cost')!;
+  const sBal = streamPlans.find((p) => p.id === 'balanced')!;
+  assert.equal(sMin.result.success, true);
+  assert.ok(
+    sMin.result.overshoot <= sBal.result.overshoot,
+    `min_streamlined_cost overshoot (${sMin.result.overshoot}) should be <= balanced overshoot (${sBal.result.overshoot})`
+  );
+
+  // 4. Switching defaultSbcPlan promotes the chosen plan to slot 0
+  const customPlans = await solveTraditionalSBCPlansAsync(
+    tradChallenge,
+    inv,
+    lockManager,
+    { ...DEFAULT_SETTINGS, defaultSbcPlan: 'transfer_first' },
+    activeIds
+  );
+  assert.equal(customPlans[0].id, 'transfer_first');
+
+  // 5. Verdict badgeText is clean and emoji-free for native EA UI blending
+  const v = evaluateSBCChallengeValue(tradChallenge, { traditional: tradMin.result });
+  assert.equal(/[\u{1F300}-\u{1FAFF}]/u.test(v.badgeText), false, `Expected emoji-free verdict badgeText, got: ${v.badgeText}`);
+});
+
+
 
 
 
