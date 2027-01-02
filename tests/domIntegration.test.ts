@@ -855,7 +855,7 @@ test('v2.0.0 FUT.to Native UI × PaleTools SBC Suite: native left-nav workspace,
     win.eval(bundleCode);
     const api = win.__FC27_ENHANCER__;
     assert.ok(api);
-    assert.equal(api.version, '2.2.1');
+    assert.equal(api.version, '2.2.2');
 
     // 1. Native Left-Nav (.ut-tab-bar) + FUT.to full-workspace mode + backup FAB pill
     api.ui.syncNativeNav();
@@ -1407,7 +1407,7 @@ test('v2.2.1 Mobile performance: zero backdrop-filter blur, zero card getCompute
     win.eval(bundleCode);
     const api = win.__FC27_ENHANCER__;
     assert.ok(api);
-    assert.equal(api.version, '2.2.1');
+    assert.equal(api.version, '2.2.2');
 
     // 1. Zero GPU backdrop-filter rules anywhere in PLUGIN_CSS, and CSS containment enabled on overlays
     const styleText = win.document.getElementById('fc27e-styles')?.textContent ?? '';
@@ -1539,6 +1539,112 @@ test('v2.2.1 Mobile performance: zero backdrop-filter blur, zero card getCompute
     dom.window.close();
   }
 });
+
+test('v2.2.2 FC27 nav button reliably collapses from any drawer mode/touch sequence, Preview Pack skips overlay, and Pack Reveal bar never covers X close button', async () => {
+  const bundleCode = await readFile(minBundlePath, 'utf8');
+  const dom = new JSDOM(
+    `<!DOCTYPE html>
+    <html>
+      <body>
+        <nav class="ut-tab-bar">
+          <button class="ut-tab-bar-item ut-tab-home"><span>Home</span></button>
+        </nav>
+        <div class="ea-dialog-view" id="preview-pack-dialog">
+          <div class="ut-store-reveal-modal-list-view" id="preview-pack-modal">
+            <header class="ea-dialog-view-header">
+              <h1>Preview Pack</h1>
+              <button class="btn-close" id="preview-close-x">X</button>
+            </header>
+            <ul class="itemList"><li class="listFUTItem"></li></ul>
+            <div class="footer"><button class="currency-coins">7,500</button></div>
+          </div>
+        </div>
+        <div class="ea-dialog-view" id="opened-pack-dialog">
+          <div class="ut-store-reveal-modal-list-view" id="opened-pack-modal">
+            <header class="ea-dialog-view-header">
+              <h1>Pack Contents</h1>
+              <button class="btn-close" id="opened-close-x">X</button>
+            </header>
+            <ul class="itemList"><li class="listFUTItem"></li></ul>
+          </div>
+        </div>
+      </body>
+    </html>`,
+    { url: 'https://www.ea.com/ea-sports-fc/ultimate-team/web-app/', runScripts: 'dangerously' }
+  );
+
+  const win = dom.window as unknown as Window & typeof globalThis & Record<string, any>;
+  win.__FC27_FORCE_MOCK__ = true;
+  try {
+    if (win.document.readyState === 'loading') {
+      await new Promise<void>((r) =>
+        win.document.addEventListener('DOMContentLoaded', () => r(), { once: true })
+      );
+    }
+    win.eval(bundleCode);
+    const api = win.__FC27_ENHANCER__;
+    assert.ok(api);
+
+    const navBtn = win.document.querySelector('.fc27e-nav-btn') as HTMLButtonElement;
+    assert.ok(navBtn, 'FC27 nav button must mount');
+
+    // 1. Open in side-drawer mode (e.g. from top header / inline bar / FAB) -> clicking FC27 button MUST collapse!
+    api.ui.openDrawer('sbc', false);
+    assert.equal(api.ui.isDrawerOpen(), true);
+    assert.equal(api.ui.isNativeWorkspaceOpen(), false);
+    navBtn.click();
+    assert.equal(
+      api.ui.isDrawerOpen(),
+      false,
+      'Clicking FC27 nav button while drawer is open in non-workspace mode MUST collapse the panel'
+    );
+
+    // 2. Mobile touch sequence (touchend + synthetic click) toggles cleanly ONCE without bouncing back open
+    navBtn.dispatchEvent(new win.Event('touchend', { bubbles: true, cancelable: true }));
+    navBtn.dispatchEvent(new win.MouseEvent('click', { bubbles: true, cancelable: true }));
+    assert.equal(api.ui.isDrawerOpen(), true, 'touchend + synthetic click must open once (not bounce closed)');
+    // Wait for dedup window or dispatch same-type click -> collapses immediately
+    navBtn.click();
+    assert.equal(api.ui.isDrawerOpen(), false, 'Second click on FC27 nav button must collapse immediately');
+
+    // 3. Clicking another EA nav tab collapses even from side-drawer mode
+    api.ui.openDrawer('pack', false);
+    assert.equal(api.ui.isDrawerOpen(), true);
+    (win.document.querySelector('.ut-tab-home') as HTMLButtonElement).click();
+    assert.equal(api.ui.isDrawerOpen(), false, 'Clicking another EA nav tab must collapse side-drawer too');
+
+    // 4. Preview Pack modal must NOT receive .fc27e-inline-pack-bar so its X close button is completely untouched
+    const previewModal = win.document.getElementById('preview-pack-modal') as HTMLElement;
+    api.ui.injectInlinePackBar(previewModal, { totalCount: 12, duplicateCount: 0, hasItems: true });
+    assert.equal(
+      previewModal.querySelector('.fc27e-inline-pack-bar'),
+      null,
+      'Preview Pack modal must NOT mount pack organize overlay bar'
+    );
+
+    // 5. Real opened Pack Reveal modal places .fc27e-inline-pack-bar.is-in-modal AFTER header/X and BEFORE ul.itemList
+    const openedModal = win.document.getElementById('opened-pack-modal') as HTMLElement;
+    api.ui.injectInlinePackBar(openedModal, { totalCount: 12, duplicateCount: 3, hasItems: true });
+    const modalBar = openedModal.querySelector('.fc27e-inline-pack-bar') as HTMLElement;
+    assert.ok(modalBar, 'Opened pack reveal modal should still get pack organize bar');
+    assert.equal(modalBar.classList.contains('is-in-modal'), true, 'Modal pack bar must carry .is-in-modal');
+    const children = Array.from(openedModal.children);
+    const headerIdx = children.findIndex((c) => c.classList.contains('ea-dialog-view-header'));
+    const barIdx = children.indexOf(modalBar);
+    const listIdx = children.findIndex((c) => c.classList.contains('itemList'));
+    assert.ok(
+      headerIdx >= 0 && barIdx > headerIdx && barIdx < listIdx,
+      `Pack bar must sit AFTER header/X button and BEFORE itemList (header=${headerIdx}, bar=${barIdx}, list=${listIdx})`
+    );
+
+    await new Promise((r) => setTimeout(r, 20));
+    api.unmount();
+  } finally {
+    win.__FC27_ENHANCER__?.unmount();
+    dom.window.close();
+  }
+});
+
 
 
 

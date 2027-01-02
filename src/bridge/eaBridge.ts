@@ -4864,6 +4864,59 @@ export function installEAPrototypeHooks(handlersRef: { current: CardHookHandlers
     );
   }
 
+  const isPreviewPackContext = (viewOrCtrl: any, root?: HTMLElement | null): boolean => {
+    try {
+      const candidates = [
+        viewOrCtrl,
+        viewOrCtrl?.viewmodel,
+        viewOrCtrl?._viewmodel,
+        safeCall(viewOrCtrl, 'getViewModel'),
+        viewOrCtrl?.pack,
+        viewOrCtrl?._pack,
+        viewOrCtrl?.data,
+        viewOrCtrl?._data,
+      ].filter(Boolean);
+      for (const obj of candidates) {
+        if (
+          obj.isPreview === true ||
+          obj._isPreview === true ||
+          obj.isPreviewPack === true ||
+          obj._isPreviewPack === true ||
+          (typeof obj.isPreview === 'function' && safeCall(obj, 'isPreview') === true) ||
+          (typeof obj.isPreviewPack === 'function' && safeCall(obj, 'isPreviewPack') === true)
+        ) {
+          return true;
+        }
+      }
+      if (root && typeof root.querySelector === 'function') {
+        const rootCls = typeof root.className === 'string' ? root.className : '';
+        if (/preview/i.test(rootCls) || Boolean(root.closest?.('[class*="preview" i]'))) {
+          return true;
+        }
+        const modal =
+          (root.closest?.('.ea-dialog-view, .view-modal-container, .ut-store-reveal-modal, [role="dialog"]') as HTMLElement | null) ??
+          root;
+        if (
+          modal.querySelector(
+            '.currency-coins, .currency-points, .currency-call-to-action, .ut-store-pack-price, .pack-preview-timer, .preview-timer, [class*="preview" i]'
+          )
+        ) {
+          return true;
+        }
+        const headerEl = modal.querySelector(
+          'header, .ut-navigation-bar-view, .ea-dialog-view-header, .dialog-header, .title, h1, h2'
+        );
+        const headerText = headerEl?.textContent ?? '';
+        if (/preview\s*pack|pack\s*preview|預覽|预览/i.test(headerText)) {
+          return true;
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return false;
+  };
+
   // EA Pack Opening Result Modal (UTStoreRevealModalListView uses addItems + setupFooter!)
   if (pw.UTStoreRevealModalListView?.prototype) {
     for (const method of ['setupFooter', 'addItems', 'render']) {
@@ -4880,8 +4933,14 @@ export function installEAPrototypeHooks(handlersRef: { current: CardHookHandlers
               ) {
                 return res;
               }
-              pw.__FC27E_LAST_REVEAL_VIEW__ = this;
               const root = getViewRootEl(this);
+              if (root && isPreviewPackContext(this, root)) {
+                pw.__FC27E_HOOK_HANDLERS__?.current?.onPackResultsReady?.(root, {
+                  hasItems: false,
+                });
+                return res;
+              }
+              pw.__FC27E_LAST_REVEAL_VIEW__ = this;
               if (root) {
                 const secondary =
                   method === 'addItems' && Array.isArray(args[0]) ? { listRows: args[0] } : undefined;
@@ -5602,6 +5661,16 @@ export function scanVisiblePackOverlay(handlers?: CardHookHandlers): void {
         (/UnassignedItemsViewController|StoreReveal/i.test(clsName) && !/Split/i.test(clsName));
       if (!isUnassigned) continue;
       const view = safeCall(ctrl, 'getView') ?? ctrl._view;
+      if (
+        ctrl?.isPreview === true ||
+        ctrl?._isPreview === true ||
+        ctrl?.isPreviewPack === true ||
+        view?.isPreview === true ||
+        view?._isPreview === true ||
+        view?.isPreviewPack === true
+      ) {
+        continue;
+      }
       const root =
         safeCall(view, 'getRealElement') ||
         safeCall(view, 'getRootElement') ||
