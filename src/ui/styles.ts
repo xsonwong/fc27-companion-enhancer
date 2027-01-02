@@ -1,5 +1,5 @@
 export const PLUGIN_CSS = `
-/* ─── FC 27 Companion Enhancer — Unified Native EA FC 27 Design System (v2.2.0) ─── */
+/* ─── FC 27 Companion Enhancer — Unified Native EA FC 27 Design System (v2.2.1) ─── */
 :root {
   --fc-bg-0: #13161c;
   --fc-bg-1: #1c2028;
@@ -7,7 +7,8 @@ export const PLUGIN_CSS = `
   --fc-bg-3: #2a303c;
   --fc-bg-4: #333a49;
   --fc-glass: rgba(15, 18, 24, 0.86);
-  --fc-glass-strong: rgba(15, 18, 24, 0.94);
+  --fc-glass-card: rgba(15, 18, 24, 0.92);
+  --fc-glass-strong: rgba(15, 18, 24, 0.95);
   --fc-border: rgba(255, 255, 255, 0.08);
   --fc-border-strong: rgba(255, 255, 255, 0.14);
   --fc-border-hover: rgba(255, 255, 255, 0.24);
@@ -53,7 +54,7 @@ export const PLUGIN_CSS = `
   height: 11px;
 }
 
-/* ─── Card Overlay (Sleek Smoked-Glass EA Native, Low-Z Non-Bleeding) ──────── */
+/* ─── Card Overlay (Crisp Smoked-Charcoal EA Native, Zero GPU Blur, Contained) ─ */
 .fc27e-card-host {
   position: relative !important;
 }
@@ -64,6 +65,7 @@ export const PLUGIN_CSS = `
   pointer-events: none;
   z-index: 2;
   font-family: var(--fc-font);
+  contain: layout style;
 }
 
 .fc27e-meta-badge {
@@ -82,9 +84,7 @@ export const PLUGIN_CSS = `
   white-space: nowrap;
   pointer-events: auto;
   cursor: help;
-  background: var(--fc-glass);
-  backdrop-filter: blur(4px);
-  -webkit-backdrop-filter: blur(4px);
+  background: var(--fc-glass-card);
   color: var(--fc-text-1);
   border: 1px solid rgba(255, 255, 255, 0.14);
 }
@@ -110,9 +110,7 @@ export const PLUGIN_CSS = `
   justify-content: center;
   border: 1px solid rgba(255, 255, 255, 0.14);
   border-radius: 3px;
-  background: var(--fc-glass);
-  backdrop-filter: blur(4px);
-  -webkit-backdrop-filter: blur(4px);
+  background: var(--fc-glass-card);
   color: #d0d6e2;
   font-size: 10px;
   line-height: 1;
@@ -137,7 +135,7 @@ export const PLUGIN_CSS = `
   color: #ffffff;
 }
 .fc27e-lock-btn.is-locked {
-  background: rgba(26, 17, 19, 0.92);
+  background: rgba(26, 17, 19, 0.94);
   border-color: rgba(232, 88, 88, 0.65);
   color: #fca5a5;
 }
@@ -153,8 +151,6 @@ export const PLUGIN_CSS = `
   padding: 1px 5px;
   border-radius: 3px;
   background: var(--fc-glass-strong);
-  backdrop-filter: blur(4px);
-  -webkit-backdrop-filter: blur(4px);
   border: 1px solid rgba(255, 255, 255, 0.11);
   font-size: 9.5px;
   font-weight: 700;
@@ -367,8 +363,6 @@ export const PLUGIN_CSS = `
   margin: 0 0 6px 0;
   border-radius: 0;
   background: rgba(22, 26, 33, 0.96);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
   border: none;
   border-bottom: 1px solid var(--fc-border-strong);
   color: var(--fc-text-1);
@@ -764,8 +758,6 @@ export const PLUGIN_CSS = `
   padding: 8px 14px;
   border-radius: 4px;
   background: var(--fc-glass-strong);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
   border: 1px solid var(--fc-border-strong);
   border-left: 2px solid #ffffff;
   color: var(--fc-text-1);
@@ -1000,9 +992,7 @@ export const PLUGIN_CSS = `
   font-weight: 700;
   letter-spacing: 0.03em;
   white-space: nowrap;
-  background: var(--fc-glass);
-  backdrop-filter: blur(4px);
-  -webkit-backdrop-filter: blur(4px);
+  background: var(--fc-glass-card);
   border: 1px solid rgba(255, 255, 255, 0.14);
   color: var(--fc-text-1);
 }
@@ -1012,8 +1002,6 @@ export const PLUGIN_CSS = `
   height: auto;
   line-height: 13px;
   padding: 0 4px;
-  backdrop-filter: none;
-  -webkit-backdrop-filter: none;
   background: rgba(255, 255, 255, 0.05);
 }
 .fc27e-rarity-badge.is-rare {
@@ -1168,11 +1156,10 @@ export const PLUGIN_CSS = `
   white-space: nowrap;
   cursor: help;
   background: var(--fc-glass-strong);
-  backdrop-filter: blur(6px);
-  -webkit-backdrop-filter: blur(6px);
   color: var(--fc-text-1);
   border: 1px solid rgba(255, 255, 255, 0.13);
   border-left-width: 2.5px;
+  contain: layout style;
 }
 .fc27e-sbc-tile-sub {
   font-size: 9px;
@@ -1348,9 +1335,7 @@ export const PLUGIN_CSS = `
   font-weight: 700;
   line-height: 12px;
   letter-spacing: 0.02em;
-  background: var(--fc-glass);
-  backdrop-filter: blur(4px);
-  -webkit-backdrop-filter: blur(4px);
+  background: var(--fc-glass-card);
   color: #b7c0cf;
   border: 1px solid rgba(255, 255, 255, 0.12);
   white-space: nowrap;
@@ -1515,6 +1500,7 @@ export const PLUGIN_CSS = `
 #fc27e-drawer.is-native-workspace {
   left: var(--fc27e-nav-offset, 76px);
   right: 0;
+  bottom: var(--fc27e-nav-bottom, 0px);
   width: auto;
   max-width: none;
   border-left: 1px solid var(--fc-border);
@@ -1532,6 +1518,8 @@ export const PLUGIN_CSS = `
   width: 100%;
   margin: 0 auto;
   padding: 16px 20px 28px;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
 }
 @media (min-width: 960px) {
   #fc27e-drawer.is-native-workspace .fc27e-drawer-body {

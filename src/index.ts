@@ -319,25 +319,9 @@ export function bootstrapEnhancer(options: { forceMock?: boolean; customBridge?:
     };
     installEAPrototypeHooks(handlersRef);
 
-    if (!options.customBridge) {
-      liveHealthTimer = setInterval(() => {
-        ui.setConnectionStatus(isEAWebAppReady(pw) ? 'live' : 'disconnected');
-        ui.syncNativeNav();
-        void ui.syncNativeHeaderSbcActions();
-      }, 4000);
-    }
-
-    // Re-apply idempotent hooks briefly in case Store/Pack/SBC views finish lazy-loading
-    let attempts = 0;
-    hookRetryTimer = setInterval(() => {
-      attempts += 1;
-      installEAPrototypeHooks(handlersRef);
-      ui.syncNativeNav();
-      void ui.syncNativeHeaderSbcActions();
-      if (!options.customBridge) {
-        ui.setConnectionStatus(isEAWebAppReady(pw) ? 'live' : 'disconnected');
-      }
-      const allReady = Boolean(
+    let allHooksInstalled = false;
+    const checkAllHooksReady = () =>
+      Boolean(
         pw.services?.SBC &&
           pw.services?.Item &&
           pw.UTSBCSetTileView?.prototype &&
@@ -347,52 +331,112 @@ export function bootstrapEnhancer(options: { forceMock?: boolean; customBridge?:
           pw.UTPackAnimationViewController?.prototype &&
           (pw.services?.Store || pw.UTStorePackEntity?.prototype)
       );
-      if (allReady || attempts >= 10) {
+    allHooksInstalled = checkAllHooksReady();
+
+    if (!options.customBridge) {
+      liveHealthTimer = setInterval(() => {
+        if (typeof document !== 'undefined' && document.hidden) return;
+        ui.setConnectionStatus(isEAWebAppReady(pw) ? 'live' : 'disconnected');
+        ui.syncNativeNav();
+        void ui.syncNativeHeaderSbcActions({ lightweight: true });
+      }, 10000);
+    }
+
+    // Re-apply idempotent hooks briefly in case Store/Pack/SBC views finish lazy-loading
+    let attempts = 0;
+    hookRetryTimer = setInterval(() => {
+      attempts += 1;
+      installEAPrototypeHooks(handlersRef);
+      ui.syncNativeNav();
+      void ui.syncNativeHeaderSbcActions({ lightweight: true });
+      if (!options.customBridge) {
+        ui.setConnectionStatus(isEAWebAppReady(pw) ? 'live' : 'disconnected');
+      }
+      allHooksInstalled = checkAllHooksReady();
+      if (allHooksInstalled || attempts >= 10) {
         if (hookRetryTimer) clearInterval(hookRetryTimer);
         hookRetryTimer = null;
       }
     }, 2500);
 
-    // Throttled passive DOM observer: catches lazy-loaded EA Nav / Header / Pack Reveal / Unassigned / Store views even hours later
+    // Throttled passive DOM observer: catches lazy-loaded EA Nav / Header / Pack Reveal / Unassigned / SBC screens
+    // without running expensive querySelector or controller walks during card list scrolling on mobile.
     if (typeof MutationObserver !== 'undefined' && document.body) {
-      const scheduleScan = () => {
+      let pendingPackScan = false;
+      const STRUCTURAL_CLS_RE =
+        /(?:ut-navigation-container|ut-navigation-bar|ut-tab-bar|ut-store-reveal|ut-unassigned|ut-sbc-|ut-one-click-sbc|ut-streamlined-sbc|pack-reveal)/i;
+      const PACK_CLS_RE = /(?:ut-store-reveal|ut-unassigned|pack-reveal)/i;
+      const CARD_LEAF_CLS_RE = /(?:listFUTItem|ut-item-view|entityContainer|fc27e-)/;
+
+      const scheduleScan = (needsPackScan = false) => {
+        if (needsPackScan) pendingPackScan = true;
         if (domScanTimer) return;
         domScanTimer = setTimeout(() => {
+          const runPackScan = pendingPackScan;
+          pendingPackScan = false;
           domScanTimer = null;
           try {
-            installEAPrototypeHooks(handlersRef);
+            if (!allHooksInstalled) {
+              installEAPrototypeHooks(handlersRef);
+              allHooksInstalled = checkAllHooksReady();
+            }
             ui.syncNativeNav();
             void ui.syncNativeHeaderSbcActions();
-            scanVisiblePackOverlay(handlersRef.current);
+            if (
+              runPackScan ||
+              pw.__FC27E_LAST_REVEAL_VIEW__ ||
+              document.querySelector(
+                '.ut-store-reveal-modal-list-view, .ut-unassigned-items-view, .ut-unassigned-view'
+              )
+            ) {
+              scanVisiblePackOverlay(handlersRef.current);
+            }
           } catch {
             // ignore
           }
-        }, 280);
+        }, 500);
       };
+
       domObserver = new MutationObserver((mutations) => {
+        // If both a structural scan and pack scan are already queued, skip all inspection for this burst!
+        if (domScanTimer && pendingPackScan) return;
         for (const m of mutations) {
           if (m.addedNodes.length === 0) continue;
-          for (const node of Array.from(m.addedNodes)) {
+          const targetEl = m.target as HTMLElement | null;
+          const targetCls = typeof targetEl?.className === 'string' ? targetEl.className : '';
+          if (
+            targetCls &&
+            (targetCls.includes('fc27e-') ||
+              targetCls.includes('ut-item-view') ||
+              targetCls.includes('listFUTItem'))
+          ) {
+            continue;
+          }
+          for (let i = 0; i < m.addedNodes.length; i++) {
+            const node = m.addedNodes[i];
             if (node.nodeType !== 1) continue;
             const el = node as HTMLElement;
             const cls = typeof el.className === 'string' ? el.className : '';
             if (
-              cls.includes('fc27e-') ||
               el.id === 'fc27e-drawer' ||
-              el.id === 'fc27e-fab'
+              el.id === 'fc27e-fab' ||
+              CARD_LEAF_CLS_RE.test(cls)
             ) {
               continue;
             }
-            if (
-              /store|unassigned|reveal|pack|listFUTItem|ut-navigation-container|ut-navigation-bar|ut-tab-bar|sbc/i.test(cls) ||
-              Boolean(
-                el.querySelector?.(
-                  '.ut-tab-bar, .ut-navigation-bar-view, .ut-store-reveal-modal-list-view, .ut-unassigned-view, .ut-unassigned-items-view'
-                )
-              )
-            ) {
-              scheduleScan();
-              return;
+            if (STRUCTURAL_CLS_RE.test(cls)) {
+              scheduleScan(PACK_CLS_RE.test(cls));
+              if (pendingPackScan) return;
+              continue;
+            }
+            if (el.childElementCount === 0) continue;
+            const matched = el.querySelector?.(
+              '.ut-tab-bar, .ut-navigation-bar-view, .ut-store-reveal-modal-list-view, .ut-unassigned-view, .ut-unassigned-items-view'
+            );
+            if (matched) {
+              const mCls = typeof matched.className === 'string' ? matched.className : '';
+              scheduleScan(PACK_CLS_RE.test(mCls));
+              if (pendingPackScan) return;
             }
           }
         }

@@ -855,7 +855,7 @@ test('v2.0.0 FUT.to Native UI × PaleTools SBC Suite: native left-nav workspace,
     win.eval(bundleCode);
     const api = win.__FC27_ENHANCER__;
     assert.ok(api);
-    assert.equal(api.version, '2.2.0');
+    assert.equal(api.version, '2.2.1');
 
     // 1. Native Left-Nav (.ut-tab-bar) + FUT.to full-workspace mode + backup FAB pill
     api.ui.syncNativeNav();
@@ -1357,5 +1357,188 @@ test('v2.1.0 Native EA FC 27 UI blending: charcoal tokens, low-z non-bleeding ca
     dom.window.close();
   }
 });
+
+test('v2.2.1 Mobile performance: zero backdrop-filter blur, zero card getComputedStyle reflows, O(1) defId updates, mobile bottom-nav caching, and lightweight header ticks', async () => {
+  const bundleCode = await readFile(minBundlePath, 'utf8');
+  const dom = new JSDOM(
+    `<!DOCTYPE html>
+    <html>
+      <body>
+        <nav class="ut-tab-bar">
+          <button class="ut-tab-bar-item"><span>Home</span></button>
+        </nav>
+        <div class="ut-navigation-bar-view">
+          <h1 class="title">SBC</h1>
+        </div>
+        <div class="ut-sbc-squad-split-view"></div>
+        <div id="card-host"></div>
+      </body>
+    </html>`,
+    { url: 'https://www.ea.com/ea-sports-fc/ultimate-team/web-app/', runScripts: 'dangerously' }
+  );
+
+  const win = dom.window as unknown as Window & typeof globalThis & Record<string, any>;
+  win.__FC27_FORCE_MOCK__ = true;
+  try {
+    if (win.document.readyState === 'loading') {
+      await new Promise<void>((r) =>
+        win.document.addEventListener('DOMContentLoaded', () => r(), { once: true })
+      );
+    }
+
+    // Mock a mobile bottom tab-bar (wide horizontal strip: 390x56) and track getBoundingClientRect calls
+    const tabBar = win.document.querySelector('.ut-tab-bar') as HTMLElement;
+    let navRectReads = 0;
+    tabBar.getBoundingClientRect = () => {
+      navRectReads += 1;
+      return {
+        x: 0,
+        y: 788,
+        width: 390,
+        height: 56,
+        top: 788,
+        left: 0,
+        right: 390,
+        bottom: 844,
+        toJSON: () => ({}),
+      } as DOMRect;
+    };
+
+    win.eval(bundleCode);
+    const api = win.__FC27_ENHANCER__;
+    assert.ok(api);
+    assert.equal(api.version, '2.2.1');
+
+    // 1. Zero GPU backdrop-filter rules anywhere in PLUGIN_CSS, and CSS containment enabled on overlays
+    const styleText = win.document.getElementById('fc27e-styles')?.textContent ?? '';
+    assert.equal(
+      /backdrop-filter\s*:/i.test(styleText),
+      false,
+      'PLUGIN_CSS must have zero backdrop-filter rules so mobile GPU scrolling stays smooth'
+    );
+    assert.ok(
+      styleText.includes('contain: layout style;'),
+      'Card overlays & SBC tile badges must set contain: layout style'
+    );
+
+    // 2. Mobile bottom tab-bar sets --fc27e-nav-offset: 0px & --fc27e-nav-bottom: 56px, and caches geometry
+    const drawer = win.document.getElementById('fc27e-drawer') as HTMLElement;
+    assert.equal(drawer.style.getPropertyValue('--fc27e-nav-offset'), '0px');
+    assert.equal(drawer.style.getPropertyValue('--fc27e-nav-bottom'), '56px');
+    const readsAfterMount = navRectReads;
+    api.ui.syncNativeNav();
+    api.ui.syncNativeNav();
+    assert.equal(
+      navRectReads,
+      readsAfterMount,
+      'Repeated syncNativeNav() calls with unchanged tabBar & viewport must NOT trigger getBoundingClientRect reflows'
+    );
+
+    // 3. Card decoration triggers ZERO getComputedStyle reflows and skips redundant DOM mutations on identical re-renders
+    const cardHost = win.document.getElementById('card-host') as HTMLElement;
+    const sampleItem = {
+      id: 991001,
+      definitionId: 50583254,
+      baseId: 239085,
+      name: 'Mobile Perf Striker',
+      rating: 86,
+      position: 'ST',
+      preferredPosition: 'ST',
+      possiblePositions: ['ST', 'RW', 'CAM'],
+      leagueId: 13,
+      nationId: 18,
+      clubId: 10,
+      quality: 'gold',
+      rarity: 'rare',
+      rarityId: 1,
+      isTradeable: false,
+      isDuplicate: false,
+      isStorage: false,
+      isLoan: false,
+      location: 'club',
+      sourceTag: 'UT',
+      holographic: 'none',
+      estimatedPrice: 8500,
+      stats: { pace: 88, shooting: 85, passing: 79, dribbling: 86, defending: 42, physical: 78 },
+      playStyles: [],
+      playStylePlus: [],
+    };
+
+    let computedStyleCalls = 0;
+    const origGetComputedStyle = win.getComputedStyle;
+    win.getComputedStyle = (...args: any[]) => {
+      computedStyleCalls += 1;
+      return origGetComputedStyle.apply(win, args as any);
+    };
+
+    api.ui.decorateCard(cardHost, sampleItem);
+    assert.equal(
+      computedStyleCalls,
+      0,
+      'decorateCard must NOT call getComputedStyle (avoiding per-card forced layout reflows while scrolling)'
+    );
+    const overlay = cardHost.querySelector(':scope > .fc27e-card-overlay') as HTMLElement;
+    assert.ok(overlay && overlay.dataset.fc27eSig, 'Overlay must record render signature');
+    const lockBtn = overlay.querySelector('.fc27e-lock-btn') as HTMLElement;
+    const firstSvgNode = lockBtn.querySelector('svg');
+    // Re-decorate with identical item -> fast-path no-op must preserve exact DOM nodes
+    api.ui.decorateCard(cardHost, sampleItem);
+    assert.equal(
+      lockBtn.querySelector('svg'),
+      firstSvgNode,
+      'Unchanged re-decoration must short-circuit without rewriting lockBtn SVG innerHTML'
+    );
+    win.getComputedStyle = origGetComputedStyle;
+
+    // 4. EasySBC live meta update uses O(1) defId index without scanning document.querySelectorAll('[data-fc27e-card="1"]')
+    let fullCardSweeps = 0;
+    const origQsa = win.document.querySelectorAll.bind(win.document);
+    win.document.querySelectorAll = ((sel: string) => {
+      if (sel.includes('data-fc27e-card')) fullCardSweeps += 1;
+      return origQsa(sel);
+    }) as any;
+
+    api.metaRatingService.setCachedRating({
+      definitionId: 50583254,
+      score: 91.2,
+      subScore: 84.5,
+      tier: 'S',
+      displayTier: 'S',
+      bestRole: 'Advanced Forward++',
+      bestChemStyle: 'Hunter',
+      source: 'easysbc',
+      updatedAt: Date.now(),
+    });
+    assert.equal(fullCardSweeps, 0, 'redecorateCardsByDefId must use O(1) Map index with zero full-DOM sweeps');
+    assert.equal(
+      overlay.querySelector('.fc27e-meta-badge')?.textContent,
+      'S 91',
+      'Visible card must still update immediately when EasySBC meta arrives'
+    );
+    win.document.querySelectorAll = origQsa;
+
+    // 5. Lightweight header sync skips bridge.getCurrentChallenge() once strip is mounted
+    await api.ui.syncNativeHeaderSbcActions();
+    let challengeCalls = 0;
+    const origGetChallenge = api.bridge.getCurrentChallenge.bind(api.bridge);
+    api.bridge.getCurrentChallenge = async () => {
+      challengeCalls += 1;
+      return origGetChallenge();
+    };
+    await api.ui.syncNativeHeaderSbcActions({ lightweight: true });
+    assert.equal(
+      challengeCalls,
+      0,
+      'Lightweight periodic header tick must skip walking EA controller tree when strip is already mounted'
+    );
+
+    await new Promise((r) => setTimeout(r, 20));
+    api.unmount();
+  } finally {
+    win.__FC27_ENHANCER__?.unmount();
+    dom.window.close();
+  }
+});
+
 
 

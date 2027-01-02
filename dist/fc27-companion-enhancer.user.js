@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FC 27 Companion Enhancer (SBC 一鍵填陣 / fut.to 卡面增強)
 // @namespace    https://github.com/xsonwong/fc27-companion-enhancer
-// @version      2.2.0
+// @version      2.2.1
 // @description  EA SPORTS FC 27 Web App / Companion 插件：支援傳統 11 人及 FC 27 Streamlined 分數制一鍵 SBC、SBC 性價比「值唔值得做」評級與 FUT.GG/FUTBIN 快速查評、條件模板、卡面價格/Meta 徽章、Holographic/主力防呆鎖定、Fodder 庫存分析及重複卡整理。
 // @author       FC 27 Community
 // @license      MIT
@@ -6475,9 +6475,6 @@
       return;
     }
     rootEl.classList.add("fc27e-card-host");
-    if (getComputedStyle(rootEl).position === "static") {
-      rootEl.style.position = "relative";
-    }
     const locked = ctx.lockManager.isLocked(item);
     const meta = ctx.metaRatingService ? ctx.metaRatingService.getDisplayMeta(item) : (() => {
       const local = computeMetaBadge(item);
@@ -6500,6 +6497,10 @@
     const priceText = formatCompactPrice(priceInfo.price, priceInfo.isExtinct);
     const effectiveSourceTag = item.sourceTag === "UT" && priceInfo.isSbc ? "SBC" : item.sourceTag === "UT" && priceInfo.isObjective ? "OBJ" : item.sourceTag;
     const tagText = SOURCE_TAG_LABELS[effectiveSourceTag] ?? effectiveSourceTag;
+    const renderSig = `${item.id}|${item.definitionId}|${item.rating}|${locked ? 1 : 0}|${meta.displayTier}|${meta.tier}|${Math.round(meta.score)}|${meta.source}|${meta.isEstimated ? 1 : 0}|${meta.bestRole ?? ""}|${rarityBadge ? `${rarityBadge.label}:${rarityBadge.variant}` : ""}|${showPositions ? posInfo.all.join(",") : "-"}|${priceInfo.price}|${priceInfo.isExtinct ? 1 : 0}|${priceInfo.source}|${priceInfo.isEstimated ? 1 : 0}|${isPrecious ? 1 : 0}|${effectiveSourceTag}|${item.isTradeable ? 1 : 0}|${item.holographic}`;
+    if (existingLayer && existingLayer.dataset.fc27eSig === renderSig) {
+      return;
+    }
     let overlay = existingLayer;
     if (!overlay) {
       overlay = document.createElement("div");
@@ -6517,6 +6518,7 @@
     `;
       rootEl.appendChild(overlay);
     }
+    overlay.dataset.fc27eSig = renderSig;
     rootEl.classList.toggle("fc27e-card-locked", locked);
     rootEl.classList.toggle("fc27e-card-holo", item.holographic !== "none");
     rootEl.classList.toggle("fc27e-card-ut", !item.isTradeable);
@@ -6547,7 +6549,11 @@
       rarityEl.title = "";
     }
     const lockBtn = overlay.querySelector(".fc27e-lock-btn");
-    lockBtn.innerHTML = locked ? `<svg class="fc27e-ico fc27e-ico-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.2" y="7.2" width="9.6" height="6.8" rx="1.6"/><path d="M5.4 7.2V5.2a2.6 2.6 0 0 1 5.2 0v2"/></svg><span class="fc27e-sr-only">\u{1F512}</span>` : `<svg class="fc27e-ico fc27e-ico-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.2" y="7.2" width="9.6" height="6.8" rx="1.6"/><path d="M5.4 7.2V5.1a2.6 2.6 0 0 1 4.8-1.3"/></svg><span class="fc27e-sr-only">\u{1F513}</span>`;
+    const lockFlag = locked ? "1" : "0";
+    if (lockBtn.dataset.locked !== lockFlag) {
+      lockBtn.dataset.locked = lockFlag;
+      lockBtn.innerHTML = locked ? `<svg class="fc27e-ico fc27e-ico-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.2" y="7.2" width="9.6" height="6.8" rx="1.6"/><path d="M5.4 7.2V5.2a2.6 2.6 0 0 1 5.2 0v2"/></svg><span class="fc27e-sr-only">\u{1F512}</span>` : `<svg class="fc27e-ico fc27e-ico-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.2" y="7.2" width="9.6" height="6.8" rx="1.6"/><path d="M5.4 7.2V5.1a2.6 2.6 0 0 1 4.8-1.3"/></svg><span class="fc27e-sr-only">\u{1F513}</span>`;
+    }
     lockBtn.classList.toggle("is-locked", locked);
     lockBtn.onclick = (ev) => {
       ev.stopPropagation();
@@ -7943,22 +7949,6 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
       finalize
     };
   }
-  function solveTraditionalSBC(challenge, candidatePool, lockManager, settings, activeSquadIds, costStrategy = "default") {
-    const session = createTraditionalSolverSession(
-      challenge,
-      candidatePool,
-      lockManager,
-      settings,
-      activeSquadIds,
-      costStrategy
-    );
-    for (let r = 0; r < session.restarts; r++) {
-      session.runRestart(r);
-      if (session.getBestEval().valid && r >= 2) break;
-    }
-    session.runPolish();
-    return session.finalize();
-  }
   async function solveTraditionalSBCAsync(challenge, candidatePool, lockManager, settings, activeSquadIds, onProgress, costStrategy = "default") {
     const session = createTraditionalSolverSession(
       challenge,
@@ -8017,10 +8007,11 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
   }
   async function solveTraditionalSBCPlansAsync(challenge, candidatePool, lockManager, settings, activeSquadIds, onProgress) {
     const start = Date.now();
+    const isMobileViewport = typeof window !== "undefined" && (window.innerWidth <= 768 || Boolean(window.matchMedia?.("(pointer: coarse)")?.matches));
     const compactSettings = (base, overrides = {}) => ({
       ...base,
-      solverRestarts: Math.min(base.solverRestarts || 4, 3),
-      solverMaxIterations: Math.min(base.solverMaxIterations || 5e3, 3e3),
+      solverRestarts: Math.min(base.solverRestarts || 4, isMobileViewport ? 2 : 3),
+      solverMaxIterations: Math.min(base.solverMaxIterations || 5e3, isMobileViewport ? 1800 : 3e3),
       protection: {
         ...base.protection,
         ...overrides
@@ -8120,7 +8111,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
       await yieldToBrowser();
       const filteredPool = candidatePool.filter(spec.filter);
       const planSettings = spec.overrideSettings(settings);
-      const result = solveTraditionalSBC(
+      const session = createTraditionalSolverSession(
         challenge,
         filteredPool,
         lockManager,
@@ -8128,6 +8119,14 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
         activeSquadIds,
         spec.costStrategy
       );
+      for (let r = 0; r < session.restarts; r++) {
+        if (r > 0) await yieldToBrowser();
+        session.runRestart(r);
+        if (session.getBestEval().valid && r >= (spec.id === defaultPlanId ? 2 : 1)) break;
+      }
+      await yieldToBrowser();
+      session.runPolish();
+      const result = session.finalize();
       plans.push({
         id: spec.id,
         name: spec.name,
@@ -9912,7 +9911,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
   }
 
   // src/types.ts
-  var PLUGIN_VERSION = "2.2.0";
+  var PLUGIN_VERSION = "2.2.1";
   var REPO_HOMEPAGE_URL = "https://github.com/xsonwong/fc27-companion-enhancer";
   var USERSCRIPT_DOWNLOAD_URL = "https://raw.githubusercontent.com/xsonwong/fc27-companion-enhancer/main/dist/fc27-companion-enhancer.user.js";
   var DEFAULT_SETTINGS = {
@@ -10806,6 +10805,10 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
       __publicField(this, "elapsedTimer", null);
       __publicField(this, "liveFadeTimer", null);
       __publicField(this, "autoRefreshTimer", null);
+      __publicField(this, "cardsByDefId", /* @__PURE__ */ new Map());
+      __publicField(this, "detailsByDefId", /* @__PURE__ */ new Map());
+      __publicField(this, "lastNavTabBar", null);
+      __publicField(this, "lastNavViewportKey", "");
       __publicField(this, "autoRefreshTimings");
       __publicField(this, "connectionStatus");
       __publicField(this, "mounted", false);
@@ -10958,9 +10961,23 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
       this.fab?.classList.add("is-backup");
       this.fab?.classList.toggle("is-hidden-native", Boolean(this.deps.settings.hideFabWhenNativeNav));
       if (this.drawer) {
-        const rect = tabBar.getBoundingClientRect?.();
-        const offset = rect && rect.width >= 48 && rect.width <= 160 ? Math.round(rect.width) : 76;
-        this.drawer.style.setProperty("--fc27e-nav-offset", `${offset}px`);
+        const vpKey = typeof window !== "undefined" ? `${window.innerWidth}x${window.innerHeight}` : "0x0";
+        if (this.lastNavTabBar !== tabBar || this.lastNavViewportKey !== vpKey) {
+          this.lastNavTabBar = tabBar;
+          this.lastNavViewportKey = vpKey;
+          const rect = tabBar.getBoundingClientRect?.();
+          const isBottomBar = Boolean(
+            rect && rect.width > 180 && rect.height > 0 && rect.width > rect.height
+          );
+          if (isBottomBar && rect) {
+            this.drawer.style.setProperty("--fc27e-nav-offset", "0px");
+            this.drawer.style.setProperty("--fc27e-nav-bottom", `${Math.round(rect.height)}px`);
+          } else {
+            const offset = rect && rect.width >= 48 && rect.width <= 160 ? Math.round(rect.width) : 76;
+            this.drawer.style.setProperty("--fc27e-nav-offset", `${offset}px`);
+            this.drawer.style.setProperty("--fc27e-nav-bottom", "0px");
+          }
+        }
       }
       this.applyConnectionStatusDom();
     }
@@ -10969,35 +10986,37 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
      * navigation header bar (`.ut-navigation-bar-view`) while on an SBC squad/challenge screen,
      * and removes them cleanly on non-SBC views so other EA screens stay untouched.
      */
-    async syncNativeHeaderSbcActions() {
+    async syncNativeHeaderSbcActions(opts) {
       if (typeof document === "undefined" || !this.mounted) return;
       if (!this.deps.settings.enableHeaderSbcActions) {
         document.querySelectorAll(".fc27e-header-sbc-actions").forEach((el) => el.remove());
         return;
       }
-      const navBars = Array.from(
-        document.querySelectorAll(".ut-navigation-bar-view")
-      );
-      if (navBars.length === 0) return;
       const isOnSbcScreen = Boolean(
         document.querySelector(
           '.ut-sbc-squad-split-view, .ut-sbc-challenge-requirements-view, .ut-one-click-sbc-work-area-view, .ut-one-click-sbc-view, .ut-streamlined-sbc-view, .fc27e-inline-sbc-bar, [data-fc27e-sbc-screen="1"]'
         )
       );
       if (!isOnSbcScreen) {
-        document.querySelectorAll(".fc27e-header-sbc-actions").forEach((el) => el.remove());
+        if (document.querySelector(".fc27e-header-sbc-actions")) {
+          document.querySelectorAll(".fc27e-header-sbc-actions").forEach((el) => el.remove());
+        }
         return;
       }
-      const targetNavBar = navBars.find((el) => {
-        if (el.closest?.("#fc27e-drawer")) return false;
+      const navBars = Array.from(
+        document.querySelectorAll(".ut-navigation-bar-view")
+      ).filter((el) => !el.closest?.("#fc27e-drawer"));
+      if (navBars.length === 0) return;
+      const targetNavBar = navBars.length === 1 ? navBars[0] : navBars.find((el) => {
         const st = typeof getComputedStyle === "function" ? getComputedStyle(el) : null;
         return !st || st.display !== "none" && st.visibility !== "hidden";
-      }) ?? navBars.find((el) => !el.closest?.("#fc27e-drawer"));
+      }) ?? navBars[0];
       if (!targetNavBar) return;
       document.querySelectorAll(".fc27e-header-sbc-actions").forEach((el) => {
         if (el.parentElement !== targetNavBar) el.remove();
       });
       let strip = targetNavBar.querySelector(":scope > .fc27e-header-sbc-actions");
+      const freshlyCreated = !strip;
       if (!strip) {
         strip = document.createElement("div");
         strip.className = "fc27e-header-sbc-actions";
@@ -11020,8 +11039,8 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
           void this.handleSolveCurrent("duplicates_only");
         });
         strip.querySelector('[data-hdr-act="tpl"]')?.addEventListener("click", async () => {
-          const challenge2 = await this.deps.bridge.getCurrentChallenge();
-          const bound = challenge2 ? this.deps.templateStore.getBoundTemplate(challenge2) : null;
+          const challenge = await this.deps.bridge.getCurrentChallenge();
+          const bound = challenge ? this.deps.templateStore.getBoundTemplate(challenge) : null;
           if (bound) {
             await this.handleApplyTemplate(bound);
           } else {
@@ -11039,21 +11058,23 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
         });
         targetNavBar.appendChild(strip);
       }
-      const challenge = await this.deps.bridge.getCurrentChallenge();
-      if (!this.mounted || typeof document === "undefined") return;
-      const boundTpl = challenge ? this.deps.templateStore.getBoundTemplate(challenge) : null;
-      const tplBtn = strip.querySelector('[data-hdr-act="tpl"]');
-      const tplLabel = strip.querySelector('[data-hdr-el="tpl-label"]');
-      if (tplBtn && tplLabel) {
-        if (boundTpl) {
-          const shortName = boundTpl.name.length > 9 ? `${boundTpl.name.slice(0, 9)}\u2026` : boundTpl.name;
-          tplLabel.textContent = shortName;
-          tplBtn.title = `\u5DF2\u7D81\u5B9A\u6A21\u677F\u300C${boundTpl.name}\u300D\u2014 \u9EDE\u64CA\u6216 Alt+T \u7ACB\u5373\u5957\u7528`;
-          tplBtn.dataset.boundTplId = boundTpl.id;
-        } else {
-          tplLabel.textContent = "\u6A21\u677F";
-          tplBtn.title = "\u6253\u958B\u689D\u4EF6\u6A21\u677F\uFF08\u6216 Alt+T \u5957\u7528\uFF09";
-          delete tplBtn.dataset.boundTplId;
+      if (!opts?.lightweight || freshlyCreated) {
+        const challenge = await this.deps.bridge.getCurrentChallenge();
+        if (!this.mounted || typeof document === "undefined") return;
+        const boundTpl = challenge ? this.deps.templateStore.getBoundTemplate(challenge) : null;
+        const tplBtn = strip.querySelector('[data-hdr-act="tpl"]');
+        const tplLabel = strip.querySelector('[data-hdr-el="tpl-label"]');
+        if (tplBtn && tplLabel) {
+          if (boundTpl) {
+            const shortName = boundTpl.name.length > 9 ? `${boundTpl.name.slice(0, 9)}\u2026` : boundTpl.name;
+            tplLabel.textContent = shortName;
+            tplBtn.title = `\u5DF2\u7D81\u5B9A\u6A21\u677F\u300C${boundTpl.name}\u300D\u2014 \u9EDE\u64CA\u6216 Alt+T \u7ACB\u5373\u5957\u7528`;
+            tplBtn.dataset.boundTplId = boundTpl.id;
+          } else {
+            tplLabel.textContent = "\u6A21\u677F";
+            tplBtn.title = "\u6253\u958B\u689D\u4EF6\u6A21\u677F\uFF08\u6216 Alt+T \u5957\u7528\uFF09";
+            delete tplBtn.dataset.boundTplId;
+          }
         }
       }
       const returnTlBtn = strip.querySelector('[data-hdr-act="return-tl"]');
@@ -11253,6 +11274,10 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
       this.liveFadeTimer = null;
       this.autoRefreshTimer = null;
       this.postSubmitTlTimer = null;
+      this.cardsByDefId.clear();
+      this.detailsByDefId.clear();
+      this.lastNavTabBar = null;
+      this.lastNavViewportKey = "";
       document.getElementById("fc27e-fab")?.remove();
       document.getElementById("fc27e-drawer")?.remove();
       document.querySelectorAll(".fc27e-nav-btn").forEach((el) => el.remove());
@@ -12030,9 +12055,34 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
     escapeHtml(s) {
       return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
     }
+    indexElementByDefId(map, el, prevDefId, nextDefId) {
+      if (prevDefId !== void 0 && prevDefId !== nextDefId) {
+        const prevSet = map.get(prevDefId);
+        if (prevSet) {
+          prevSet.delete(el);
+          if (prevSet.size === 0) map.delete(prevDefId);
+        }
+      }
+      let set = map.get(nextDefId);
+      if (!set) {
+        if (map.size > 240) {
+          for (const [k, s] of map) {
+            for (const node of s) {
+              if (node.isConnected === false) s.delete(node);
+            }
+            if (s.size === 0) map.delete(k);
+          }
+        }
+        set = /* @__PURE__ */ new Set();
+        map.set(nextDefId, set);
+      }
+      set.add(el);
+    }
     decorateCard(rootEl, item) {
       if (!rootEl) return;
+      const prev = this.decoratedCards.get(rootEl);
       this.decoratedCards.set(rootEl, item);
+      this.indexElementByDefId(this.cardsByDefId, rootEl, prev?.definitionId, item.definitionId);
       rootEl.dataset.fc27eCard = "1";
       decorateCardElement(rootEl, item, {
         priceService: this.deps.priceService,
@@ -12053,7 +12103,9 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
     }
     decoratePlayerDetail(containerEl, item) {
       if (!containerEl || !item) return;
+      const prev = this.decoratedDetailPanels.get(containerEl);
       this.decoratedDetailPanels.set(containerEl, item);
+      this.indexElementByDefId(this.detailsByDefId, containerEl, prev?.definitionId, item.definitionId);
       containerEl.dataset.fc27eDetail = "1";
       if (!this.deps.settings.enablePlayerDetailBar) {
         containerEl.querySelector(":scope > .fc27e-detail-bar")?.remove();
@@ -12078,18 +12130,34 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
     }
     redecorateCardsByDefId(definitionId) {
       if (typeof document === "undefined") return;
-      document.querySelectorAll('[data-fc27e-card="1"]').forEach((el) => {
-        const item = this.decoratedCards.get(el);
-        if (item && item.definitionId === definitionId) {
-          this.decorateCard(el, item);
+      const cardSet = this.cardsByDefId.get(definitionId);
+      if (cardSet) {
+        for (const el of cardSet) {
+          if (el.isConnected === false) {
+            cardSet.delete(el);
+            continue;
+          }
+          const item = this.decoratedCards.get(el);
+          if (item && item.definitionId === definitionId) {
+            this.decorateCard(el, item);
+          }
         }
-      });
-      document.querySelectorAll('[data-fc27e-detail="1"]').forEach((el) => {
-        const item = this.decoratedDetailPanels.get(el);
-        if (item && item.definitionId === definitionId) {
-          this.decoratePlayerDetail(el, item);
+        if (cardSet.size === 0) this.cardsByDefId.delete(definitionId);
+      }
+      const detailSet = this.detailsByDefId.get(definitionId);
+      if (detailSet) {
+        for (const el of detailSet) {
+          if (el.isConnected === false) {
+            detailSet.delete(el);
+            continue;
+          }
+          const item = this.decoratedDetailPanels.get(el);
+          if (item && item.definitionId === definitionId) {
+            this.decoratePlayerDetail(el, item);
+          }
         }
-      });
+        if (detailSet.size === 0) this.detailsByDefId.delete(definitionId);
+      }
     }
     decorateSBCTile(rootEl, setSummary) {
       if (!rootEl) return;
@@ -15147,7 +15215,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
 
   // src/ui/styles.ts
   var PLUGIN_CSS = `
-/* \u2500\u2500\u2500 FC 27 Companion Enhancer \u2014 Unified Native EA FC 27 Design System (v2.2.0) \u2500\u2500\u2500 */
+/* \u2500\u2500\u2500 FC 27 Companion Enhancer \u2014 Unified Native EA FC 27 Design System (v2.2.1) \u2500\u2500\u2500 */
 :root {
   --fc-bg-0: #13161c;
   --fc-bg-1: #1c2028;
@@ -15155,7 +15223,8 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
   --fc-bg-3: #2a303c;
   --fc-bg-4: #333a49;
   --fc-glass: rgba(15, 18, 24, 0.86);
-  --fc-glass-strong: rgba(15, 18, 24, 0.94);
+  --fc-glass-card: rgba(15, 18, 24, 0.92);
+  --fc-glass-strong: rgba(15, 18, 24, 0.95);
   --fc-border: rgba(255, 255, 255, 0.08);
   --fc-border-strong: rgba(255, 255, 255, 0.14);
   --fc-border-hover: rgba(255, 255, 255, 0.24);
@@ -15201,7 +15270,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
   height: 11px;
 }
 
-/* \u2500\u2500\u2500 Card Overlay (Sleek Smoked-Glass EA Native, Low-Z Non-Bleeding) \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500 */
+/* \u2500\u2500\u2500 Card Overlay (Crisp Smoked-Charcoal EA Native, Zero GPU Blur, Contained) \u2500 */
 .fc27e-card-host {
   position: relative !important;
 }
@@ -15212,6 +15281,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
   pointer-events: none;
   z-index: 2;
   font-family: var(--fc-font);
+  contain: layout style;
 }
 
 .fc27e-meta-badge {
@@ -15230,9 +15300,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
   white-space: nowrap;
   pointer-events: auto;
   cursor: help;
-  background: var(--fc-glass);
-  backdrop-filter: blur(4px);
-  -webkit-backdrop-filter: blur(4px);
+  background: var(--fc-glass-card);
   color: var(--fc-text-1);
   border: 1px solid rgba(255, 255, 255, 0.14);
 }
@@ -15258,9 +15326,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
   justify-content: center;
   border: 1px solid rgba(255, 255, 255, 0.14);
   border-radius: 3px;
-  background: var(--fc-glass);
-  backdrop-filter: blur(4px);
-  -webkit-backdrop-filter: blur(4px);
+  background: var(--fc-glass-card);
   color: #d0d6e2;
   font-size: 10px;
   line-height: 1;
@@ -15285,7 +15351,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
   color: #ffffff;
 }
 .fc27e-lock-btn.is-locked {
-  background: rgba(26, 17, 19, 0.92);
+  background: rgba(26, 17, 19, 0.94);
   border-color: rgba(232, 88, 88, 0.65);
   color: #fca5a5;
 }
@@ -15301,8 +15367,6 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
   padding: 1px 5px;
   border-radius: 3px;
   background: var(--fc-glass-strong);
-  backdrop-filter: blur(4px);
-  -webkit-backdrop-filter: blur(4px);
   border: 1px solid rgba(255, 255, 255, 0.11);
   font-size: 9.5px;
   font-weight: 700;
@@ -15515,8 +15579,6 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
   margin: 0 0 6px 0;
   border-radius: 0;
   background: rgba(22, 26, 33, 0.96);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
   border: none;
   border-bottom: 1px solid var(--fc-border-strong);
   color: var(--fc-text-1);
@@ -15912,8 +15974,6 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
   padding: 8px 14px;
   border-radius: 4px;
   background: var(--fc-glass-strong);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
   border: 1px solid var(--fc-border-strong);
   border-left: 2px solid #ffffff;
   color: var(--fc-text-1);
@@ -16148,9 +16208,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
   font-weight: 700;
   letter-spacing: 0.03em;
   white-space: nowrap;
-  background: var(--fc-glass);
-  backdrop-filter: blur(4px);
-  -webkit-backdrop-filter: blur(4px);
+  background: var(--fc-glass-card);
   border: 1px solid rgba(255, 255, 255, 0.14);
   color: var(--fc-text-1);
 }
@@ -16160,8 +16218,6 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
   height: auto;
   line-height: 13px;
   padding: 0 4px;
-  backdrop-filter: none;
-  -webkit-backdrop-filter: none;
   background: rgba(255, 255, 255, 0.05);
 }
 .fc27e-rarity-badge.is-rare {
@@ -16316,11 +16372,10 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
   white-space: nowrap;
   cursor: help;
   background: var(--fc-glass-strong);
-  backdrop-filter: blur(6px);
-  -webkit-backdrop-filter: blur(6px);
   color: var(--fc-text-1);
   border: 1px solid rgba(255, 255, 255, 0.13);
   border-left-width: 2.5px;
+  contain: layout style;
 }
 .fc27e-sbc-tile-sub {
   font-size: 9px;
@@ -16496,9 +16551,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
   font-weight: 700;
   line-height: 12px;
   letter-spacing: 0.02em;
-  background: var(--fc-glass);
-  backdrop-filter: blur(4px);
-  -webkit-backdrop-filter: blur(4px);
+  background: var(--fc-glass-card);
   color: #b7c0cf;
   border: 1px solid rgba(255, 255, 255, 0.12);
   white-space: nowrap;
@@ -16663,6 +16716,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
 #fc27e-drawer.is-native-workspace {
   left: var(--fc27e-nav-offset, 76px);
   right: 0;
+  bottom: var(--fc27e-nav-bottom, 0px);
   width: auto;
   max-width: none;
   border-left: 1px solid var(--fc-border);
@@ -16680,6 +16734,8 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
   width: 100%;
   margin: 0 auto;
   padding: 16px 20px 28px;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
 }
 @media (min-width: 960px) {
   #fc27e-drawer.is-native-workspace .fc27e-drawer-body {
@@ -17299,61 +17355,92 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
         }
       };
       installEAPrototypeHooks(handlersRef);
+      let allHooksInstalled = false;
+      const checkAllHooksReady = () => Boolean(
+        pw.services?.SBC && pw.services?.Item && pw.UTSBCSetTileView?.prototype && pw.UTUnassignedItemsView?.prototype && pw.UTStoreRevealModalListView?.prototype && pw.UTPackAnimationView?.prototype && pw.UTPackAnimationViewController?.prototype && (pw.services?.Store || pw.UTStorePackEntity?.prototype)
+      );
+      allHooksInstalled = checkAllHooksReady();
       if (!options.customBridge) {
         liveHealthTimer = setInterval(() => {
+          if (typeof document !== "undefined" && document.hidden) return;
           ui.setConnectionStatus(isEAWebAppReady(pw) ? "live" : "disconnected");
           ui.syncNativeNav();
-          void ui.syncNativeHeaderSbcActions();
-        }, 4e3);
+          void ui.syncNativeHeaderSbcActions({ lightweight: true });
+        }, 1e4);
       }
       let attempts = 0;
       hookRetryTimer = setInterval(() => {
         attempts += 1;
         installEAPrototypeHooks(handlersRef);
         ui.syncNativeNav();
-        void ui.syncNativeHeaderSbcActions();
+        void ui.syncNativeHeaderSbcActions({ lightweight: true });
         if (!options.customBridge) {
           ui.setConnectionStatus(isEAWebAppReady(pw) ? "live" : "disconnected");
         }
-        const allReady = Boolean(
-          pw.services?.SBC && pw.services?.Item && pw.UTSBCSetTileView?.prototype && pw.UTUnassignedItemsView?.prototype && pw.UTStoreRevealModalListView?.prototype && pw.UTPackAnimationView?.prototype && pw.UTPackAnimationViewController?.prototype && (pw.services?.Store || pw.UTStorePackEntity?.prototype)
-        );
-        if (allReady || attempts >= 10) {
+        allHooksInstalled = checkAllHooksReady();
+        if (allHooksInstalled || attempts >= 10) {
           if (hookRetryTimer) clearInterval(hookRetryTimer);
           hookRetryTimer = null;
         }
       }, 2500);
       if (typeof MutationObserver !== "undefined" && document.body) {
-        const scheduleScan = () => {
+        let pendingPackScan = false;
+        const STRUCTURAL_CLS_RE = /(?:ut-navigation-container|ut-navigation-bar|ut-tab-bar|ut-store-reveal|ut-unassigned|ut-sbc-|ut-one-click-sbc|ut-streamlined-sbc|pack-reveal)/i;
+        const PACK_CLS_RE = /(?:ut-store-reveal|ut-unassigned|pack-reveal)/i;
+        const CARD_LEAF_CLS_RE = /(?:listFUTItem|ut-item-view|entityContainer|fc27e-)/;
+        const scheduleScan = (needsPackScan = false) => {
+          if (needsPackScan) pendingPackScan = true;
           if (domScanTimer) return;
           domScanTimer = setTimeout(() => {
+            const runPackScan = pendingPackScan;
+            pendingPackScan = false;
             domScanTimer = null;
             try {
-              installEAPrototypeHooks(handlersRef);
+              if (!allHooksInstalled) {
+                installEAPrototypeHooks(handlersRef);
+                allHooksInstalled = checkAllHooksReady();
+              }
               ui.syncNativeNav();
               void ui.syncNativeHeaderSbcActions();
-              scanVisiblePackOverlay(handlersRef.current);
+              if (runPackScan || pw.__FC27E_LAST_REVEAL_VIEW__ || document.querySelector(
+                ".ut-store-reveal-modal-list-view, .ut-unassigned-items-view, .ut-unassigned-view"
+              )) {
+                scanVisiblePackOverlay(handlersRef.current);
+              }
             } catch {
             }
-          }, 280);
+          }, 500);
         };
         domObserver = new MutationObserver((mutations) => {
+          if (domScanTimer && pendingPackScan) return;
           for (const m of mutations) {
             if (m.addedNodes.length === 0) continue;
-            for (const node of Array.from(m.addedNodes)) {
+            const targetEl = m.target;
+            const targetCls = typeof targetEl?.className === "string" ? targetEl.className : "";
+            if (targetCls && (targetCls.includes("fc27e-") || targetCls.includes("ut-item-view") || targetCls.includes("listFUTItem"))) {
+              continue;
+            }
+            for (let i = 0; i < m.addedNodes.length; i++) {
+              const node = m.addedNodes[i];
               if (node.nodeType !== 1) continue;
               const el = node;
               const cls = typeof el.className === "string" ? el.className : "";
-              if (cls.includes("fc27e-") || el.id === "fc27e-drawer" || el.id === "fc27e-fab") {
+              if (el.id === "fc27e-drawer" || el.id === "fc27e-fab" || CARD_LEAF_CLS_RE.test(cls)) {
                 continue;
               }
-              if (/store|unassigned|reveal|pack|listFUTItem|ut-navigation-container|ut-navigation-bar|ut-tab-bar|sbc/i.test(cls) || Boolean(
-                el.querySelector?.(
-                  ".ut-tab-bar, .ut-navigation-bar-view, .ut-store-reveal-modal-list-view, .ut-unassigned-view, .ut-unassigned-items-view"
-                )
-              )) {
-                scheduleScan();
-                return;
+              if (STRUCTURAL_CLS_RE.test(cls)) {
+                scheduleScan(PACK_CLS_RE.test(cls));
+                if (pendingPackScan) return;
+                continue;
+              }
+              if (el.childElementCount === 0) continue;
+              const matched = el.querySelector?.(
+                ".ut-tab-bar, .ut-navigation-bar-view, .ut-store-reveal-modal-list-view, .ut-unassigned-view, .ut-unassigned-items-view"
+              );
+              if (matched) {
+                const mCls = typeof matched.className === "string" ? matched.className : "";
+                scheduleScan(PACK_CLS_RE.test(mCls));
+                if (pendingPackScan) return;
               }
             }
           }

@@ -215,6 +215,10 @@ export class AppUI {
   private elapsedTimer: ReturnType<typeof setInterval> | null = null;
   private liveFadeTimer: ReturnType<typeof setTimeout> | null = null;
   private autoRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+  private cardsByDefId = new Map<number, Set<HTMLElement>>();
+  private detailsByDefId = new Map<number, Set<HTMLElement>>();
+  private lastNavTabBar: HTMLElement | null = null;
+  private lastNavViewportKey = '';
   private autoRefreshTimings: AutoRefreshTimings;
   private connectionStatus: ConnectionStatus;
   private mounted = false;
@@ -371,9 +375,24 @@ export class AppUI {
     this.fab?.classList.toggle('is-hidden-native', Boolean(this.deps.settings.hideFabWhenNativeNav));
 
     if (this.drawer) {
-      const rect = tabBar.getBoundingClientRect?.();
-      const offset = rect && rect.width >= 48 && rect.width <= 160 ? Math.round(rect.width) : 76;
-      this.drawer.style.setProperty('--fc27e-nav-offset', `${offset}px`);
+      const vpKey =
+        typeof window !== 'undefined' ? `${window.innerWidth}x${window.innerHeight}` : '0x0';
+      if (this.lastNavTabBar !== tabBar || this.lastNavViewportKey !== vpKey) {
+        this.lastNavTabBar = tabBar;
+        this.lastNavViewportKey = vpKey;
+        const rect = tabBar.getBoundingClientRect?.();
+        const isBottomBar = Boolean(
+          rect && rect.width > 180 && rect.height > 0 && rect.width > rect.height
+        );
+        if (isBottomBar && rect) {
+          this.drawer.style.setProperty('--fc27e-nav-offset', '0px');
+          this.drawer.style.setProperty('--fc27e-nav-bottom', `${Math.round(rect.height)}px`);
+        } else {
+          const offset = rect && rect.width >= 48 && rect.width <= 160 ? Math.round(rect.width) : 76;
+          this.drawer.style.setProperty('--fc27e-nav-offset', `${offset}px`);
+          this.drawer.style.setProperty('--fc27e-nav-bottom', '0px');
+        }
+      }
     }
 
     this.applyConnectionStatusDom();
@@ -384,17 +403,12 @@ export class AppUI {
    * navigation header bar (`.ut-navigation-bar-view`) while on an SBC squad/challenge screen,
    * and removes them cleanly on non-SBC views so other EA screens stay untouched.
    */
-  public async syncNativeHeaderSbcActions(): Promise<void> {
+  public async syncNativeHeaderSbcActions(opts?: { lightweight?: boolean }): Promise<void> {
     if (typeof document === 'undefined' || !this.mounted) return;
     if (!this.deps.settings.enableHeaderSbcActions) {
       document.querySelectorAll('.fc27e-header-sbc-actions').forEach((el) => el.remove());
       return;
     }
-
-    const navBars = Array.from(
-      document.querySelectorAll<HTMLElement>('.ut-navigation-bar-view')
-    );
-    if (navBars.length === 0) return;
 
     const isOnSbcScreen = Boolean(
       document.querySelector(
@@ -402,16 +416,25 @@ export class AppUI {
       )
     );
     if (!isOnSbcScreen) {
-      document.querySelectorAll('.fc27e-header-sbc-actions').forEach((el) => el.remove());
+      if (document.querySelector('.fc27e-header-sbc-actions')) {
+        document.querySelectorAll('.fc27e-header-sbc-actions').forEach((el) => el.remove());
+      }
       return;
     }
 
+    const navBars = Array.from(
+      document.querySelectorAll<HTMLElement>('.ut-navigation-bar-view')
+    ).filter((el) => !el.closest?.('#fc27e-drawer'));
+    if (navBars.length === 0) return;
+
+    // Avoid getComputedStyle forced layout when only a single nav bar exists (99% of views)
     const targetNavBar =
-      navBars.find((el) => {
-        if (el.closest?.('#fc27e-drawer')) return false;
-        const st = typeof getComputedStyle === 'function' ? getComputedStyle(el) : null;
-        return !st || (st.display !== 'none' && st.visibility !== 'hidden');
-      }) ?? navBars.find((el) => !el.closest?.('#fc27e-drawer'));
+      navBars.length === 1
+        ? navBars[0]
+        : navBars.find((el) => {
+            const st = typeof getComputedStyle === 'function' ? getComputedStyle(el) : null;
+            return !st || (st.display !== 'none' && st.visibility !== 'hidden');
+          }) ?? navBars[0];
     if (!targetNavBar) return;
 
     // Remove stale strips on other nav bars
@@ -420,6 +443,7 @@ export class AppUI {
     });
 
     let strip = targetNavBar.querySelector(':scope > .fc27e-header-sbc-actions') as HTMLElement | null;
+    const freshlyCreated = !strip;
     if (!strip) {
       strip = document.createElement('div');
       strip.className = 'fc27e-header-sbc-actions';
@@ -462,21 +486,24 @@ export class AppUI {
       targetNavBar.appendChild(strip);
     }
 
-    const challenge = await this.deps.bridge.getCurrentChallenge();
-    if (!this.mounted || typeof document === 'undefined') return;
-    const boundTpl = challenge ? this.deps.templateStore.getBoundTemplate(challenge) : null;
-    const tplBtn = strip.querySelector('[data-hdr-act="tpl"]') as HTMLButtonElement | null;
-    const tplLabel = strip.querySelector('[data-hdr-el="tpl-label"]') as HTMLElement | null;
-    if (tplBtn && tplLabel) {
-      if (boundTpl) {
-        const shortName = boundTpl.name.length > 9 ? `${boundTpl.name.slice(0, 9)}…` : boundTpl.name;
-        tplLabel.textContent = shortName;
-        tplBtn.title = `已綁定模板「${boundTpl.name}」— 點擊或 Alt+T 立即套用`;
-        tplBtn.dataset.boundTplId = boundTpl.id;
-      } else {
-        tplLabel.textContent = '模板';
-        tplBtn.title = '打開條件模板（或 Alt+T 套用）';
-        delete tplBtn.dataset.boundTplId;
+    // On periodic lightweight health ticks, avoid walking EA's 500-node controller tree if strip is already mounted
+    if (!opts?.lightweight || freshlyCreated) {
+      const challenge = await this.deps.bridge.getCurrentChallenge();
+      if (!this.mounted || typeof document === 'undefined') return;
+      const boundTpl = challenge ? this.deps.templateStore.getBoundTemplate(challenge) : null;
+      const tplBtn = strip.querySelector('[data-hdr-act="tpl"]') as HTMLButtonElement | null;
+      const tplLabel = strip.querySelector('[data-hdr-el="tpl-label"]') as HTMLElement | null;
+      if (tplBtn && tplLabel) {
+        if (boundTpl) {
+          const shortName = boundTpl.name.length > 9 ? `${boundTpl.name.slice(0, 9)}…` : boundTpl.name;
+          tplLabel.textContent = shortName;
+          tplBtn.title = `已綁定模板「${boundTpl.name}」— 點擊或 Alt+T 立即套用`;
+          tplBtn.dataset.boundTplId = boundTpl.id;
+        } else {
+          tplLabel.textContent = '模板';
+          tplBtn.title = '打開條件模板（或 Alt+T 套用）';
+          delete tplBtn.dataset.boundTplId;
+        }
       }
     }
 
@@ -716,6 +743,10 @@ export class AppUI {
     this.liveFadeTimer = null;
     this.autoRefreshTimer = null;
     this.postSubmitTlTimer = null;
+    this.cardsByDefId.clear();
+    this.detailsByDefId.clear();
+    this.lastNavTabBar = null;
+    this.lastNavViewportKey = '';
     document.getElementById('fc27e-fab')?.remove();
     document.getElementById('fc27e-drawer')?.remove();
     document.querySelectorAll('.fc27e-nav-btn').forEach((el) => el.remove());
@@ -1722,9 +1753,40 @@ export class AppUI {
       .replace(/"/g, '&quot;');
   }
 
+  private indexElementByDefId(
+    map: Map<number, Set<HTMLElement>>,
+    el: HTMLElement,
+    prevDefId: number | undefined,
+    nextDefId: number
+  ): void {
+    if (prevDefId !== undefined && prevDefId !== nextDefId) {
+      const prevSet = map.get(prevDefId);
+      if (prevSet) {
+        prevSet.delete(el);
+        if (prevSet.size === 0) map.delete(prevDefId);
+      }
+    }
+    let set = map.get(nextDefId);
+    if (!set) {
+      if (map.size > 240) {
+        for (const [k, s] of map) {
+          for (const node of s) {
+            if (node.isConnected === false) s.delete(node);
+          }
+          if (s.size === 0) map.delete(k);
+        }
+      }
+      set = new Set<HTMLElement>();
+      map.set(nextDefId, set);
+    }
+    set.add(el);
+  }
+
   public decorateCard(rootEl: HTMLElement, item: NormalizedPlayerItem): void {
     if (!rootEl) return;
+    const prev = this.decoratedCards.get(rootEl);
     this.decoratedCards.set(rootEl, item);
+    this.indexElementByDefId(this.cardsByDefId, rootEl, prev?.definitionId, item.definitionId);
     rootEl.dataset.fc27eCard = '1';
     decorateCardElement(rootEl, item, {
       priceService: this.deps.priceService,
@@ -1747,7 +1809,9 @@ export class AppUI {
 
   public decoratePlayerDetail(containerEl: HTMLElement, item: NormalizedPlayerItem): void {
     if (!containerEl || !item) return;
+    const prev = this.decoratedDetailPanels.get(containerEl);
     this.decoratedDetailPanels.set(containerEl, item);
+    this.indexElementByDefId(this.detailsByDefId, containerEl, prev?.definitionId, item.definitionId);
     containerEl.dataset.fc27eDetail = '1';
 
     if (!this.deps.settings.enablePlayerDetailBar) {
@@ -1776,18 +1840,34 @@ export class AppUI {
 
   private redecorateCardsByDefId(definitionId: number): void {
     if (typeof document === 'undefined') return;
-    document.querySelectorAll<HTMLElement>('[data-fc27e-card="1"]').forEach((el) => {
-      const item = this.decoratedCards.get(el);
-      if (item && item.definitionId === definitionId) {
-        this.decorateCard(el, item);
+    const cardSet = this.cardsByDefId.get(definitionId);
+    if (cardSet) {
+      for (const el of cardSet) {
+        if (el.isConnected === false) {
+          cardSet.delete(el);
+          continue;
+        }
+        const item = this.decoratedCards.get(el);
+        if (item && item.definitionId === definitionId) {
+          this.decorateCard(el, item);
+        }
       }
-    });
-    document.querySelectorAll<HTMLElement>('[data-fc27e-detail="1"]').forEach((el) => {
-      const item = this.decoratedDetailPanels.get(el);
-      if (item && item.definitionId === definitionId) {
-        this.decoratePlayerDetail(el, item);
+      if (cardSet.size === 0) this.cardsByDefId.delete(definitionId);
+    }
+    const detailSet = this.detailsByDefId.get(definitionId);
+    if (detailSet) {
+      for (const el of detailSet) {
+        if (el.isConnected === false) {
+          detailSet.delete(el);
+          continue;
+        }
+        const item = this.decoratedDetailPanels.get(el);
+        if (item && item.definitionId === definitionId) {
+          this.decoratePlayerDetail(el, item);
+        }
       }
-    });
+      if (detailSet.size === 0) this.detailsByDefId.delete(definitionId);
+    }
   }
 
   public decorateSBCTile(rootEl: HTMLElement, setSummary: SBCSetSummary): void {

@@ -1397,10 +1397,14 @@ export async function solveTraditionalSBCPlansAsync(
   onProgress?: (progress: SolverProgress) => void
 ): Promise<TraditionalSBCPlan[]> {
   const start = Date.now();
+  const isMobileViewport =
+    typeof window !== 'undefined' &&
+    (window.innerWidth <= 768 ||
+      Boolean(window.matchMedia?.('(pointer: coarse)')?.matches));
   const compactSettings = (base: PluginSettings, overrides: Partial<PluginSettings['protection']> = {}): PluginSettings => ({
     ...base,
-    solverRestarts: Math.min(base.solverRestarts || 4, 3),
-    solverMaxIterations: Math.min(base.solverMaxIterations || 5000, 3000),
+    solverRestarts: Math.min(base.solverRestarts || 4, isMobileViewport ? 2 : 3),
+    solverMaxIterations: Math.min(base.solverMaxIterations || 5000, isMobileViewport ? 1800 : 3000),
     protection: {
       ...base.protection,
       ...overrides,
@@ -1512,7 +1516,7 @@ export async function solveTraditionalSBCPlansAsync(
 
     const filteredPool = candidatePool.filter(spec.filter);
     const planSettings = spec.overrideSettings(settings);
-    const result = solveTraditionalSBC(
+    const session = createTraditionalSolverSession(
       challenge,
       filteredPool,
       lockManager,
@@ -1520,6 +1524,14 @@ export async function solveTraditionalSBCPlansAsync(
       activeSquadIds,
       spec.costStrategy
     );
+    for (let r = 0; r < session.restarts; r++) {
+      if (r > 0) await yieldToBrowser();
+      session.runRestart(r);
+      if (session.getBestEval().valid && r >= (spec.id === defaultPlanId ? 2 : 1)) break;
+    }
+    await yieldToBrowser();
+    session.runPolish();
+    const result = session.finalize();
 
     plans.push({
       id: spec.id,

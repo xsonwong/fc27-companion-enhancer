@@ -1,4 +1,4 @@
-export const PLUGIN_VERSION = '2.2.0';
+export const PLUGIN_VERSION = '2.2.1';
 export type ConnectionStatus = 'live' | 'sandbox' | 'disconnected';
 export const REPO_HOMEPAGE_URL = 'https://github.com/xsonwong/fc27-companion-enhancer';
 export const USERSCRIPT_DOWNLOAD_URL =

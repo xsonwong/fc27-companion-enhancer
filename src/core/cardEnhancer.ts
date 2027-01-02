@@ -1695,9 +1695,6 @@ export function decorateCardElement(
   }
 
   rootEl.classList.add('fc27e-card-host');
-  if (getComputedStyle(rootEl).position === 'static') {
-    rootEl.style.position = 'relative';
-  }
 
   const locked = ctx.lockManager.isLocked(item);
   const meta: DisplayMetaInfo = ctx.metaRatingService
@@ -1731,6 +1728,11 @@ export function decorateCardElement(
       : item.sourceTag;
   const tagText = SOURCE_TAG_LABELS[effectiveSourceTag] ?? effectiveSourceTag;
 
+  const renderSig = `${item.id}|${item.definitionId}|${item.rating}|${locked ? 1 : 0}|${meta.displayTier}|${meta.tier}|${Math.round(meta.score)}|${meta.source}|${meta.isEstimated ? 1 : 0}|${meta.bestRole ?? ''}|${rarityBadge ? `${rarityBadge.label}:${rarityBadge.variant}` : ''}|${showPositions ? posInfo.all.join(',') : '-'}|${priceInfo.price}|${priceInfo.isExtinct ? 1 : 0}|${priceInfo.source}|${priceInfo.isEstimated ? 1 : 0}|${isPrecious ? 1 : 0}|${effectiveSourceTag}|${item.isTradeable ? 1 : 0}|${item.holographic}`;
+  if (existingLayer && existingLayer.dataset.fc27eSig === renderSig) {
+    return;
+  }
+
   let overlay = existingLayer;
   if (!overlay) {
     overlay = document.createElement('div');
@@ -1748,6 +1750,7 @@ export function decorateCardElement(
     `;
     rootEl.appendChild(overlay);
   }
+  overlay.dataset.fc27eSig = renderSig;
 
   rootEl.classList.toggle('fc27e-card-locked', locked);
   rootEl.classList.toggle('fc27e-card-holo', item.holographic !== 'none');
@@ -1787,9 +1790,13 @@ export function decorateCardElement(
   }
 
   const lockBtn = overlay.querySelector('.fc27e-lock-btn') as HTMLButtonElement;
-  lockBtn.innerHTML = locked
-    ? `<svg class="fc27e-ico fc27e-ico-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.2" y="7.2" width="9.6" height="6.8" rx="1.6"/><path d="M5.4 7.2V5.2a2.6 2.6 0 0 1 5.2 0v2"/></svg><span class="fc27e-sr-only">🔒</span>`
-    : `<svg class="fc27e-ico fc27e-ico-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.2" y="7.2" width="9.6" height="6.8" rx="1.6"/><path d="M5.4 7.2V5.1a2.6 2.6 0 0 1 4.8-1.3"/></svg><span class="fc27e-sr-only">🔓</span>`;
+  const lockFlag = locked ? '1' : '0';
+  if (lockBtn.dataset.locked !== lockFlag) {
+    lockBtn.dataset.locked = lockFlag;
+    lockBtn.innerHTML = locked
+      ? `<svg class="fc27e-ico fc27e-ico-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.2" y="7.2" width="9.6" height="6.8" rx="1.6"/><path d="M5.4 7.2V5.2a2.6 2.6 0 0 1 5.2 0v2"/></svg><span class="fc27e-sr-only">🔒</span>`
+      : `<svg class="fc27e-ico fc27e-ico-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.2" y="7.2" width="9.6" height="6.8" rx="1.6"/><path d="M5.4 7.2V5.1a2.6 2.6 0 0 1 4.8-1.3"/></svg><span class="fc27e-sr-only">🔓</span>`;
+  }
   lockBtn.classList.toggle('is-locked', locked);
   lockBtn.onclick = (ev) => {
     ev.stopPropagation();
