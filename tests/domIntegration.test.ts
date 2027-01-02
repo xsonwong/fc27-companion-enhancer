@@ -855,7 +855,7 @@ test('v2.0.0 FUT.to Native UI × PaleTools SBC Suite: native left-nav workspace,
     win.eval(bundleCode);
     const api = win.__FC27_ENHANCER__;
     assert.ok(api);
-    assert.equal(api.version, '2.2.2');
+    assert.equal(api.version, '2.2.3');
 
     // 1. Native Left-Nav (.ut-tab-bar) + FUT.to full-workspace mode + backup FAB pill
     api.ui.syncNativeNav();
@@ -1407,7 +1407,7 @@ test('v2.2.1 Mobile performance: zero backdrop-filter blur, zero card getCompute
     win.eval(bundleCode);
     const api = win.__FC27_ENHANCER__;
     assert.ok(api);
-    assert.equal(api.version, '2.2.2');
+    assert.equal(api.version, '2.2.3');
 
     // 1. Zero GPU backdrop-filter rules anywhere in PLUGIN_CSS, and CSS containment enabled on overlays
     const styleText = win.document.getElementById('fc27e-styles')?.textContent ?? '';
@@ -1540,7 +1540,7 @@ test('v2.2.1 Mobile performance: zero backdrop-filter blur, zero card getCompute
   }
 });
 
-test('v2.2.2 FC27 nav button reliably collapses from any drawer mode/touch sequence, Preview Pack skips overlay, and Pack Reveal bar never covers X close button', async () => {
+test('v2.2.2/v2.2.3 FC27 nav button reliably collapses from any drawer mode/touch sequence, regular packs & Unassigned with Quick Sell .currency-coins always mount bar, Preview Pack skips overlay, and modal X button stays uncovered', async () => {
   const bundleCode = await readFile(minBundlePath, 'utf8');
   const dom = new JSDOM(
     `<!DOCTYPE html>
@@ -1556,7 +1556,10 @@ test('v2.2.2 FC27 nav button reliably collapses from any drawer mode/touch seque
               <button class="btn-close" id="preview-close-x">X</button>
             </header>
             <ul class="itemList"><li class="listFUTItem"></li></ul>
-            <div class="footer"><button class="currency-coins">7,500</button></div>
+            <div class="footer">
+              <button class="currency-coins">7,500</button>
+              <button class="currency-points">150</button>
+            </div>
           </div>
         </div>
         <div class="ea-dialog-view" id="opened-pack-dialog">
@@ -1565,8 +1568,17 @@ test('v2.2.2 FC27 nav button reliably collapses from any drawer mode/touch seque
               <h1>Pack Contents</h1>
               <button class="btn-close" id="opened-close-x">X</button>
             </header>
-            <ul class="itemList"><li class="listFUTItem"></li></ul>
+            <ul class="itemList">
+              <li class="listFUTItem"><span class="card-preview"></span><span class="currency-coins">640</span></li>
+            </ul>
+            <div class="footer">
+              <button class="currency-call-to-action"><span class="currency-coins">Quick Sell All 1,450</span></button>
+            </div>
           </div>
+        </div>
+        <div class="ut-unassigned-items-view" id="unassigned-pack-view">
+          <ul class="itemList"><li class="listFUTItem"><span class="currency-coins">350</span></li></ul>
+          <button class="currency-call-to-action"><span class="currency-coins">Quick Sell All</span></button>
         </div>
       </body>
     </html>`,
@@ -1603,7 +1615,6 @@ test('v2.2.2 FC27 nav button reliably collapses from any drawer mode/touch seque
     navBtn.dispatchEvent(new win.Event('touchend', { bubbles: true, cancelable: true }));
     navBtn.dispatchEvent(new win.MouseEvent('click', { bubbles: true, cancelable: true }));
     assert.equal(api.ui.isDrawerOpen(), true, 'touchend + synthetic click must open once (not bounce closed)');
-    // Wait for dedup window or dispatch same-type click -> collapses immediately
     navBtn.click();
     assert.equal(api.ui.isDrawerOpen(), false, 'Second click on FC27 nav button must collapse immediately');
 
@@ -1622,11 +1633,15 @@ test('v2.2.2 FC27 nav button reliably collapses from any drawer mode/touch seque
       'Preview Pack modal must NOT mount pack organize overlay bar'
     );
 
-    // 5. Real opened Pack Reveal modal places .fc27e-inline-pack-bar.is-in-modal AFTER header/X and BEFORE ul.itemList
+    // 5. Real opened Pack Reveal modal WITH Quick Sell .currency-coins + .currency-call-to-action + .card-preview
+    // MUST mount .fc27e-inline-pack-bar.is-in-modal AFTER header/X and BEFORE ul.itemList
     const openedModal = win.document.getElementById('opened-pack-modal') as HTMLElement;
     api.ui.injectInlinePackBar(openedModal, { totalCount: 12, duplicateCount: 3, hasItems: true });
     const modalBar = openedModal.querySelector('.fc27e-inline-pack-bar') as HTMLElement;
-    assert.ok(modalBar, 'Opened pack reveal modal should still get pack organize bar');
+    assert.ok(
+      modalBar,
+      'Regular opened pack reveal modal containing Quick Sell .currency-coins MUST mount pack organize bar'
+    );
     assert.equal(modalBar.classList.contains('is-in-modal'), true, 'Modal pack bar must carry .is-in-modal');
     const children = Array.from(openedModal.children);
     const headerIdx = children.findIndex((c) => c.classList.contains('ea-dialog-view-header'));
@@ -1635,6 +1650,14 @@ test('v2.2.2 FC27 nav button reliably collapses from any drawer mode/touch seque
     assert.ok(
       headerIdx >= 0 && barIdx > headerIdx && barIdx < listIdx,
       `Pack bar must sit AFTER header/X button and BEFORE itemList (header=${headerIdx}, bar=${barIdx}, list=${listIdx})`
+    );
+
+    // 6. Unassigned screen WITH Quick Sell .currency-coins MUST mount pack organize bar
+    const unassignedView = win.document.getElementById('unassigned-pack-view') as HTMLElement;
+    api.ui.injectInlinePackBar(unassignedView, { totalCount: 6, duplicateCount: 2, hasItems: true });
+    assert.ok(
+      unassignedView.querySelector('.fc27e-inline-pack-bar'),
+      'Unassigned screen with Quick Sell .currency-coins MUST mount pack organize bar'
     );
 
     await new Promise((r) => setTimeout(r, 20));

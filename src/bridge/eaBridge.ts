@@ -4866,6 +4866,13 @@ export function installEAPrototypeHooks(handlersRef: { current: CardHookHandlers
 
   const isPreviewPackContext = (viewOrCtrl: any, root?: HTMLElement | null): boolean => {
     try {
+      if (
+        root &&
+        (root.matches?.('.ut-unassigned-view, .ut-unassigned-items-view') ||
+          Boolean(root.closest?.('.ut-unassigned-view, .ut-unassigned-items-view')))
+      ) {
+        return false;
+      }
       const candidates = [
         viewOrCtrl,
         viewOrCtrl?.viewmodel,
@@ -4890,15 +4897,18 @@ export function installEAPrototypeHooks(handlersRef: { current: CardHookHandlers
       }
       if (root && typeof root.querySelector === 'function') {
         const rootCls = typeof root.className === 'string' ? root.className : '';
-        if (/preview/i.test(rootCls) || Boolean(root.closest?.('[class*="preview" i]'))) {
+        if (/pack-?preview|preview-?pack/i.test(rootCls)) {
           return true;
         }
         const modal =
-          (root.closest?.('.ea-dialog-view, .view-modal-container, .ut-store-reveal-modal, [role="dialog"]') as HTMLElement | null) ??
+          (root.closest?.('.ea-dialog-view, .ut-store-reveal-modal, [role="dialog"]') as HTMLElement | null) ??
           root;
+        // NOTE: NEVER match .currency-coins or .currency-call-to-action — regular opened packs
+        // use .currency-coins for Quick Sell All / discard values! Only FC Points (.currency-points)
+        // and explicit pack preview timers/views are unique to unbought Preview Packs.
         if (
           modal.querySelector(
-            '.currency-coins, .currency-points, .currency-call-to-action, .ut-store-pack-price, .pack-preview-timer, .preview-timer, [class*="preview" i]'
+            '.currency-points, .pack-preview-timer, .preview-timer, .ut-pack-preview-timer, .ut-store-pack-preview-view'
           )
         ) {
           return true;
@@ -4907,7 +4917,7 @@ export function installEAPrototypeHooks(handlersRef: { current: CardHookHandlers
           'header, .ut-navigation-bar-view, .ea-dialog-view-header, .dialog-header, .title, h1, h2'
         );
         const headerText = headerEl?.textContent ?? '';
-        if (/preview\s*pack|pack\s*preview|預覽|预览/i.test(headerText)) {
+        if (/preview\s*pack|pack\s*preview|預覽組合包|预览组合包|預覽包|预览包/i.test(headerText)) {
           return true;
         }
       }

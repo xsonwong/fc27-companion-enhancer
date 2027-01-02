@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FC 27 Companion Enhancer (SBC 一鍵填陣 / fut.to 卡面增強)
 // @namespace    https://github.com/xsonwong/fc27-companion-enhancer
-// @version      2.2.2
+// @version      2.2.3
 // @description  EA SPORTS FC 27 Web App / Companion 插件：支援傳統 11 人及 FC 27 Streamlined 分數制一鍵 SBC、SBC 性價比「值唔值得做」評級與 FUT.GG/FUTBIN 快速查評、條件模板、卡面價格/Meta 徽章、Holographic/主力防呆鎖定、Fodder 庫存分析及重複卡整理。
 // @author       FC 27 Community
 // @license      MIT
@@ -4078,6 +4078,9 @@
     }
     const isPreviewPackContext = (viewOrCtrl, root) => {
       try {
+        if (root && (root.matches?.(".ut-unassigned-view, .ut-unassigned-items-view") || Boolean(root.closest?.(".ut-unassigned-view, .ut-unassigned-items-view")))) {
+          return false;
+        }
         const candidates = [
           viewOrCtrl,
           viewOrCtrl?.viewmodel,
@@ -4095,12 +4098,12 @@
         }
         if (root && typeof root.querySelector === "function") {
           const rootCls = typeof root.className === "string" ? root.className : "";
-          if (/preview/i.test(rootCls) || Boolean(root.closest?.('[class*="preview" i]'))) {
+          if (/pack-?preview|preview-?pack/i.test(rootCls)) {
             return true;
           }
-          const modal = root.closest?.('.ea-dialog-view, .view-modal-container, .ut-store-reveal-modal, [role="dialog"]') ?? root;
+          const modal = root.closest?.('.ea-dialog-view, .ut-store-reveal-modal, [role="dialog"]') ?? root;
           if (modal.querySelector(
-            '.currency-coins, .currency-points, .currency-call-to-action, .ut-store-pack-price, .pack-preview-timer, .preview-timer, [class*="preview" i]'
+            ".currency-points, .pack-preview-timer, .preview-timer, .ut-pack-preview-timer, .ut-store-pack-preview-view"
           )) {
             return true;
           }
@@ -4108,7 +4111,7 @@
             "header, .ut-navigation-bar-view, .ea-dialog-view-header, .dialog-header, .title, h1, h2"
           );
           const headerText = headerEl?.textContent ?? "";
-          if (/preview\s*pack|pack\s*preview|預覽|预览/i.test(headerText)) {
+          if (/preview\s*pack|pack\s*preview|預覽組合包|预览组合包|預覽包|预览包/i.test(headerText)) {
             return true;
           }
         }
@@ -9960,7 +9963,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
   }
 
   // src/types.ts
-  var PLUGIN_VERSION = "2.2.2";
+  var PLUGIN_VERSION = "2.2.3";
   var REPO_HOMEPAGE_URL = "https://github.com/xsonwong/fc27-companion-enhancer";
   var USERSCRIPT_DOWNLOAD_URL = "https://raw.githubusercontent.com/xsonwong/fc27-companion-enhancer/main/dist/fc27-companion-enhancer.user.js";
   var DEFAULT_SETTINGS = {
@@ -12870,15 +12873,18 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
     }
     isPreviewPackContainer(containerEl) {
       try {
+        if (containerEl.matches?.(".ut-unassigned-view, .ut-unassigned-items-view") || Boolean(containerEl.closest?.(".ut-unassigned-view, .ut-unassigned-items-view"))) {
+          return false;
+        }
         const cls = typeof containerEl.className === "string" ? containerEl.className : "";
-        if (/preview/i.test(cls) || Boolean(containerEl.closest?.('[class*="preview" i]'))) {
+        if (/pack-?preview|preview-?pack/i.test(cls)) {
           return true;
         }
         const modal = containerEl.closest?.(
-          '.ea-dialog-view, .view-modal-container, .ut-store-reveal-modal, [role="dialog"]'
+          '.ea-dialog-view, .ut-store-reveal-modal, [role="dialog"]'
         ) ?? containerEl;
         if (modal.querySelector(
-          '.currency-coins, .currency-points, .currency-call-to-action, .ut-store-pack-price, .pack-preview-timer, .preview-timer, [class*="preview" i]'
+          ".currency-points, .pack-preview-timer, .preview-timer, .ut-pack-preview-timer, .ut-store-pack-preview-view"
         )) {
           return true;
         }
@@ -12886,7 +12892,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
           "header, .ut-navigation-bar-view, .ea-dialog-view-header, .dialog-header, .title, h1, h2"
         );
         const headerText = headerEl?.textContent ?? "";
-        if (/preview\s*pack|pack\s*preview|預覽|预览/i.test(headerText)) {
+        if (/preview\s*pack|pack\s*preview|預覽組合包|预览组合包|預覽包|预览包/i.test(headerText)) {
           return true;
         }
       } catch {
@@ -15381,7 +15387,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
 
   // src/ui/styles.ts
   var PLUGIN_CSS = `
-/* \u2500\u2500\u2500 FC 27 Companion Enhancer \u2014 Unified Native EA FC 27 Design System (v2.2.2) \u2500\u2500\u2500 */
+/* \u2500\u2500\u2500 FC 27 Companion Enhancer \u2014 Unified Native EA FC 27 Design System (v2.2.3) \u2500\u2500\u2500 */
 :root {
   --fc-bg-0: #13161c;
   --fc-bg-1: #1c2028;
@@ -15755,7 +15761,13 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
   position: relative;
   top: auto;
   z-index: 2;
-  padding-right: 48px;
+  width: calc(100% - 60px);
+  max-width: calc(100% - 60px);
+  align-self: flex-start;
+  margin: 4px 52px 6px 8px;
+  padding: 6px 10px;
+  border-radius: 4px;
+  border: 1px solid var(--fc-border-strong);
 }
 .fc27e-inline-pack-bar button {
   pointer-events: auto !important;
@@ -17557,8 +17569,8 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
       }, 2500);
       if (typeof MutationObserver !== "undefined" && document.body) {
         let pendingPackScan = false;
-        const STRUCTURAL_CLS_RE = /(?:ut-navigation-container|ut-navigation-bar|ut-tab-bar|ut-store-reveal|ut-unassigned|ut-sbc-|ut-one-click-sbc|ut-streamlined-sbc|pack-reveal)/i;
-        const PACK_CLS_RE = /(?:ut-store-reveal|ut-unassigned|pack-reveal)/i;
+        const STRUCTURAL_CLS_RE = /(?:ut-navigation-container|ut-navigation-bar|ut-tab-bar|ut-store-reveal|ut-unassigned|ut-sbc-|ut-one-click-sbc|ut-streamlined-sbc|pack-reveal|ea-dialog-view|view-modal-container)/i;
+        const PACK_CLS_RE = /(?:ut-store-reveal|ut-unassigned|pack-reveal|ea-dialog-view|view-modal-container)/i;
         const CARD_LEAF_CLS_RE = /(?:listFUTItem|ut-item-view|entityContainer|fc27e-)/;
         const scheduleScan = (needsPackScan = false) => {
           if (needsPackScan) pendingPackScan = true;

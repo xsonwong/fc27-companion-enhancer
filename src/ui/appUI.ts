@@ -2688,17 +2688,25 @@ export class AppUI {
 
   private isPreviewPackContainer(containerEl: HTMLElement): boolean {
     try {
+      if (
+        containerEl.matches?.('.ut-unassigned-view, .ut-unassigned-items-view') ||
+        Boolean(containerEl.closest?.('.ut-unassigned-view, .ut-unassigned-items-view'))
+      ) {
+        return false;
+      }
       const cls = typeof containerEl.className === 'string' ? containerEl.className : '';
-      if (/preview/i.test(cls) || Boolean(containerEl.closest?.('[class*="preview" i]'))) {
+      if (/pack-?preview|preview-?pack/i.test(cls)) {
         return true;
       }
       const modal =
         (containerEl.closest?.(
-          '.ea-dialog-view, .view-modal-container, .ut-store-reveal-modal, [role="dialog"]'
+          '.ea-dialog-view, .ut-store-reveal-modal, [role="dialog"]'
         ) as HTMLElement | null) ?? containerEl;
+      // Only match FC Points or explicit pack-preview timers/views — NEVER .currency-coins
+      // (regular opened packs render .currency-coins on Quick Sell All / discard buttons!).
       if (
         modal.querySelector(
-          '.currency-coins, .currency-points, .currency-call-to-action, .ut-store-pack-price, .pack-preview-timer, .preview-timer, [class*="preview" i]'
+          '.currency-points, .pack-preview-timer, .preview-timer, .ut-pack-preview-timer, .ut-store-pack-preview-view'
         )
       ) {
         return true;
@@ -2707,7 +2715,7 @@ export class AppUI {
         'header, .ut-navigation-bar-view, .ea-dialog-view-header, .dialog-header, .title, h1, h2'
       );
       const headerText = headerEl?.textContent ?? '';
-      if (/preview\s*pack|pack\s*preview|預覽|预览/i.test(headerText)) {
+      if (/preview\s*pack|pack\s*preview|預覽組合包|预览组合包|預覽包|预览包/i.test(headerText)) {
         return true;
       }
     } catch {

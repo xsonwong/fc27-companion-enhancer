@@ -364,8 +364,8 @@ export function bootstrapEnhancer(options: { forceMock?: boolean; customBridge?:
     if (typeof MutationObserver !== 'undefined' && document.body) {
       let pendingPackScan = false;
       const STRUCTURAL_CLS_RE =
-        /(?:ut-navigation-container|ut-navigation-bar|ut-tab-bar|ut-store-reveal|ut-unassigned|ut-sbc-|ut-one-click-sbc|ut-streamlined-sbc|pack-reveal)/i;
-      const PACK_CLS_RE = /(?:ut-store-reveal|ut-unassigned|pack-reveal)/i;
+        /(?:ut-navigation-container|ut-navigation-bar|ut-tab-bar|ut-store-reveal|ut-unassigned|ut-sbc-|ut-one-click-sbc|ut-streamlined-sbc|pack-reveal|ea-dialog-view|view-modal-container)/i;
+      const PACK_CLS_RE = /(?:ut-store-reveal|ut-unassigned|pack-reveal|ea-dialog-view|view-modal-container)/i;
       const CARD_LEAF_CLS_RE = /(?:listFUTItem|ut-item-view|entityContainer|fc27e-)/;
 
       const scheduleScan = (needsPackScan = false) => {

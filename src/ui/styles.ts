@@ -1,5 +1,5 @@
 export const PLUGIN_CSS = `
-/* ─── FC 27 Companion Enhancer — Unified Native EA FC 27 Design System (v2.2.2) ─── */
+/* ─── FC 27 Companion Enhancer — Unified Native EA FC 27 Design System (v2.2.3) ─── */
 :root {
   --fc-bg-0: #13161c;
   --fc-bg-1: #1c2028;
@@ -373,7 +373,13 @@ export const PLUGIN_CSS = `
   position: relative;
   top: auto;
   z-index: 2;
-  padding-right: 48px;
+  width: calc(100% - 60px);
+  max-width: calc(100% - 60px);
+  align-self: flex-start;
+  margin: 4px 52px 6px 8px;
+  padding: 6px 10px;
+  border-radius: 4px;
+  border: 1px solid var(--fc-border-strong);
 }
 .fc27e-inline-pack-bar button {
   pointer-events: auto !important;
