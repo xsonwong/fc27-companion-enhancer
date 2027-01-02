@@ -855,7 +855,7 @@ test('v2.0.0 FUT.to Native UI × PaleTools SBC Suite: native left-nav workspace,
     win.eval(bundleCode);
     const api = win.__FC27_ENHANCER__;
     assert.ok(api);
-    assert.equal(api.version, '2.2.3');
+    assert.equal(api.version, '2.2.4');
 
     // 1. Native Left-Nav (.ut-tab-bar) + FUT.to full-workspace mode + backup FAB pill
     api.ui.syncNativeNav();
@@ -1407,7 +1407,7 @@ test('v2.2.1 Mobile performance: zero backdrop-filter blur, zero card getCompute
     win.eval(bundleCode);
     const api = win.__FC27_ENHANCER__;
     assert.ok(api);
-    assert.equal(api.version, '2.2.3');
+    assert.equal(api.version, '2.2.4');
 
     // 1. Zero GPU backdrop-filter rules anywhere in PLUGIN_CSS, and CSS containment enabled on overlays
     const styleText = win.document.getElementById('fc27e-styles')?.textContent ?? '';

@@ -4039,6 +4039,280 @@ test('v2.2.0 Default SBC plan = min_streamlined_cost: strict Streamlined score m
   assert.equal(/[\u{1F300}-\u{1FAFF}]/u.test(v.badgeText), false, `Expected emoji-free verdict badgeText, got: ${v.badgeText}`);
 });
 
+test('v2.2.4 All-Squads SBC protection: reads ALL saved squads (Starters/Bench/Reserves) on cold start, caches 0-network, captures XHR squad edits, honors item.isInSquad(), excludes SBC squads, and protects across Traditional/Streamlined/Templates/Swaps while allowing SBC Storage duplicates', async () => {
+  const g = globalThis as any;
+  const savedKeys = [
+    'services',
+    'repositories',
+    'UTSquadService',
+    'XMLHttpRequest',
+    '__FC27E_CAPTURED_SQUADS__',
+    '__FC27E_KNOWN_SQUAD_IDS__',
+    '__FC27E_SQUADS_DIRTY_AT__',
+    '__FC27E_HOOK_HANDLERS__',
+  ];
+  const backup = new Map<string, any>();
+  for (const k of savedKeys) backup.set(k, g[k]);
+
+  try {
+    delete g.__FC27E_CAPTURED_SQUADS__;
+    delete g.__FC27E_KNOWN_SQUAD_IDS__;
+    delete g.__FC27E_SQUADS_DIRTY_AT__;
+
+    let requestSquadsCalls = 0;
+    const requestedSquadIds: number[] = [];
+
+    const makeObs = (response: any) => ({
+      observe: (_ctx: any, cb: (sender: any, resp: any) => void) => {
+        setTimeout(() => cb({}, response), 0);
+        return 'tok';
+      },
+      unobserve: () => {},
+    });
+
+    // Squad 101 (Active Main Squad): already in repositories.Squad under persona.id (not persona object!)
+    // Uses slot.getItem() for starters, subs for bench, reserves for reserves, plus a Manager & Concept slot
+    const mainSquadEntity = {
+      id: 101,
+      squadName: 'Main Champs',
+      getFieldPlayers: () => [
+        { getItem: () => ({ id: 50001, isPlayer: () => true }) },
+        { getItem: () => ({ id: 50002, isPlayer: () => true }) },
+        { getItem: () => ({ id: 50099, concept: true, isPlayer: () => true }) }, // concept -> ignore
+        { getItem: () => ({ id: 50098, itemType: 'manager', isPlayer: () => false }) }, // manager -> ignore
+      ],
+      getSubs: () => [{ _item: { id: 50003 } }],
+      getReserves: () => [{ itemData: { id: 50004 } }],
+    };
+
+    // Fake SBC squad inside repo -> MUST be ignored so SBC drafts never block Club cards
+    const sbcDraftSquadEntity = {
+      id: 999,
+      isSBC: true,
+      type: 'sbc',
+      players: [{ item: { id: 50077 } }],
+    };
+
+    // Squad 202 (Secondary Evo/Objectives Squad): summary only in /squad/list until requestSquad(202) runs
+    const squad202Full = {
+      id: 202,
+      squadName: 'Evo Cup',
+      players: [
+        { itemData: { id: 50005 } },
+        { item: { id: 50006 } },
+      ],
+      subs: [{ itemData: { id: 50007 } }],
+    };
+
+    const personaObj = { id: 777001 };
+    const squadsByPersonaId = new Map<number, any>([
+      [
+        777001,
+        new Map<number, any>([
+          [101, mainSquadEntity],
+          [999, sbcDraftSquadEntity],
+        ]),
+      ],
+    ]);
+
+    g.repositories = {
+      Squad: {
+        squads: squadsByPersonaId,
+      },
+    };
+    g.services = {
+      User: { getUser: () => ({ getSelectedPersona: () => personaObj }) },
+      Squad: {
+        activeSquad: 101,
+        requestSquads: () => {
+          requestSquadsCalls += 1;
+          return makeObs({
+            success: true,
+            response: {
+              squad: [
+                { id: 101, squadName: 'Main Champs' },
+                { id: 202, squadName: 'Evo Cup' },
+              ],
+            },
+          });
+        },
+        requestSquad: (sqId: number) => {
+          requestedSquadIds.push(sqId);
+          return makeObs({
+            success: true,
+            response: sqId === 202 ? squad202Full : {},
+          });
+        },
+      },
+    };
+
+    // Mock minimal XHR class so installEAPrototypeHooks hooks it
+    class MockXHR {
+      public status = 200;
+      public responseType = '';
+      public responseText = '';
+      private listeners = new Map<string, Array<() => void>>();
+      public open(_m: string, _u: string) {}
+      public addEventListener(ev: string, fn: () => void) {
+        const arr = this.listeners.get(ev) ?? [];
+        arr.push(fn);
+        this.listeners.set(ev, arr);
+      }
+      public send(_body?: any) {}
+      public triggerLoad(respText: string) {
+        this.responseText = respText;
+        for (const fn of this.listeners.get('load') ?? []) fn();
+      }
+    }
+    g.XMLHttpRequest = MockXHR;
+
+    installEAPrototypeHooks({ current: {} as any });
+
+    const bridge = new RealEABridge();
+
+    // 1. Cold start: reads Squad 101 (starters/bench/reserves via persona.id map) + fetches unloaded Squad 202
+    const ids1 = await bridge.getActiveSquadPlayerIds();
+    assert.equal(requestSquadsCalls, 1, 'Must call requestSquads once on cold start');
+    assert.deepEqual(requestedSquadIds, [202], 'Must fetch ONLY unloaded secondary squad 202');
+    for (const expectedId of [50001, 50002, 50003, 50004, 50005, 50006, 50007]) {
+      assert.equal(ids1.has(expectedId), true, `Expected squad player ${expectedId} to be protected`);
+    }
+    assert.equal(ids1.has(50099), false, 'Concept slot must NOT be added to protected squad IDs');
+    assert.equal(ids1.has(50098), false, 'Manager slot must NOT be added to protected squad IDs');
+    assert.equal(ids1.has(50077), false, 'SBC draft squad must NOT be treated as a Club squad');
+
+    // 2. Warm second call: 0 additional network requests!
+    const ids2 = await bridge.getActiveSquadPlayerIds();
+    assert.equal(requestSquadsCalls, 1, 'Warm cache must NOT call requestSquads again');
+    assert.deepEqual(requestedSquadIds, [202], 'Warm cache must NOT call requestSquad again');
+    assert.equal(ids2.size, ids1.size);
+
+    // 3. Passive XHR observer captures PUT /ut/game/fc27/squad/202 (adds 50008, removes 50006) & ignores /sbs/challenge/1/squad
+    const xhrPut = new MockXHR();
+    xhrPut.open('PUT', 'https://utas.mob.v4.fut.ea.com/ut/game/fc27/squad/202');
+    xhrPut.send(JSON.stringify({ id: 202, players: [{ itemData: { id: 50005 } }, { itemData: { id: 50008 } }] }));
+    xhrPut.triggerLoad(JSON.stringify({ id: 202, players: [{ itemData: { id: 50005 } }, { itemData: { id: 50008 } }] }));
+
+    const xhrSbc = new MockXHR();
+    xhrSbc.open('PUT', 'https://utas.mob.v4.fut.ea.com/ut/game/fc27/sbs/challenge/99/squad');
+    xhrSbc.send(JSON.stringify({ players: [{ itemData: { id: 50088 } }] }));
+    xhrSbc.triggerLoad('{}');
+
+    const idsAfterEdit = await bridge.getActiveSquadPlayerIds();
+    assert.equal(idsAfterEdit.has(50008), true, 'Newly added squad player 50008 must be protected after PUT /squad/202');
+    assert.equal(idsAfterEdit.has(50006), false, 'Removed player 50006 from edited Squad 202 must no longer be blocked');
+    assert.equal(idsAfterEdit.has(50088), false, 'SBC squad PUT must NEVER pollute protected Club squad IDs');
+
+    // 4. normalizeEAItem reads item-level isInSquad() on Club cards ONLY (never blocks SBC Storage duplicates)
+    const clubInSquadItem = normalizeEAItem({
+      id: 60001,
+      definitionId: 9001,
+      rating: 84,
+      preferredPosition: 'CM',
+      isInSquad: () => true,
+      untradeable: true,
+    });
+    const storageDupItem = normalizeEAItem(
+      {
+        id: 60002,
+        definitionId: 9001,
+        rating: 84,
+        preferredPosition: 'CM',
+        isInSquad: () => true,
+        untradeable: true,
+      },
+      { isStorage: true }
+    );
+    assert.equal(clubInSquadItem.inSquad, true, 'Club item with isInSquad()===true must carry inSquad=true');
+    assert.equal(storageDupItem.inSquad, undefined, 'SBC Storage duplicate must NEVER be marked inSquad');
+
+    const lockManager = new LockManager();
+    assert.ok(
+      getProtectionReason(clubInSquadItem, DEFAULT_SETTINGS.protection, lockManager, new Set()),
+      'Club card with inSquad=true must be protected even if activeSquadIds is empty'
+    );
+    assert.equal(
+      getProtectionReason(storageDupItem, DEFAULT_SETTINGS.protection, lockManager, new Set([60001, 60002])),
+      null,
+      'SBC Storage duplicate must remain usable in SBC even if Club original is in a Squad'
+    );
+
+    // 5. End-to-end solvers (Traditional, Streamlined, Template, Single-Slot Swap) strictly avoid ALL squad players
+    const mockBridge = new MockEABridge();
+    const inv = await mockBridge.getAllInventory();
+    const clubCards = inv.filter(
+      (p) => !p.isStorage && !p.isUnassigned && !p.isTransferList && p.rating >= 82 && p.rating <= 85
+    );
+    assert.ok(clubCards.length >= 16, 'Need enough Club 82-85 cards for solver verification');
+
+    // Put 4 cheapest eligible Club cards into activeIds (simulating Squad 1 + Squad 2) + mark 1 with inSquad=true
+    const squadBlockedIds = new Set<number>(clubCards.slice(0, 4).map((c) => c.id));
+    const itemFlagCard = clubCards[4];
+    itemFlagCard.inSquad = true;
+    const allForbidden = new Set<number>([...squadBlockedIds, itemFlagCard.id]);
+
+    const tradCh = (await mockBridge.selectChallenge('trad-84-hybrid')) as TraditionalSBCChallenge;
+    const tradRes = solveTraditionalSBC(tradCh, inv, lockManager, DEFAULT_SETTINGS, squadBlockedIds);
+    assert.equal(tradRes.success, true);
+    for (const p of tradRes.squad) {
+      assert.ok(p && !allForbidden.has(p.id), `Traditional SBC must NOT use Squad player ${p?.id}`);
+    }
+
+    // Single-slot replacement must also exclude all squad players
+    const repls = findTraditionalSlotReplacements(
+      tradCh,
+      tradRes.squad,
+      0,
+      inv,
+      lockManager,
+      DEFAULT_SETTINGS,
+      squadBlockedIds,
+      { limit: 200 }
+    );
+    assert.equal(
+      repls.some((r) => allForbidden.has(r.player.id)),
+      false,
+      'Single-slot replacement must NEVER offer a Squad player'
+    );
+
+    // Streamlined solver must also exclude all squad players
+    const streamCh = (await mockBridge.selectChallenge('streamlined-potm')) as StreamlinedSBCChallenge;
+    const streamRes = solveStreamlinedSBC(streamCh, inv, lockManager, DEFAULT_SETTINGS, squadBlockedIds);
+    assert.equal(streamRes.success, true);
+    assert.equal(
+      streamRes.selectedItems.some((p) => allForbidden.has(p.id)),
+      false,
+      'Streamlined SBC must NEVER pick a Squad player'
+    );
+
+    // Template execution must also exclude all squad players
+    const tplRes = applyTemplate(
+      PRESET_TEMPLATES[0],
+      tradCh,
+      inv,
+      lockManager,
+      DEFAULT_SETTINGS,
+      squadBlockedIds
+    );
+    const tplPicked =
+      'squad' in tplRes
+        ? tplRes.squad.filter((p): p is NonNullable<typeof p> => Boolean(p))
+        : tplRes.selectedItems;
+    assert.equal(
+      tplPicked.some((p) => allForbidden.has(p.id)),
+      false,
+      'Template execution must NEVER pick a Squad player'
+    );
+  } finally {
+    for (const k of savedKeys) {
+      const val = backup.get(k);
+      if (val === undefined) delete g[k];
+      else g[k] = val;
+    }
+  }
+});
+
+
 
 
 

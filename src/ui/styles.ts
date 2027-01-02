@@ -1,5 +1,5 @@
 export const PLUGIN_CSS = `
-/* ─── FC 27 Companion Enhancer — Unified Native EA FC 27 Design System (v2.2.3) ─── */
+/* ─── FC 27 Companion Enhancer — Unified Native EA FC 27 Design System (v2.2.4) ─── */
 :root {
   --fc-bg-0: #13161c;
   --fc-bg-1: #1c2028;

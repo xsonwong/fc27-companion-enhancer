@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FC 27 Companion Enhancer (SBC 一鍵填陣 / fut.to 卡面增強)
 // @namespace    https://github.com/xsonwong/fc27-companion-enhancer
-// @version      2.2.3
+// @version      2.2.4
 // @description  EA SPORTS FC 27 Web App / Companion 插件：支援傳統 11 人及 FC 27 Streamlined 分數制一鍵 SBC、SBC 性價比「值唔值得做」評級與 FUT.GG/FUTBIN 快速查評、條件模板、卡面價格/Meta 徽章、Holographic/主力防呆鎖定、Fodder 庫存分析及重複卡整理。
 // @author       FC 27 Community
 // @license      MIT
@@ -807,6 +807,7 @@
     const rawLoans = typeof raw?.loans === "number" ? raw.loans : -1;
     const loans = rawLoans >= 0 ? rawLoans : isLimitedUse || isLoanedFlag ? 1 : -1;
     const isAcademy = safeCall(raw, "isEnrolledInAcademy") === true;
+    const inSquad = !isStorage && !isUnassigned && !isTransferList && (safeCall(raw, "isInSquad") === true || raw?.inSquad === true || raw?.isInSquad === true || typeof raw?.squadId === "number" && raw.squadId > 0 || Array.isArray(raw?.squads) && raw.squads.length > 0);
     const isFirstOwner = Number(raw?.owners) === 1;
     const concept = Boolean(raw?.concept);
     const holographic = detectHolographic(raw);
@@ -870,6 +871,7 @@
       boughtFor,
       owners,
       playStylePlusNames: playStylePlusNames.length > 0 ? playStylePlusNames : void 0,
+      inSquad: inSquad || void 0,
       isAcademy,
       concept,
       loans,
@@ -1072,6 +1074,297 @@
       }
     });
   }
+  var SQUAD_CACHE_TTL_MS = 10 * 60 * 1e3;
+  function isClubSquadUrl(urlRaw) {
+    const url = String(urlRaw || "");
+    if (!url || /(?:^|\/)(?:sbs|sbc)(?:\/|\?|$)/i.test(url)) {
+      return { matched: false };
+    }
+    if (/(?:^|\/)squad\/list(?:\?|$)/i.test(url)) {
+      return { matched: true, isList: true };
+    }
+    if (/(?:^|\/)squad\/active(?:\?|$)/i.test(url)) {
+      return { matched: true, squadId: "active" };
+    }
+    const idMatch = url.match(/(?:^|\/)squad\/(\d+)(?:\?|$)/i);
+    if (idMatch) {
+      return { matched: true, squadId: idMatch[1] };
+    }
+    return { matched: false };
+  }
+  function isLikelySBCSquadObj(sq) {
+    if (!sq || typeof sq !== "object") return false;
+    if (sq.isSBC === true || sq._isSBC === true) return true;
+    const typ = String(sq.type ?? sq.squadType ?? sq._type ?? "").toLowerCase();
+    if (typ.includes("sbc") || typ.includes("sbs") || typ.includes("draft")) return true;
+    const clsName = String(sq.className ?? sq.constructor?.name ?? "");
+    if (/SBC|Draft/i.test(clsName)) return true;
+    return false;
+  }
+  function extractPlayerIdsFromSquadObj(squad, outIds) {
+    if (!squad || typeof squad !== "object" || isLikelySBCSquadObj(squad)) return 0;
+    const before = outIds.size;
+    const slotArrays = [];
+    const pushArr = (v) => {
+      if (Array.isArray(v) && v.length > 0) slotArrays.push(v);
+    };
+    pushArr(safeCall(squad, "getAllPlayers"));
+    pushArr(safeCall(squad, "getPlayers"));
+    pushArr(safeCall(squad, "getFieldAndSubPlayers"));
+    pushArr(safeCall(squad, "getFieldPlayers"));
+    pushArr(safeCall(squad, "getSubs"));
+    pushArr(safeCall(squad, "getSubPlayers"));
+    pushArr(safeCall(squad, "getBench"));
+    pushArr(safeCall(squad, "getReserves"));
+    pushArr(safeCall(squad, "getReservePlayers"));
+    pushArr(squad.players);
+    pushArr(squad._players);
+    pushArr(squad.subs);
+    pushArr(squad._subs);
+    pushArr(squad.bench);
+    pushArr(squad._bench);
+    pushArr(squad.reserves);
+    pushArr(squad._reserves);
+    pushArr(squad.slots);
+    pushArr(squad._slots);
+    for (const arr of slotArrays) {
+      for (const slot of arr) {
+        if (!slot || typeof slot !== "object") continue;
+        const item = safeCall(slot, "getItem") ?? slot.item ?? slot._item ?? slot.itemData ?? slot;
+        if (!item || typeof item !== "object") continue;
+        if (item.isBrick === true || item.concept === true || safeCall(item, "isConcept") === true) {
+          continue;
+        }
+        if (item.itemType === "manager" || item.type === "manager" || safeCall(item, "isManager") === true || typeof item.isPlayer === "function" && safeCall(item, "isPlayer") === false) {
+          continue;
+        }
+        const id = Number(
+          item.id ?? item._id ?? safeCall(item, "getId") ?? slot.itemId ?? slot._itemId ?? 0
+        );
+        if (Number.isFinite(id) && id > 0) {
+          outIds.add(id);
+        }
+      }
+    }
+    return outIds.size - before;
+  }
+  function getCapturedSquadStore(pw) {
+    if (!(pw.__FC27E_CAPTURED_SQUADS__ instanceof Map)) {
+      pw.__FC27E_CAPTURED_SQUADS__ = /* @__PURE__ */ new Map();
+    }
+    if (!(pw.__FC27E_KNOWN_SQUAD_IDS__ instanceof Set)) {
+      pw.__FC27E_KNOWN_SQUAD_IDS__ = /* @__PURE__ */ new Set();
+    }
+    return {
+      bySquadId: pw.__FC27E_CAPTURED_SQUADS__,
+      knownIds: pw.__FC27E_KNOWN_SQUAD_IDS__
+    };
+  }
+  function captureSquadsFromPayload(pw, rawPayload, opts) {
+    let payload = rawPayload;
+    if (typeof payload === "string") {
+      const trimmed = payload.trim();
+      if (!trimmed || trimmed[0] !== "{" && trimmed[0] !== "[") return 0;
+      try {
+        payload = JSON.parse(trimmed);
+      } catch {
+        return 0;
+      }
+    }
+    if (!payload || typeof payload !== "object") return 0;
+    const store = getCapturedSquadStore(pw);
+    const squadEntries = [];
+    if (Array.isArray(payload)) {
+      squadEntries.push(...payload);
+    } else if (Array.isArray(payload.squad)) {
+      squadEntries.push(...payload.squad);
+    } else if (Array.isArray(payload.squads)) {
+      squadEntries.push(...payload.squads);
+    } else if (payload.squad && typeof payload.squad === "object") {
+      squadEntries.push(payload.squad);
+    } else if (Array.isArray(payload.players) || Array.isArray(payload._players) || typeof payload.getPlayers === "function" || typeof payload.getAllPlayers === "function" || Number(payload.id) > 0 && typeof payload.squadName === "string") {
+      squadEntries.push(payload);
+    }
+    let totalIdsCaptured = 0;
+    const seenKeys = /* @__PURE__ */ new Set();
+    for (const sq of squadEntries) {
+      if (!sq || typeof sq !== "object" || isLikelySBCSquadObj(sq)) continue;
+      const rawId = Number(sq.id ?? sq.squadId ?? opts?.explicitSquadId ?? 0);
+      const key = Number.isFinite(rawId) && rawId > 0 ? String(rawId) : opts?.explicitSquadId || (typeof sq.squadName === "string" && sq.squadName ? `name:${sq.squadName}` : "");
+      if (!key) continue;
+      if (Number.isFinite(rawId) && rawId > 0) {
+        store.knownIds.add(rawId);
+      }
+      seenKeys.add(key);
+      const extracted = /* @__PURE__ */ new Set();
+      extractPlayerIdsFromSquadObj(sq, extracted);
+      const hasPlayerArrays = Array.isArray(sq.players) || Array.isArray(sq._players) || Array.isArray(sq.subs) || Array.isArray(sq.reserves) || typeof sq.getAllPlayers === "function" || typeof sq.getPlayers === "function";
+      if (extracted.size > 0 || hasPlayerArrays && opts?.markDirty) {
+        store.bySquadId.set(key, extracted);
+        totalIdsCaptured += extracted.size;
+      }
+    }
+    if (opts?.pruneMissing && seenKeys.size > 0) {
+      for (const existingKey of Array.from(store.bySquadId.keys())) {
+        if (existingKey !== "active" && !seenKeys.has(existingKey)) {
+          store.bySquadId.delete(existingKey);
+        }
+      }
+    }
+    if (opts?.markDirty) {
+      pw.__FC27E_SQUADS_DIRTY_AT__ = Date.now();
+    }
+    return totalIdsCaptured;
+  }
+  function isSquadLikeEntity(obj) {
+    if (!obj || typeof obj !== "object" || isLikelySBCSquadObj(obj)) return false;
+    return typeof obj.getAllPlayers === "function" || typeof obj.getPlayers === "function" || typeof obj.getFieldPlayers === "function" || Array.isArray(obj.players) || Array.isArray(obj._players) || Number(obj.id ?? obj.squadId ?? 0) > 0 && (typeof obj.squadName === "string" || typeof obj.formation === "string");
+  }
+  function collectSquadEntitiesFromContainer(container, outSquads, visited, depth = 0) {
+    if (!container || typeof container !== "object" || depth > 3 || visited.has(container)) return;
+    visited.add(container);
+    if (isSquadLikeEntity(container)) {
+      outSquads.add(container);
+      return;
+    }
+    if (Array.isArray(container)) {
+      for (const item of container) {
+        collectSquadEntitiesFromContainer(item, outSquads, visited, depth + 1);
+      }
+      return;
+    }
+    if (container instanceof Map || container instanceof Set) {
+      container.forEach((v) => {
+        collectSquadEntitiesFromContainer(v, outSquads, visited, depth + 1);
+      });
+      return;
+    }
+    if (typeof container.values === "function") {
+      try {
+        const vals = container.values();
+        if (Array.isArray(vals)) {
+          for (const v of vals) collectSquadEntitiesFromContainer(v, outSquads, visited, depth + 1);
+        } else if (vals && typeof vals[Symbol.iterator] === "function") {
+          for (const v of vals) collectSquadEntitiesFromContainer(v, outSquads, visited, depth + 1);
+        }
+      } catch {
+      }
+    } else if (typeof container.forEach === "function") {
+      try {
+        container.forEach((v) => {
+          collectSquadEntitiesFromContainer(v, outSquads, visited, depth + 1);
+        });
+      } catch {
+      }
+    }
+    for (const prop of ["_collection", "_map", "items", "squads", "_squads"]) {
+      const child = container[prop];
+      if (child && typeof child === "object") {
+        collectSquadEntitiesFromContainer(child, outSquads, visited, depth + 1);
+      }
+    }
+    if (Object.getPrototypeOf(container) === Object.prototype) {
+      const vals = Object.values(container);
+      if (vals.length <= 64) {
+        for (const v of vals) {
+          if (v && typeof v === "object") {
+            collectSquadEntitiesFromContainer(v, outSquads, visited, depth + 1);
+          }
+        }
+      }
+    }
+  }
+  function collectSquadPlayerIdsFromMemory(pw) {
+    const ids = /* @__PURE__ */ new Set();
+    const squads = /* @__PURE__ */ new Set();
+    const visited = /* @__PURE__ */ new Set();
+    const store = getCapturedSquadStore(pw);
+    const knownSquadIds = new Set(store.knownIds);
+    const persona = safeCall(safeCall(pw.services?.User, "getUser"), "getSelectedPersona");
+    const personaId = Number(persona?.id ?? persona?._id ?? 0);
+    const svcSquad = pw.services?.Squad;
+    const repoSquad = pw.repositories?.Squad;
+    let activeSquadId = null;
+    const rawActiveRef = svcSquad?.activeSquad ?? svcSquad?._activeSquad ?? safeCall(svcSquad, "getActiveSquad") ?? safeCall(repoSquad, "getActiveSquad");
+    if (typeof rawActiveRef === "number" && rawActiveRef > 0) {
+      activeSquadId = rawActiveRef;
+    } else if (typeof rawActiveRef === "string" && /^\d+$/.test(rawActiveRef)) {
+      activeSquadId = Number(rawActiveRef);
+    } else if (rawActiveRef && typeof rawActiveRef === "object") {
+      const aid = Number(rawActiveRef.id ?? rawActiveRef.squadId ?? 0);
+      if (aid > 0) activeSquadId = aid;
+    }
+    if (activeSquadId) knownSquadIds.add(activeSquadId);
+    const roots = [
+      safeCall(repoSquad, "getSquads"),
+      safeCall(repoSquad, "getAll"),
+      safeCall(repoSquad, "getActiveSquad"),
+      persona ? safeCall(repoSquad?.squads, "get", persona) : null,
+      personaId > 0 ? safeCall(repoSquad?.squads, "get", personaId) : null,
+      personaId > 0 ? safeCall(repoSquad?.squads, "get", String(personaId)) : null,
+      persona ? safeCall(repoSquad, "get", persona) : null,
+      personaId > 0 ? safeCall(repoSquad, "get", personaId) : null,
+      repoSquad?.squads,
+      repoSquad?._squads,
+      repoSquad?.activeSquad,
+      repoSquad?._activeSquad,
+      safeCall(svcSquad, "getSquads"),
+      safeCall(svcSquad, "getActiveSquad"),
+      svcSquad?.activeSquad,
+      svcSquad?._activeSquad,
+      svcSquad?.squads,
+      svcSquad?._squads,
+      safeCall(persona, "getActiveSquad"),
+      persona?.activeSquad,
+      persona?.squads
+    ];
+    for (const r of roots) {
+      if (r && typeof r === "object") {
+        collectSquadEntitiesFromContainer(r, squads, visited, 0);
+      }
+    }
+    const loadedSquadIds = /* @__PURE__ */ new Set();
+    let loadedSquadCount = 0;
+    for (const sq of squads) {
+      const sqId = Number(sq?.id ?? sq?.squadId ?? 0);
+      if (Number.isFinite(sqId) && sqId > 0) {
+        knownSquadIds.add(sqId);
+      }
+      const localIds = /* @__PURE__ */ new Set();
+      extractPlayerIdsFromSquadObj(sq, localIds);
+      if (localIds.size > 0) {
+        loadedSquadCount += 1;
+        if (sqId > 0) {
+          loadedSquadIds.add(sqId);
+          store.bySquadId.set(String(sqId), localIds);
+        }
+        localIds.forEach((id) => ids.add(id));
+      }
+    }
+    store.bySquadId.forEach((set, key) => {
+      const numId = Number(key);
+      if (Number.isFinite(numId) && numId > 0) {
+        knownSquadIds.add(numId);
+      }
+      if (set.size > 0) {
+        if (Number.isFinite(numId) && numId > 0) {
+          if (!loadedSquadIds.has(numId)) loadedSquadCount += 1;
+          loadedSquadIds.add(numId);
+        }
+        set.forEach((id) => ids.add(id));
+      }
+    });
+    const unloadedSquadIds = [];
+    if (activeSquadId && !loadedSquadIds.has(activeSquadId)) {
+      unloadedSquadIds.push(activeSquadId);
+    }
+    knownSquadIds.forEach((sqId) => {
+      if (sqId > 0 && !loadedSquadIds.has(sqId) && sqId !== activeSquadId) {
+        unloadedSquadIds.push(sqId);
+      }
+    });
+    return { ids, knownSquadIds, unloadedSquadIds, activeSquadId, loadedSquadCount };
+  }
   var RealEABridge = class {
     constructor() {
       __publicField(this, "isMock", false);
@@ -1079,6 +1372,8 @@
       __publicField(this, "storageCache", null);
       __publicField(this, "unassignedCache", null);
       __publicField(this, "transferCache", null);
+      __publicField(this, "squadIdsCache", null);
+      __publicField(this, "inFlightSquadIds", null);
       __publicField(this, "lastUnassignedNonPlayerRaws", []);
       __publicField(this, "consumedItemIds", /* @__PURE__ */ new Set());
       __publicField(this, "cacheGeneration", 0);
@@ -1146,6 +1441,8 @@
       if (all || target?.has("club")) {
         this.clubGen += 1;
         this.clubCache = null;
+        this.squadIdsCache = null;
+        this.inFlightSquadIds = null;
       }
       if (all || target?.has("storage")) {
         this.storageGen += 1;
@@ -1689,18 +1986,93 @@
       }
     }
     async getActiveSquadPlayerIds() {
-      const ids = /* @__PURE__ */ new Set();
       const pw = getPageWindow();
-      try {
-        const persona = pw.services?.User?.getUser?.()?.getSelectedPersona?.();
-        const activeSquad = pw.repositories?.Squad?.squads?.get?.(persona)?.get?.(pw.services?.Squad?.activeSquad);
-        activeSquad?.getPlayers?.()?.forEach((slot) => {
-          const id = Number(slot?.item?.id ?? slot?._item?.id ?? 0);
-          if (id > 0) ids.add(id);
-        });
-      } catch {
+      const now = Date.now();
+      const dirtyAt = Number(pw.__FC27E_SQUADS_DIRTY_AT__ || 0);
+      const mergeClubInSquadFlags = (target) => {
+        if (this.clubCache?.items) {
+          for (const it of this.clubCache.items) {
+            if (it.inSquad && !it.isStorage && !it.isUnassigned && !this.consumedItemIds.has(it.id)) {
+              target.add(it.id);
+            }
+          }
+        }
+      };
+      if (this.squadIdsCache && this.squadIdsCache.complete && now - this.squadIdsCache.fetchedAt < SQUAD_CACHE_TTL_MS && dirtyAt <= this.squadIdsCache.fetchedAt) {
+        const snap = collectSquadPlayerIdsFromMemory(pw);
+        const merged = new Set(this.squadIdsCache.ids);
+        snap.ids.forEach((id) => merged.add(id));
+        mergeClubInSquadFlags(merged);
+        if (snap.unloadedSquadIds.length === 0) {
+          return merged;
+        }
       }
-      return ids;
+      if (this.inFlightSquadIds) {
+        return new Set(await this.inFlightSquadIds);
+      }
+      const fetchPromise = (async () => {
+        try {
+          let snap = collectSquadPlayerIdsFromMemory(pw);
+          const svcSquad = pw.services?.Squad;
+          const needSquadList = typeof svcSquad?.requestSquads === "function" && (snap.knownSquadIds.size === 0 || !this.squadIdsCache || dirtyAt > this.squadIdsCache.fetchedAt);
+          if (needSquadList) {
+            try {
+              const listRes = await observeAsPromise(svcSquad.requestSquads(), 8e3);
+              const rawList = listRes?.response ?? listRes?.data ?? listRes;
+              captureSquadsFromPayload(pw, rawList, { pruneMissing: true });
+              snap = collectSquadPlayerIdsFromMemory(pw);
+            } catch {
+            }
+          }
+          if (snap.unloadedSquadIds.length > 0 && typeof svcSquad?.requestSquad === "function") {
+            const toFetch = snap.unloadedSquadIds.slice(0, 6);
+            for (let i = 0; i < toFetch.length; i++) {
+              const sqId = toFetch[i];
+              if (i > 0) {
+                await new Promise((r) => setTimeout(r, 100));
+              }
+              try {
+                const sqRes = await observeAsPromise(svcSquad.requestSquad(sqId), 6e3);
+                const rawSq = sqRes?.response ?? sqRes?.data ?? sqRes;
+                captureSquadsFromPayload(pw, rawSq, { explicitSquadId: String(sqId) });
+              } catch {
+              }
+            }
+            snap = collectSquadPlayerIdsFromMemory(pw);
+          }
+          if (snap.ids.size === 0 && typeof svcSquad?.requestActiveSquad === "function") {
+            try {
+              const actRes = await observeAsPromise(svcSquad.requestActiveSquad(), 6e3);
+              const rawAct = actRes?.response ?? actRes?.data ?? actRes;
+              captureSquadsFromPayload(pw, rawAct, { explicitSquadId: "active" });
+              snap = collectSquadPlayerIdsFromMemory(pw);
+            } catch {
+            }
+          }
+          const result = new Set(snap.ids);
+          mergeClubInSquadFlags(result);
+          if (result.size > 0 || snap.knownSquadIds.size > 0 || snap.loadedSquadCount > 0) {
+            this.squadIdsCache = {
+              ids: new Set(result),
+              fetchedAt: Date.now(),
+              complete: snap.unloadedSquadIds.length === 0 || result.size > 0
+            };
+          }
+          return result;
+        } catch {
+          const fallback = collectSquadPlayerIdsFromMemory(pw).ids;
+          mergeClubInSquadFlags(fallback);
+          return fallback;
+        }
+      })();
+      this.inFlightSquadIds = fetchPromise;
+      try {
+        return new Set(await fetchPromise);
+      } finally {
+        if (this.inFlightSquadIds === fetchPromise) {
+          this.inFlightSquadIds = null;
+        }
+      }
     }
     async getStorageCapacity() {
       const storage = await this.getStoragePlayers();
@@ -4497,6 +4869,47 @@
         }
       );
     }
+    const squadTargets = [pw.UTSquadService?.prototype, pw.services?.Squad].filter(Boolean);
+    for (const target of squadTargets) {
+      for (const method of ["requestSquads", "requestSquad", "requestActiveSquad"]) {
+        hookOnce(target, method, (orig) => function(...args) {
+          const obs = orig.apply(this, args);
+          if (obs && typeof obs.observe === "function") {
+            obs.observe(this, (_sender, response) => {
+              try {
+                const raw = response?.response ?? response?.data ?? response;
+                const explicitId = method === "requestSquad" && Number(args[0]) > 0 ? String(args[0]) : method === "requestActiveSquad" ? "active" : void 0;
+                captureSquadsFromPayload(pw, raw, {
+                  explicitSquadId: explicitId,
+                  pruneMissing: method === "requestSquads"
+                });
+              } catch {
+              }
+            });
+          }
+          return obs;
+        });
+      }
+      for (const method of ["saveSquad", "setActiveSquad", "deleteSquad"]) {
+        hookOnce(target, method, (orig) => function(...args) {
+          try {
+            if (method === "deleteSquad") {
+              const delId = Number(args[0]?.id ?? args[0] ?? 0);
+              if (delId > 0) {
+                const store = getCapturedSquadStore(pw);
+                store.bySquadId.delete(String(delId));
+                store.knownIds.delete(delId);
+              }
+              pw.__FC27E_SQUADS_DIRTY_AT__ = Date.now();
+            } else {
+              captureSquadsFromPayload(pw, args[0], { markDirty: true });
+            }
+          } catch {
+          }
+          return orig.apply(this, args);
+        });
+      }
+    }
     const capturePreSubmitIdsForHttp = (methodRaw, urlRaw, reqBody) => {
       try {
         const sbcMatch = matchSBCSubmitUrl(methodRaw, urlRaw);
@@ -4516,7 +4929,34 @@
     const handleObservedHttpSuccess = (methodRaw, urlRaw, reqBody, resText, preSubmitIds = []) => {
       const method = String(methodRaw || "GET").toUpperCase();
       const url = String(urlRaw || "");
-      if (!url || method === "GET" || method === "HEAD" || method === "OPTIONS") return;
+      if (!url || method === "HEAD" || method === "OPTIONS") return;
+      const clubSquadMatch = isClubSquadUrl(url);
+      if (clubSquadMatch.matched) {
+        if (method === "DELETE" && clubSquadMatch.squadId) {
+          const store = getCapturedSquadStore(pw);
+          store.bySquadId.delete(clubSquadMatch.squadId);
+          const numId = Number(clubSquadMatch.squadId);
+          if (Number.isFinite(numId) && numId > 0) store.knownIds.delete(numId);
+          pw.__FC27E_SQUADS_DIRTY_AT__ = Date.now();
+          return;
+        }
+        const isMutation = method === "PUT" || method === "POST";
+        if (resText) {
+          captureSquadsFromPayload(pw, resText, {
+            explicitSquadId: clubSquadMatch.squadId,
+            pruneMissing: Boolean(clubSquadMatch.isList),
+            markDirty: isMutation
+          });
+        }
+        if (isMutation && reqBody) {
+          captureSquadsFromPayload(pw, reqBody, {
+            explicitSquadId: clubSquadMatch.squadId,
+            markDirty: true
+          });
+        }
+        return;
+      }
+      if (method === "GET") return;
       const squadSaveMatch = url.match(/(?:^|\/)(?:sbs|sbc)\/challenge\/(\d+)\/squad(?:$|\?)/i);
       if (squadSaveMatch && (method === "PUT" || method === "POST")) {
         const savedIds = extractItemIdsFromPayload(reqBody);
@@ -4579,14 +5019,17 @@
         const method = this.__fc27eMethod;
         const url = this.__fc27eUrl;
         const reqBody = body;
+        const upperMethod = String(method || "GET").toUpperCase();
+        const shouldObserve = upperMethod !== "GET" || isClubSquadUrl(url).matched;
         const preSubmitIds = capturePreSubmitIdsForHttp(method, url, reqBody);
-        if (typeof this.addEventListener === "function" && url) {
+        if (shouldObserve && typeof this.addEventListener === "function" && url) {
           this.addEventListener(
             "load",
             () => {
               try {
                 if (this.status >= 200 && this.status < 300) {
-                  const resText = typeof this.responseText === "string" ? this.responseText : void 0;
+                  const canReadText = !this.responseType || this.responseType === "text";
+                  const resText = canReadText && typeof this.responseText === "string" ? this.responseText : void 0;
                   handleObservedHttpSuccess(method, url, reqBody, resText, preSubmitIds);
                 }
               } catch {
@@ -4609,9 +5052,10 @@
         const url = typeof input === "string" ? input : typeof input?.url === "string" ? input.url : String(input ?? "");
         const method = String(init?.method ?? input?.method ?? "GET").toUpperCase();
         const reqBody = init?.body;
+        const shouldObserve = method !== "GET" || isClubSquadUrl(url).matched;
         const preSubmitIds = capturePreSubmitIdsForHttp(method, url, reqBody);
         const promise = origFetch(input, init);
-        if (promise && typeof promise.then === "function" && method !== "GET") {
+        if (promise && typeof promise.then === "function" && shouldObserve) {
           promise.then(
             (resp) => {
               try {
@@ -6778,8 +7222,8 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
     if (item.isTransferList) return "\u8F49\u6703\u540D\u55AE\u7403\u54E1\uFF08\u4E0D\u53EF\u76F4\u63A5\u586B\u5165 SBC\uFF0C\u8ACB\u5148\u7528\u7403\u6703\u540C\u5361\u63D0\u4EA4\u5F8C\u518D\u9001\u8FD4\u7403\u6703\uFF09";
     if (lockManager.isLocked(item)) return "\u5DF2\u624B\u52D5\u9396\u5B9A";
     const isUntradeableDup = !item.isTradeable && (item.isDuplicate || item.isStorage || item.isUnassigned);
-    if (settings.protectActiveSquad && activeSquadIds.has(item.id)) {
-      return "\u73FE\u5F79\u4E3B\u529B\u9663\u5BB9";
+    if (settings.protectActiveSquad && !item.isStorage && !item.isUnassigned && (activeSquadIds.has(item.id) || item.inSquad === true)) {
+      return "\u9663\u5BB9\u4E2D\u7403\u54E1 (Squad \u4FDD\u8B77)";
     }
     if (settings.protectHolographic && item.holographic !== "none") {
       if (!(isUntradeableDup && settings.allowDuplicateSpecial)) {
@@ -9963,7 +10407,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
   }
 
   // src/types.ts
-  var PLUGIN_VERSION = "2.2.3";
+  var PLUGIN_VERSION = "2.2.4";
   var REPO_HOMEPAGE_URL = "https://github.com/xsonwong/fc27-companion-enhancer";
   var USERSCRIPT_DOWNLOAD_URL = "https://raw.githubusercontent.com/xsonwong/fc27-companion-enhancer/main/dist/fc27-companion-enhancer.user.js";
   var DEFAULT_SETTINGS = {
@@ -13041,6 +13485,14 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
         moved = false;
       });
     }
+    mergeInSquadFlags(target, items) {
+      if (!items) return;
+      for (const it of items) {
+        if (it.inSquad && !it.isStorage && !it.isUnassigned) {
+          target.add(it.id);
+        }
+      }
+    }
     async handleSolveCurrent(streamMode = "complete") {
       if (this.busy) {
         this.showToast("\u6B63\u5728\u8B80\u53D6\u6216\u6C42\u89E3\u4E2D\uFF0C\u8ACB\u7A0D\u5019...", "info");
@@ -13067,6 +13519,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
         let { inventory, retriedColdEmpty } = await this.fetchSolveReadyInventory(
           this.handleInventoryProgress
         );
+        this.mergeInSquadFlags(activeIds, inventory);
         const usedWarmCache = isCoreWarm && !retriedColdEmpty;
         this.solvedChallengeId = challenge.id;
         this.lastSolveActiveIds = new Set(activeIds);
@@ -13524,13 +13977,12 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
       const oldPlayer = this.lastTradResult.squad[slotIndex];
       if (!oldPlayer) return false;
       if (this.lastSolvePool.length === 0) {
-        const [inv, activeIds] = await Promise.all([
-          this.fetchEnrichedInventory(this.handleInventoryProgress),
-          this.deps.bridge.getActiveSquadPlayerIds()
-        ]);
+        const inv = await this.fetchEnrichedInventory(this.handleInventoryProgress);
         this.lastSolvePool = inv.slice();
-        this.lastSolveActiveIds = new Set(activeIds);
       }
+      const activeIds = await this.deps.bridge.getActiveSquadPlayerIds();
+      this.mergeInSquadFlags(activeIds, this.lastSolvePool);
+      this.lastSolveActiveIds = new Set(activeIds);
       const history = this.slotSwapHistory.get(slotIndex) ?? /* @__PURE__ */ new Set();
       const candidates = findTraditionalSlotReplacements(
         challenge,
@@ -13620,13 +14072,12 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
       const oldPlayer = this.lastTradResult.squad[slotIndex];
       if (!oldPlayer) return false;
       if (this.lastSolvePool.length === 0) {
-        const [inv, activeIds] = await Promise.all([
-          this.fetchEnrichedInventory(this.handleInventoryProgress),
-          this.deps.bridge.getActiveSquadPlayerIds()
-        ]);
+        const inv = await this.fetchEnrichedInventory(this.handleInventoryProgress);
         this.lastSolvePool = inv.slice();
-        this.lastSolveActiveIds = new Set(activeIds);
       }
+      const activeIds = await this.deps.bridge.getActiveSquadPlayerIds();
+      this.mergeInSquadFlags(activeIds, this.lastSolvePool);
+      this.lastSolveActiveIds = new Set(activeIds);
       this.excludedSwapIds.add(oldPlayer.id);
       const { filter, effectiveSettings, costStrategy } = getTraditionalPlanPolicy(
         this.selectedPlanId,
@@ -13697,13 +14148,12 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
       const oldItem = this.lastStreamResult.selectedItems[itemIndex];
       if (!oldItem) return false;
       if (this.lastSolvePool.length === 0) {
-        const [inv, activeIds] = await Promise.all([
-          this.fetchEnrichedInventory(this.handleInventoryProgress),
-          this.deps.bridge.getActiveSquadPlayerIds()
-        ]);
+        const inv = await this.fetchEnrichedInventory(this.handleInventoryProgress);
         this.lastSolvePool = inv.slice();
-        this.lastSolveActiveIds = new Set(activeIds);
       }
+      const activeIds = await this.deps.bridge.getActiveSquadPlayerIds();
+      this.mergeInSquadFlags(activeIds, this.lastSolvePool);
+      this.lastSolveActiveIds = new Set(activeIds);
       const history = this.slotSwapHistory.get(itemIndex) ?? /* @__PURE__ */ new Set();
       const candidates = findStreamlinedItemReplacements(
         challenge,
@@ -13846,6 +14296,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
       try {
         const activeIds = await this.deps.bridge.getActiveSquadPlayerIds();
         const { inventory } = await this.fetchSolveReadyInventory(this.handleInventoryProgress);
+        this.mergeInSquadFlags(activeIds, inventory);
         this.solvedChallengeId = challenge.id;
         this.lastSolveActiveIds = new Set(activeIds);
         this.selectedPlanId = this.deps.settings.defaultSbcPlan ?? "min_streamlined_cost";
@@ -14915,11 +15366,12 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
         this.getWarmOrFetchInventory(this.handleInventoryProgress),
         this.deps.bridge.getActiveSquadPlayerIds()
       ]);
+      this.mergeInSquadFlags(activeIds, inventory);
       const p = this.deps.settings.protection;
       body.innerHTML = `
       <div class="fc27e-card">
         <div class="fc27e-card-title"><span>\u9632\u5446\u4FDD\u8B77\u898F\u5247</span></div>
-        <label class="fc27e-toggle-row"><span>\u4FDD\u8B77\u73FE\u5F79\u4E3B\u529B\u9663\u5BB9</span><input type="checkbox" data-p="protectActiveSquad" ${p.protectActiveSquad ? "checked" : ""} /></label>
+        <label class="fc27e-toggle-row"><span>\u4FDD\u8B77\u6240\u6709\u9663\u5BB9 (Squad) \u7403\u54E1\uFF08\u4E3B\u529B\uFF0F\u5F8C\u5099\uFF0F\u9810\u5099 \xB7 \u5DF2\u5075\u6E2C ${activeIds.size} \u4EBA\uFF09</span><input type="checkbox" data-p="protectActiveSquad" ${p.protectActiveSquad ? "checked" : ""} /></label>
         <label class="fc27e-toggle-row"><span>\u4FDD\u8B77 FC 27 Holographic \u9583\u5361</span><input type="checkbox" data-p="protectHolographic" ${p.protectHolographic ? "checked" : ""} /></label>
         <label class="fc27e-toggle-row"><span>\u4FDD\u8B77 Evolution \u9032\u5316\u5361</span><input type="checkbox" data-p="protectEvo" ${p.protectEvo ? "checked" : ""} /></label>
         <label class="fc27e-toggle-row"><span>\u4FDD\u8B77 SBC / OBJ / SP \u734E\u52F5\u5361</span><input type="checkbox" data-p="protectRewardCards" ${p.protectRewardCards ? "checked" : ""} /></label>
@@ -15027,6 +15479,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
         this.getWarmOrFetchInventory(this.handleInventoryProgress),
         this.deps.bridge.getActiveSquadPlayerIds()
       ]);
+      this.mergeInSquadFlags(activeIds, inventory);
       const renderReport = () => {
         const mode = this.fodderRarityFilter;
         const report = analyzeFodderInventory(
@@ -15387,7 +15840,7 @@ EasySBC \u6700\u4F73\u89D2\u8272\uFF1A${meta.bestRole}` : "";
 
   // src/ui/styles.ts
   var PLUGIN_CSS = `
-/* \u2500\u2500\u2500 FC 27 Companion Enhancer \u2014 Unified Native EA FC 27 Design System (v2.2.3) \u2500\u2500\u2500 */
+/* \u2500\u2500\u2500 FC 27 Companion Enhancer \u2014 Unified Native EA FC 27 Design System (v2.2.4) \u2500\u2500\u2500 */
 :root {
   --fc-bg-0: #13161c;
   --fc-bg-1: #1c2028;

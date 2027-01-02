@@ -579,6 +579,15 @@ export function normalizeEAItem(
   const rawLoans = typeof raw?.loans === 'number' ? raw.loans : -1;
   const loans = rawLoans >= 0 ? rawLoans : isLimitedUse || isLoanedFlag ? 1 : -1;
   const isAcademy = safeCall(raw, 'isEnrolledInAcademy') === true;
+  const inSquad =
+    !isStorage &&
+    !isUnassigned &&
+    !isTransferList &&
+    (safeCall(raw, 'isInSquad') === true ||
+      raw?.inSquad === true ||
+      raw?.isInSquad === true ||
+      (typeof raw?.squadId === 'number' && raw.squadId > 0) ||
+      (Array.isArray(raw?.squads) && raw.squads.length > 0));
   const isFirstOwner = Number(raw?.owners) === 1;
   const concept = Boolean(raw?.concept);
 
@@ -687,6 +696,7 @@ export function normalizeEAItem(
     boughtFor,
     owners,
     playStylePlusNames: playStylePlusNames.length > 0 ? playStylePlusNames : undefined,
+    inSquad: inSquad || undefined,
     isAcademy,
     concept,
     loans,
@@ -967,12 +977,387 @@ function observeAsPromise<T = any>(observable: any, timeoutMs = 12_000): Promise
   });
 }
 
+const SQUAD_CACHE_TTL_MS = 10 * 60 * 1000;
+
+function isClubSquadUrl(urlRaw: unknown): { matched: boolean; squadId?: string; isList?: boolean } {
+  const url = String(urlRaw || '');
+  if (!url || /(?:^|\/)(?:sbs|sbc)(?:\/|\?|$)/i.test(url)) {
+    return { matched: false };
+  }
+  if (/(?:^|\/)squad\/list(?:\?|$)/i.test(url)) {
+    return { matched: true, isList: true };
+  }
+  if (/(?:^|\/)squad\/active(?:\?|$)/i.test(url)) {
+    return { matched: true, squadId: 'active' };
+  }
+  const idMatch = url.match(/(?:^|\/)squad\/(\d+)(?:\?|$)/i);
+  if (idMatch) {
+    return { matched: true, squadId: idMatch[1] };
+  }
+  return { matched: false };
+}
+
+function isLikelySBCSquadObj(sq: any): boolean {
+  if (!sq || typeof sq !== 'object') return false;
+  if (sq.isSBC === true || sq._isSBC === true) return true;
+  const typ = String(sq.type ?? sq.squadType ?? sq._type ?? '').toLowerCase();
+  if (typ.includes('sbc') || typ.includes('sbs') || typ.includes('draft')) return true;
+  const clsName = String(sq.className ?? sq.constructor?.name ?? '');
+  if (/SBC|Draft/i.test(clsName)) return true;
+  return false;
+}
+
+function extractPlayerIdsFromSquadObj(squad: any, outIds: Set<number>): number {
+  if (!squad || typeof squad !== 'object' || isLikelySBCSquadObj(squad)) return 0;
+  const before = outIds.size;
+  const slotArrays: any[] = [];
+  const pushArr = (v: any) => {
+    if (Array.isArray(v) && v.length > 0) slotArrays.push(v);
+  };
+  pushArr(safeCall(squad, 'getAllPlayers'));
+  pushArr(safeCall(squad, 'getPlayers'));
+  pushArr(safeCall(squad, 'getFieldAndSubPlayers'));
+  pushArr(safeCall(squad, 'getFieldPlayers'));
+  pushArr(safeCall(squad, 'getSubs'));
+  pushArr(safeCall(squad, 'getSubPlayers'));
+  pushArr(safeCall(squad, 'getBench'));
+  pushArr(safeCall(squad, 'getReserves'));
+  pushArr(safeCall(squad, 'getReservePlayers'));
+  pushArr(squad.players);
+  pushArr(squad._players);
+  pushArr(squad.subs);
+  pushArr(squad._subs);
+  pushArr(squad.bench);
+  pushArr(squad._bench);
+  pushArr(squad.reserves);
+  pushArr(squad._reserves);
+  pushArr(squad.slots);
+  pushArr(squad._slots);
+
+  for (const arr of slotArrays) {
+    for (const slot of arr) {
+      if (!slot || typeof slot !== 'object') continue;
+      const item = safeCall(slot, 'getItem') ?? slot.item ?? slot._item ?? slot.itemData ?? slot;
+      if (!item || typeof item !== 'object') continue;
+      if (item.isBrick === true || item.concept === true || safeCall(item, 'isConcept') === true) {
+        continue;
+      }
+      if (
+        item.itemType === 'manager' ||
+        item.type === 'manager' ||
+        safeCall(item, 'isManager') === true ||
+        (typeof item.isPlayer === 'function' && safeCall(item, 'isPlayer') === false)
+      ) {
+        continue;
+      }
+      const id = Number(
+        item.id ?? item._id ?? safeCall(item, 'getId') ?? slot.itemId ?? slot._itemId ?? 0
+      );
+      if (Number.isFinite(id) && id > 0) {
+        outIds.add(id);
+      }
+    }
+  }
+  return outIds.size - before;
+}
+
+function getCapturedSquadStore(pw: any): {
+  bySquadId: Map<string, Set<number>>;
+  knownIds: Set<number>;
+} {
+  if (!(pw.__FC27E_CAPTURED_SQUADS__ instanceof Map)) {
+    pw.__FC27E_CAPTURED_SQUADS__ = new Map<string, Set<number>>();
+  }
+  if (!(pw.__FC27E_KNOWN_SQUAD_IDS__ instanceof Set)) {
+    pw.__FC27E_KNOWN_SQUAD_IDS__ = new Set<number>();
+  }
+  return {
+    bySquadId: pw.__FC27E_CAPTURED_SQUADS__ as Map<string, Set<number>>,
+    knownIds: pw.__FC27E_KNOWN_SQUAD_IDS__ as Set<number>,
+  };
+}
+
+function captureSquadsFromPayload(
+  pw: any,
+  rawPayload: any,
+  opts?: { explicitSquadId?: string; pruneMissing?: boolean; markDirty?: boolean }
+): number {
+  let payload = rawPayload;
+  if (typeof payload === 'string') {
+    const trimmed = payload.trim();
+    if (!trimmed || (trimmed[0] !== '{' && trimmed[0] !== '[')) return 0;
+    try {
+      payload = JSON.parse(trimmed);
+    } catch {
+      return 0;
+    }
+  }
+  if (!payload || typeof payload !== 'object') return 0;
+
+  const store = getCapturedSquadStore(pw);
+  const squadEntries: any[] = [];
+  if (Array.isArray(payload)) {
+    squadEntries.push(...payload);
+  } else if (Array.isArray(payload.squad)) {
+    squadEntries.push(...payload.squad);
+  } else if (Array.isArray(payload.squads)) {
+    squadEntries.push(...payload.squads);
+  } else if (payload.squad && typeof payload.squad === 'object') {
+    squadEntries.push(payload.squad);
+  } else if (
+    Array.isArray(payload.players) ||
+    Array.isArray(payload._players) ||
+    typeof payload.getPlayers === 'function' ||
+    typeof payload.getAllPlayers === 'function' ||
+    (Number(payload.id) > 0 && typeof payload.squadName === 'string')
+  ) {
+    squadEntries.push(payload);
+  }
+
+  let totalIdsCaptured = 0;
+  const seenKeys = new Set<string>();
+  for (const sq of squadEntries) {
+    if (!sq || typeof sq !== 'object' || isLikelySBCSquadObj(sq)) continue;
+    const rawId = Number(sq.id ?? sq.squadId ?? opts?.explicitSquadId ?? 0);
+    const key =
+      Number.isFinite(rawId) && rawId > 0
+        ? String(rawId)
+        : opts?.explicitSquadId || (typeof sq.squadName === 'string' && sq.squadName ? `name:${sq.squadName}` : '');
+    if (!key) continue;
+    if (Number.isFinite(rawId) && rawId > 0) {
+      store.knownIds.add(rawId);
+    }
+    seenKeys.add(key);
+
+    const extracted = new Set<number>();
+    extractPlayerIdsFromSquadObj(sq, extracted);
+    const hasPlayerArrays =
+      Array.isArray(sq.players) ||
+      Array.isArray(sq._players) ||
+      Array.isArray(sq.subs) ||
+      Array.isArray(sq.reserves) ||
+      typeof sq.getAllPlayers === 'function' ||
+      typeof sq.getPlayers === 'function';
+    if (extracted.size > 0 || (hasPlayerArrays && opts?.markDirty)) {
+      store.bySquadId.set(key, extracted);
+      totalIdsCaptured += extracted.size;
+    }
+  }
+
+  if (opts?.pruneMissing && seenKeys.size > 0) {
+    for (const existingKey of Array.from(store.bySquadId.keys())) {
+      if (existingKey !== 'active' && !seenKeys.has(existingKey)) {
+        store.bySquadId.delete(existingKey);
+      }
+    }
+  }
+  if (opts?.markDirty) {
+    pw.__FC27E_SQUADS_DIRTY_AT__ = Date.now();
+  }
+  return totalIdsCaptured;
+}
+
+function isSquadLikeEntity(obj: any): boolean {
+  if (!obj || typeof obj !== 'object' || isLikelySBCSquadObj(obj)) return false;
+  return (
+    typeof obj.getAllPlayers === 'function' ||
+    typeof obj.getPlayers === 'function' ||
+    typeof obj.getFieldPlayers === 'function' ||
+    Array.isArray(obj.players) ||
+    Array.isArray(obj._players) ||
+    (Number(obj.id ?? obj.squadId ?? 0) > 0 &&
+      (typeof obj.squadName === 'string' || typeof obj.formation === 'string'))
+  );
+}
+
+function collectSquadEntitiesFromContainer(
+  container: any,
+  outSquads: Set<any>,
+  visited: Set<any>,
+  depth = 0
+): void {
+  if (!container || typeof container !== 'object' || depth > 3 || visited.has(container)) return;
+  visited.add(container);
+
+  if (isSquadLikeEntity(container)) {
+    outSquads.add(container);
+    return;
+  }
+
+  if (Array.isArray(container)) {
+    for (const item of container) {
+      collectSquadEntitiesFromContainer(item, outSquads, visited, depth + 1);
+    }
+    return;
+  }
+
+  if (container instanceof Map || container instanceof Set) {
+    container.forEach((v: any) => {
+      collectSquadEntitiesFromContainer(v, outSquads, visited, depth + 1);
+    });
+    return;
+  }
+
+  if (typeof container.values === 'function') {
+    try {
+      const vals = container.values();
+      if (Array.isArray(vals)) {
+        for (const v of vals) collectSquadEntitiesFromContainer(v, outSquads, visited, depth + 1);
+      } else if (vals && typeof vals[Symbol.iterator] === 'function') {
+        for (const v of vals) collectSquadEntitiesFromContainer(v, outSquads, visited, depth + 1);
+      }
+    } catch {
+      // ignore
+    }
+  } else if (typeof container.forEach === 'function') {
+    try {
+      container.forEach((v: any) => {
+        collectSquadEntitiesFromContainer(v, outSquads, visited, depth + 1);
+      });
+    } catch {
+      // ignore
+    }
+  }
+
+  for (const prop of ['_collection', '_map', 'items', 'squads', '_squads']) {
+    const child = container[prop];
+    if (child && typeof child === 'object') {
+      collectSquadEntitiesFromContainer(child, outSquads, visited, depth + 1);
+    }
+  }
+
+  // Plain object dictionary (e.g. { [squadId]: UTSquadEntity } or { [personaId]: Map })
+  if (Object.getPrototypeOf(container) === Object.prototype) {
+    const vals = Object.values(container);
+    if (vals.length <= 64) {
+      for (const v of vals) {
+        if (v && typeof v === 'object') {
+          collectSquadEntitiesFromContainer(v, outSquads, visited, depth + 1);
+        }
+      }
+    }
+  }
+}
+
+function collectSquadPlayerIdsFromMemory(pw: any): {
+  ids: Set<number>;
+  knownSquadIds: Set<number>;
+  unloadedSquadIds: number[];
+  activeSquadId: number | null;
+  loadedSquadCount: number;
+} {
+  const ids = new Set<number>();
+  const squads = new Set<any>();
+  const visited = new Set<any>();
+  const store = getCapturedSquadStore(pw);
+  const knownSquadIds = new Set<number>(store.knownIds);
+
+  const persona = safeCall(safeCall(pw.services?.User, 'getUser'), 'getSelectedPersona');
+  const personaId = Number(persona?.id ?? persona?._id ?? 0);
+  const svcSquad = pw.services?.Squad;
+  const repoSquad = pw.repositories?.Squad;
+
+  let activeSquadId: number | null = null;
+  const rawActiveRef =
+    svcSquad?.activeSquad ??
+    svcSquad?._activeSquad ??
+    safeCall(svcSquad, 'getActiveSquad') ??
+    safeCall(repoSquad, 'getActiveSquad');
+  if (typeof rawActiveRef === 'number' && rawActiveRef > 0) {
+    activeSquadId = rawActiveRef;
+  } else if (typeof rawActiveRef === 'string' && /^\d+$/.test(rawActiveRef)) {
+    activeSquadId = Number(rawActiveRef);
+  } else if (rawActiveRef && typeof rawActiveRef === 'object') {
+    const aid = Number(rawActiveRef.id ?? rawActiveRef.squadId ?? 0);
+    if (aid > 0) activeSquadId = aid;
+  }
+  if (activeSquadId) knownSquadIds.add(activeSquadId);
+
+  const roots = [
+    safeCall(repoSquad, 'getSquads'),
+    safeCall(repoSquad, 'getAll'),
+    safeCall(repoSquad, 'getActiveSquad'),
+    persona ? safeCall(repoSquad?.squads, 'get', persona) : null,
+    personaId > 0 ? safeCall(repoSquad?.squads, 'get', personaId) : null,
+    personaId > 0 ? safeCall(repoSquad?.squads, 'get', String(personaId)) : null,
+    persona ? safeCall(repoSquad, 'get', persona) : null,
+    personaId > 0 ? safeCall(repoSquad, 'get', personaId) : null,
+    repoSquad?.squads,
+    repoSquad?._squads,
+    repoSquad?.activeSquad,
+    repoSquad?._activeSquad,
+    safeCall(svcSquad, 'getSquads'),
+    safeCall(svcSquad, 'getActiveSquad'),
+    svcSquad?.activeSquad,
+    svcSquad?._activeSquad,
+    svcSquad?.squads,
+    svcSquad?._squads,
+    safeCall(persona, 'getActiveSquad'),
+    persona?.activeSquad,
+    persona?.squads,
+  ];
+  for (const r of roots) {
+    if (r && typeof r === 'object') {
+      collectSquadEntitiesFromContainer(r, squads, visited, 0);
+    }
+  }
+
+  const loadedSquadIds = new Set<number>();
+  let loadedSquadCount = 0;
+
+  for (const sq of squads) {
+    const sqId = Number(sq?.id ?? sq?.squadId ?? 0);
+    if (Number.isFinite(sqId) && sqId > 0) {
+      knownSquadIds.add(sqId);
+    }
+    const localIds = new Set<number>();
+    extractPlayerIdsFromSquadObj(sq, localIds);
+    if (localIds.size > 0) {
+      loadedSquadCount += 1;
+      if (sqId > 0) {
+        loadedSquadIds.add(sqId);
+        store.bySquadId.set(String(sqId), localIds);
+      }
+      localIds.forEach((id) => ids.add(id));
+    }
+  }
+
+  // Merge passively captured XHR/Fetch/service squad snapshots
+  store.bySquadId.forEach((set, key) => {
+    const numId = Number(key);
+    if (Number.isFinite(numId) && numId > 0) {
+      knownSquadIds.add(numId);
+    }
+    if (set.size > 0) {
+      if (Number.isFinite(numId) && numId > 0) {
+        if (!loadedSquadIds.has(numId)) loadedSquadCount += 1;
+        loadedSquadIds.add(numId);
+      }
+      set.forEach((id) => ids.add(id));
+    }
+  });
+
+  const unloadedSquadIds: number[] = [];
+  if (activeSquadId && !loadedSquadIds.has(activeSquadId)) {
+    unloadedSquadIds.push(activeSquadId);
+  }
+  knownSquadIds.forEach((sqId) => {
+    if (sqId > 0 && !loadedSquadIds.has(sqId) && sqId !== activeSquadId) {
+      unloadedSquadIds.push(sqId);
+    }
+  });
+
+  return { ids, knownSquadIds, unloadedSquadIds, activeSquadId, loadedSquadCount };
+}
+
 export class RealEABridge implements CompanionBridge {
   public readonly isMock = false;
   private clubCache: { items: NormalizedPlayerItem[]; fetchedAt: number } | null = null;
   private storageCache: { items: NormalizedPlayerItem[]; fetchedAt: number } | null = null;
   private unassignedCache: { items: NormalizedPlayerItem[]; fetchedAt: number } | null = null;
   private transferCache: { items: NormalizedPlayerItem[]; fetchedAt: number } | null = null;
+  private squadIdsCache: { ids: Set<number>; fetchedAt: number; complete: boolean } | null = null;
+  private inFlightSquadIds: Promise<Set<number>> | null = null;
   private lastUnassignedNonPlayerRaws: any[] = [];
   private consumedItemIds = new Set<number>();
   private cacheGeneration = 0;
@@ -1066,6 +1451,8 @@ export class RealEABridge implements CompanionBridge {
     if (all || target?.has('club')) {
       this.clubGen += 1;
       this.clubCache = null;
+      this.squadIdsCache = null;
+      this.inFlightSquadIds = null;
     }
     if (all || target?.has('storage')) {
       this.storageGen += 1;
@@ -1748,21 +2135,120 @@ export class RealEABridge implements CompanionBridge {
   }
 
   public async getActiveSquadPlayerIds(): Promise<Set<number>> {
-    const ids = new Set<number>();
     const pw = getPageWindow();
-    try {
-      const persona = pw.services?.User?.getUser?.()?.getSelectedPersona?.();
-      const activeSquad = pw.repositories?.Squad?.squads
-        ?.get?.(persona)
-        ?.get?.(pw.services?.Squad?.activeSquad);
-      activeSquad?.getPlayers?.()?.forEach((slot: any) => {
-        const id = Number(slot?.item?.id ?? slot?._item?.id ?? 0);
-        if (id > 0) ids.add(id);
-      });
-    } catch {
-      // ignore
+    const now = Date.now();
+    const dirtyAt = Number(pw.__FC27E_SQUADS_DIRTY_AT__ || 0);
+
+    const mergeClubInSquadFlags = (target: Set<number>) => {
+      if (this.clubCache?.items) {
+        for (const it of this.clubCache.items) {
+          if (it.inSquad && !it.isStorage && !it.isUnassigned && !this.consumedItemIds.has(it.id)) {
+            target.add(it.id);
+          }
+        }
+      }
+    };
+
+    // 0-network warm fast path when squads were already fetched & not dirtied by user edits
+    if (
+      this.squadIdsCache &&
+      this.squadIdsCache.complete &&
+      now - this.squadIdsCache.fetchedAt < SQUAD_CACHE_TTL_MS &&
+      dirtyAt <= this.squadIdsCache.fetchedAt
+    ) {
+      const snap = collectSquadPlayerIdsFromMemory(pw);
+      const merged = new Set<number>(this.squadIdsCache.ids);
+      snap.ids.forEach((id) => merged.add(id));
+      mergeClubInSquadFlags(merged);
+      if (snap.unloadedSquadIds.length === 0) {
+        return merged;
+      }
     }
-    return ids;
+
+    if (this.inFlightSquadIds) {
+      return new Set(await this.inFlightSquadIds);
+    }
+
+    const fetchPromise = (async (): Promise<Set<number>> => {
+      try {
+        let snap = collectSquadPlayerIdsFromMemory(pw);
+        const svcSquad = pw.services?.Squad;
+
+        // Cold-start or squad-list refresh: call requestSquads() once to discover ALL user squads
+        const needSquadList =
+          typeof svcSquad?.requestSquads === 'function' &&
+          (snap.knownSquadIds.size === 0 ||
+            !this.squadIdsCache ||
+            dirtyAt > this.squadIdsCache.fetchedAt);
+        if (needSquadList) {
+          try {
+            const listRes = await observeAsPromise(svcSquad.requestSquads(), 8000);
+            const rawList = listRes?.response ?? listRes?.data ?? listRes;
+            captureSquadsFromPayload(pw, rawList, { pruneMissing: true });
+            snap = collectSquadPlayerIdsFromMemory(pw);
+          } catch {
+            // ignore
+          }
+        }
+
+        // Fetch individual unloaded squads (active squad first, capped at 6 to stay rate-limit safe)
+        if (snap.unloadedSquadIds.length > 0 && typeof svcSquad?.requestSquad === 'function') {
+          const toFetch = snap.unloadedSquadIds.slice(0, 6);
+          for (let i = 0; i < toFetch.length; i++) {
+            const sqId = toFetch[i];
+            if (i > 0) {
+              await new Promise((r) => setTimeout(r, 100));
+            }
+            try {
+              const sqRes = await observeAsPromise(svcSquad.requestSquad(sqId), 6000);
+              const rawSq = sqRes?.response ?? sqRes?.data ?? sqRes;
+              captureSquadsFromPayload(pw, rawSq, { explicitSquadId: String(sqId) });
+            } catch {
+              // ignore individual squad fetch failure
+            }
+          }
+          snap = collectSquadPlayerIdsFromMemory(pw);
+        }
+
+        // Fallback for EA builds exposing requestActiveSquad()
+        if (snap.ids.size === 0 && typeof svcSquad?.requestActiveSquad === 'function') {
+          try {
+            const actRes = await observeAsPromise(svcSquad.requestActiveSquad(), 6000);
+            const rawAct = actRes?.response ?? actRes?.data ?? actRes;
+            captureSquadsFromPayload(pw, rawAct, { explicitSquadId: 'active' });
+            snap = collectSquadPlayerIdsFromMemory(pw);
+          } catch {
+            // ignore
+          }
+        }
+
+        const result = new Set<number>(snap.ids);
+        mergeClubInSquadFlags(result);
+
+        // Only populate long warm cache if we actually saw squads or squad players (never poison cold boot!)
+        if (result.size > 0 || snap.knownSquadIds.size > 0 || snap.loadedSquadCount > 0) {
+          this.squadIdsCache = {
+            ids: new Set(result),
+            fetchedAt: Date.now(),
+            complete: snap.unloadedSquadIds.length === 0 || result.size > 0,
+          };
+        }
+        return result;
+      } catch {
+        const fallback = collectSquadPlayerIdsFromMemory(pw).ids;
+        mergeClubInSquadFlags(fallback);
+        return fallback;
+      }
+    })();
+
+    this.inFlightSquadIds = fetchPromise;
+    try {
+      return new Set(await fetchPromise);
+    } finally {
+      if (this.inFlightSquadIds === fetchPromise) {
+        this.inFlightSquadIds = null;
+      }
+    }
   }
 
   public async getStorageCapacity(): Promise<{ used: number; max: number }> {
@@ -5370,7 +5856,57 @@ export function installEAPrototypeHooks(handlersRef: { current: CardHookHandlers
     );
   }
 
-  // 6. Passive read-only XHR/fetch observer (fallback when EA lazy-loads or renames SBC/Pack service methods)
+  // 5b. Passively track EA Squad service fetches/edits so all-squads protection stays fresh at 0 network cost
+  const squadTargets = [pw.UTSquadService?.prototype, pw.services?.Squad].filter(Boolean);
+  for (const target of squadTargets) {
+    for (const method of ['requestSquads', 'requestSquad', 'requestActiveSquad']) {
+      hookOnce(target, method, (orig) => function (this: any, ...args: any[]) {
+        const obs = orig.apply(this, args);
+        if (obs && typeof obs.observe === 'function') {
+          obs.observe(this, (_sender: any, response: any) => {
+            try {
+              const raw = response?.response ?? response?.data ?? response;
+              const explicitId =
+                method === 'requestSquad' && Number(args[0]) > 0
+                  ? String(args[0])
+                  : method === 'requestActiveSquad'
+                  ? 'active'
+                  : undefined;
+              captureSquadsFromPayload(pw, raw, {
+                explicitSquadId: explicitId,
+                pruneMissing: method === 'requestSquads',
+              });
+            } catch {
+              // ignore
+            }
+          });
+        }
+        return obs;
+      });
+    }
+    for (const method of ['saveSquad', 'setActiveSquad', 'deleteSquad']) {
+      hookOnce(target, method, (orig) => function (this: any, ...args: any[]) {
+        try {
+          if (method === 'deleteSquad') {
+            const delId = Number(args[0]?.id ?? args[0] ?? 0);
+            if (delId > 0) {
+              const store = getCapturedSquadStore(pw);
+              store.bySquadId.delete(String(delId));
+              store.knownIds.delete(delId);
+            }
+            pw.__FC27E_SQUADS_DIRTY_AT__ = Date.now();
+          } else {
+            captureSquadsFromPayload(pw, args[0], { markDirty: true });
+          }
+        } catch {
+          // ignore
+        }
+        return orig.apply(this, args);
+      });
+    }
+  }
+
+  // 6. Passive read-only XHR/fetch observer (fallback when EA lazy-loads or renames SBC/Pack/Squad service methods)
   const capturePreSubmitIdsForHttp = (
     methodRaw: unknown,
     urlRaw: unknown,
@@ -5408,7 +5944,37 @@ export function installEAPrototypeHooks(handlersRef: { current: CardHookHandlers
   ) => {
     const method = String(methodRaw || 'GET').toUpperCase();
     const url = String(urlRaw || '');
-    if (!url || method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return;
+    if (!url || method === 'HEAD' || method === 'OPTIONS') return;
+
+    // 6.0 Passively capture Club Squad endpoints (/squad/list, /squad/{id}, /squad/active; excludes /sbs/!)
+    const clubSquadMatch = isClubSquadUrl(url);
+    if (clubSquadMatch.matched) {
+      if (method === 'DELETE' && clubSquadMatch.squadId) {
+        const store = getCapturedSquadStore(pw);
+        store.bySquadId.delete(clubSquadMatch.squadId);
+        const numId = Number(clubSquadMatch.squadId);
+        if (Number.isFinite(numId) && numId > 0) store.knownIds.delete(numId);
+        pw.__FC27E_SQUADS_DIRTY_AT__ = Date.now();
+        return;
+      }
+      const isMutation = method === 'PUT' || method === 'POST';
+      if (resText) {
+        captureSquadsFromPayload(pw, resText, {
+          explicitSquadId: clubSquadMatch.squadId,
+          pruneMissing: Boolean(clubSquadMatch.isList),
+          markDirty: isMutation,
+        });
+      }
+      if (isMutation && reqBody) {
+        captureSquadsFromPayload(pw, reqBody, {
+          explicitSquadId: clubSquadMatch.squadId,
+          markDirty: true,
+        });
+      }
+      return;
+    }
+
+    if (method === 'GET') return;
 
     // 6a. Track SBC draft squad saves so empty-body SBC submit PUTs still know every submitted player ID
     const squadSaveMatch = url.match(/(?:^|\/)(?:sbs|sbc)\/challenge\/(\d+)\/squad(?:$|\?)/i);
@@ -5493,16 +6059,21 @@ export function installEAPrototypeHooks(handlersRef: { current: CardHookHandlers
       const method = this.__fc27eMethod;
       const url = this.__fc27eUrl;
       const reqBody = body;
+      const upperMethod = String(method || 'GET').toUpperCase();
+      const shouldObserve = upperMethod !== 'GET' || isClubSquadUrl(url).matched;
       // Read the exact cards on screen BEFORE the SBC submit request leaves the browser
       const preSubmitIds = capturePreSubmitIdsForHttp(method, url, reqBody);
-      if (typeof this.addEventListener === 'function' && url) {
+      if (shouldObserve && typeof this.addEventListener === 'function' && url) {
         this.addEventListener(
           'load',
           () => {
             try {
               if (this.status >= 200 && this.status < 300) {
+                const canReadText = !this.responseType || this.responseType === 'text';
                 const resText =
-                  typeof this.responseText === 'string' ? this.responseText : undefined;
+                  canReadText && typeof this.responseText === 'string'
+                    ? this.responseText
+                    : undefined;
                 handleObservedHttpSuccess(method, url, reqBody, resText, preSubmitIds);
               }
             } catch {
@@ -5535,10 +6106,11 @@ export function installEAPrototypeHooks(handlersRef: { current: CardHookHandlers
           : String(input ?? '');
       const method = String(init?.method ?? input?.method ?? 'GET').toUpperCase();
       const reqBody = init?.body;
+      const shouldObserve = method !== 'GET' || isClubSquadUrl(url).matched;
       // Read the exact cards on screen BEFORE fetch sends the SBC submit request
       const preSubmitIds = capturePreSubmitIdsForHttp(method, url, reqBody);
       const promise = origFetch(input, init);
-      if (promise && typeof promise.then === 'function' && method !== 'GET') {
+      if (promise && typeof promise.then === 'function' && shouldObserve) {
         promise.then(
           (resp: any) => {
             try {

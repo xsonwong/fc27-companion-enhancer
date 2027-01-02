@@ -135,8 +135,13 @@ export function getProtectionReason(
   const isUntradeableDup =
     !item.isTradeable && (item.isDuplicate || item.isStorage || item.isUnassigned);
 
-  if (settings.protectActiveSquad && activeSquadIds.has(item.id)) {
-    return '現役主力陣容';
+  if (
+    settings.protectActiveSquad &&
+    !item.isStorage &&
+    !item.isUnassigned &&
+    (activeSquadIds.has(item.id) || item.inSquad === true)
+  ) {
+    return '陣容中球員 (Squad 保護)';
   }
 
   if (settings.protectHolographic && item.holographic !== 'none') {

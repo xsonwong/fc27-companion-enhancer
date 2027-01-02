@@ -2895,6 +2895,15 @@ export class AppUI {
     });
   }
 
+  private mergeInSquadFlags(target: Set<number>, items?: NormalizedPlayerItem[]): void {
+    if (!items) return;
+    for (const it of items) {
+      if (it.inSquad && !it.isStorage && !it.isUnassigned) {
+        target.add(it.id);
+      }
+    }
+  }
+
   public async handleSolveCurrent(
     streamMode: 'complete' | 'duplicates_only' = 'complete'
   ): Promise<TraditionalSolveResult | StreamlinedSolveResult | null> {
@@ -2932,6 +2941,7 @@ export class AppUI {
       let { inventory, retriedColdEmpty } = await this.fetchSolveReadyInventory(
         this.handleInventoryProgress
       );
+      this.mergeInSquadFlags(activeIds, inventory);
       const usedWarmCache = isCoreWarm && !retriedColdEmpty;
       this.solvedChallengeId = challenge.id;
       this.lastSolveActiveIds = new Set(activeIds);
@@ -3476,13 +3486,12 @@ export class AppUI {
     if (!oldPlayer) return false;
 
     if (this.lastSolvePool.length === 0) {
-      const [inv, activeIds] = await Promise.all([
-        this.fetchEnrichedInventory(this.handleInventoryProgress),
-        this.deps.bridge.getActiveSquadPlayerIds(),
-      ]);
+      const inv = await this.fetchEnrichedInventory(this.handleInventoryProgress);
       this.lastSolvePool = inv.slice();
-      this.lastSolveActiveIds = new Set(activeIds);
     }
+    const activeIds = await this.deps.bridge.getActiveSquadPlayerIds();
+    this.mergeInSquadFlags(activeIds, this.lastSolvePool);
+    this.lastSolveActiveIds = new Set(activeIds);
 
     const history = this.slotSwapHistory.get(slotIndex) ?? new Set<number>();
     const candidates = findTraditionalSlotReplacements(
@@ -3587,13 +3596,12 @@ export class AppUI {
     if (!oldPlayer) return false;
 
     if (this.lastSolvePool.length === 0) {
-      const [inv, activeIds] = await Promise.all([
-        this.fetchEnrichedInventory(this.handleInventoryProgress),
-        this.deps.bridge.getActiveSquadPlayerIds(),
-      ]);
+      const inv = await this.fetchEnrichedInventory(this.handleInventoryProgress);
       this.lastSolvePool = inv.slice();
-      this.lastSolveActiveIds = new Set(activeIds);
     }
+    const activeIds = await this.deps.bridge.getActiveSquadPlayerIds();
+    this.mergeInSquadFlags(activeIds, this.lastSolvePool);
+    this.lastSolveActiveIds = new Set(activeIds);
 
     this.excludedSwapIds.add(oldPlayer.id);
     const { filter, effectiveSettings, costStrategy } = getTraditionalPlanPolicy(
@@ -3675,13 +3683,12 @@ export class AppUI {
     if (!oldItem) return false;
 
     if (this.lastSolvePool.length === 0) {
-      const [inv, activeIds] = await Promise.all([
-        this.fetchEnrichedInventory(this.handleInventoryProgress),
-        this.deps.bridge.getActiveSquadPlayerIds(),
-      ]);
+      const inv = await this.fetchEnrichedInventory(this.handleInventoryProgress);
       this.lastSolvePool = inv.slice();
-      this.lastSolveActiveIds = new Set(activeIds);
     }
+    const activeIds = await this.deps.bridge.getActiveSquadPlayerIds();
+    this.mergeInSquadFlags(activeIds, this.lastSolvePool);
+    this.lastSolveActiveIds = new Set(activeIds);
 
     const history = this.slotSwapHistory.get(itemIndex) ?? new Set<number>();
     const candidates = findStreamlinedItemReplacements(
@@ -3846,6 +3853,7 @@ export class AppUI {
     try {
       const activeIds = await this.deps.bridge.getActiveSquadPlayerIds();
       const { inventory } = await this.fetchSolveReadyInventory(this.handleInventoryProgress);
+      this.mergeInSquadFlags(activeIds, inventory);
       this.solvedChallengeId = challenge.id;
       this.lastSolveActiveIds = new Set(activeIds);
       this.selectedPlanId = this.deps.settings.defaultSbcPlan ?? 'min_streamlined_cost';
@@ -5199,12 +5207,13 @@ export class AppUI {
       this.getWarmOrFetchInventory(this.handleInventoryProgress),
       this.deps.bridge.getActiveSquadPlayerIds(),
     ]);
+    this.mergeInSquadFlags(activeIds, inventory);
     const p = this.deps.settings.protection;
 
     body.innerHTML = `
       <div class="fc27e-card">
         <div class="fc27e-card-title"><span>防呆保護規則</span></div>
-        <label class="fc27e-toggle-row"><span>保護現役主力陣容</span><input type="checkbox" data-p="protectActiveSquad" ${p.protectActiveSquad ? 'checked' : ''} /></label>
+        <label class="fc27e-toggle-row"><span>保護所有陣容 (Squad) 球員（主力／後備／預備 · 已偵測 ${activeIds.size} 人）</span><input type="checkbox" data-p="protectActiveSquad" ${p.protectActiveSquad ? 'checked' : ''} /></label>
         <label class="fc27e-toggle-row"><span>保護 FC 27 Holographic 閃卡</span><input type="checkbox" data-p="protectHolographic" ${p.protectHolographic ? 'checked' : ''} /></label>
         <label class="fc27e-toggle-row"><span>保護 Evolution 進化卡</span><input type="checkbox" data-p="protectEvo" ${p.protectEvo ? 'checked' : ''} /></label>
         <label class="fc27e-toggle-row"><span>保護 SBC / OBJ / SP 獎勵卡</span><input type="checkbox" data-p="protectRewardCards" ${p.protectRewardCards ? 'checked' : ''} /></label>
@@ -5334,6 +5343,7 @@ export class AppUI {
       this.getWarmOrFetchInventory(this.handleInventoryProgress),
       this.deps.bridge.getActiveSquadPlayerIds(),
     ]);
+    this.mergeInSquadFlags(activeIds, inventory);
 
     const renderReport = () => {
       const mode = this.fodderRarityFilter;

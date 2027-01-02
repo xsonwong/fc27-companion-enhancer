@@ -1,4 +1,4 @@
-export const PLUGIN_VERSION = '2.2.3';
+export const PLUGIN_VERSION = '2.2.4';
 export type ConnectionStatus = 'live' | 'sandbox' | 'disconnected';
 export const REPO_HOMEPAGE_URL = 'https://github.com/xsonwong/fc27-companion-enhancer';
 export const USERSCRIPT_DOWNLOAD_URL =
@@ -83,6 +83,8 @@ export interface NormalizedPlayerItem {
   owners?: number;
   /** PlayStyle+ display labels if reported by EA */
   playStylePlusNames?: string[];
+  /** True when this Club card is assigned to any user Squad (Starters / Bench / Reserves) */
+  inSquad?: boolean;
   isAcademy?: boolean;
   concept?: boolean;
   loans: number;
